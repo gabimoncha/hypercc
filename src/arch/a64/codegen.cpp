@@ -37,6 +37,7 @@ struct DataFix {
     RelocKind kind;
 };
 bool pie_output = target_os_macos;
+bool closed_cas = false;
 void mov_addr(A64Asm& a, Vec<DataFix>& fixes, u32 r, i32 index, bool is_string, bool tls) {
     if (pie_output && !tls) {
         fixes.push_back({u32(a.pos()), index, 0, is_string, RelocKind::A64AdrPage21});
@@ -190,6 +191,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     static bool in_place_asm(const Inst* i) {
         if (i->op != Op::Syscall) return false;
+        if (closed_cas && asm_kind(i) == AsmOp::AtomicCas) return false;
         switch (asm_kind(i)) {
             case AsmOp::Pause:
             case AsmOp::Isb:
@@ -3054,6 +3056,14 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (st == ZR) st = saved = T0;
         }
         if (saved != ZR) a_.ins(ldst_pre(3, 0, false, saved, SP, -16));
+        exclusive_loop(s, st, n);
+        if (cas && st == X18) a_.ins(movz(0, X18, 0));
+        if (saved != ZR) a_.ins(ldst_post(3, 1, false, saved, SP, 16));
+        if (s.d != S0) a_.ins(mov_reg(1, s.d, S0));
+        a_.ins(b(i64(s.back) - i64(a_.pos())));
+    }
+    void exclusive_loop(const SlowAtomic& s, u32 st, u32 n) {
+        bool cas = s.k == AsmOp::AtomicCas;
         usize loop = a_.pos(), miss = 0;
         a_.ins(ldaxr(s.size, S0, s.p) & ~(s.order & asm_acquire ? 0 : 1u << 15));
         if (cas) {
@@ -3071,11 +3081,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         a_.ins(stlxr(s.size, st, n, s.p) & ~(s.order & asm_release ? 0 : 1u << 15));
         a_.ins(cbnz(0, st, i64(loop) - i64(a_.pos())));
         if (cas) a_.set(miss, b_cond(NE, i64(a_.pos()) - i64(miss)));
-        if (cas && st == X18) a_.ins(movz(0, X18, 0));
         if (s.order & asm_full) a_.ins(dmb_ish());
-        if (saved != ZR) a_.ins(ldst_post(3, 1, false, saved, SP, 16));
-        if (s.d != S0) a_.ins(mov_reg(1, s.d, S0));
-        a_.ins(b(i64(s.back) - i64(a_.pos())));
     }
     void in_place(Inst* i) {
         AsmOp k = asm_kind(i);
@@ -3104,9 +3110,26 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (plain) return last_.at = SIZE_MAX, access(size, 0, fp, v, address(i)), void(last_.at = SIZE_MAX);
             return a_.ins(stlr(size, v, Rn(i->ops[0], S1)));
         }
-        if (target_android) fatal("Android reserves x18: atomic read-modify-write is unsupported");
+        if (target_android && !parse_setup.android_cxx)
+            fatal("Android reserves x18: atomic read-modify-write is unsupported");
         u32 p = Rn(i->ops[k == AsmOp::AtomicCas], S1), v = R(val, S2);
         u32 d = live(i) && !is_fp(i->ty) ? D(i, S0) : S0, e = ZR;
+        if (target_android) {
+            // Android reserves x18. Use baseline LL/SC without the standalone
+            // LSE probe. Borrow two registers after materializing stack inputs.
+            bool cas = k == AsmOp::AtomicCas;
+            if (cas) e = R(i->ops[0], S0);
+            auto spare = [&](u32 r) {
+                while (r == p || r == v || r == e) ++r;
+                return r;
+            };
+            u32 status = spare(T0), temp = spare(status + 1);
+            a_.ins(ldstp(false, false, 3, status, temp, SP, -16));
+            if (e == S0) a_.ins(mov_reg(1, temp, e)), e = temp;
+            exclusive_loop({0, 0, arg, size, p, v, e, d, k}, status, cas || k == AsmOp::AtomicXchg ? v : temp);
+            a_.ins(ldstp(true, false, 1, status, temp, SP, 16));
+            return atomic_result(i, S0, false);
+        }
         if (k == AsmOp::AtomicCas) {
             if (d == p || d == v) d = S0;
             e = R(i->ops[0], !a64_lse ? X18 : d);
@@ -3176,6 +3199,21 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case AsmOp::FrameAddr: a_.ins(mov_sp(X0, FP)); break;
             case AsmOp::ThreadPtr: target_os_macos ? thread_ptr(X0, S1) : a_.ins(mrs_tpidr(X0)); break;
             case AsmOp::ReturnAddr: a_.ins(ldst_uimm(3, 1, false, X0, FP, 8)); break;
+            case AsmOp::AtomicCas: {
+                // Closed Apple objects have no startup CPU probe and x18 is reserved.
+                // Use the fixed-register path on every platform so the host tests
+                // execute the same exclusive loop as iOS 16. x0=expected, x1=p, x2=new.
+                size = u32(std::countr_zero(u64(arg & 15)));
+                usize loop = a_.pos();
+                a_.ins(ldaxr(size, T0, 1));
+                a_.ins(cmp_reg(size == 3, T0, X0));
+                a_.ins(b_cond(NE, 12));
+                a_.ins(stlxr(size, T1, 2, 1));
+                a_.ins(cbnz(0, T1, i64(loop) - i64(a_.pos())));
+                a_.ins(dmb_ish());
+                a_.ins(mov_reg(1, X0, T0));
+                break;
+            }
             case AsmOp::AtomicNand: {
                 usize loop = a_.pos();
                 a_.ins(ldaxr(size, X0, 1));
@@ -4442,6 +4480,11 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
         return true;
     }
     if (n == "__ftl_fnptr_raw") {
+        // A private dispatcher must never treat an unknown ID as host code.
+        if (target_android && parse_setup.android_cxx) {
+            a.ins(brk0());
+            return true;
+        }
         for (u32 w : {0xF140401Fu, 0x54000103u, 0xAA0003F0u, 0xAA0103E0u, 0xAA0203E1u, 0xAA0303E2u, 0xAA0403E3u,
                       0xAA0503E4u, 0xD61F0200u, 0xD2800000u, 0x2F00E400u, 0xD65F03C0u})
             a.ins(w);
@@ -4559,6 +4602,7 @@ void Executable::begin(IR::Module& m) {
     m_ = &m;
     A64Asm& a = s_->entry.a;
     pie_output = target_os_macos || opts_.pie;
+    closed_cas = opts_.macho_closed;
     if (target_android || opts_.macho_object != MachOPlatform::None) return;
     Function* exit_fn = find_function(m, "__ftl_exit");
     s_->tcb = add_tcb_global(m);
@@ -4676,7 +4720,7 @@ void Executable::write(const char* path) {
     link.code = reinterpret_cast<u8*>(text.data()), link.code_size = text.size() * 4;
 #if defined(FTL_OS_MACOS)
     if (opts_.macho_object != MachOPlatform::None)
-        return write_macho_object(path, link, m, opts_.macho_object);
+        return write_macho_object(path, link, m, opts_.macho_object, opts_.macho_closed);
 #endif
     write_executable(path, link, m);
 }

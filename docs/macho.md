@@ -70,3 +70,26 @@ bash tests/macho-cxx.sh build/hypercc
 ```
 
 The arm64 lowering can materialize direct reads of immutable floating constants and emit hardware rounding for the built-in double `trunc`. Taking a constant's address still needs storage. The existing text-only, runtime, initialization, TLS and function-ID restrictions apply at both optimization levels. A library helper may disappear at `-O3` and fail at `-O0`. Never unwind across this boundary or pass native C++ objects through opaque pointers.
+
+## Closed C++ modules
+
+Add `--macho-closed` for a self-contained algorithm that needs static storage, internal function pointers or a subset of the bundled containers. Compile every translation unit in one invocation. For example, with the compiler built as above and a C caller in `host.c`:
+
+```sh
+build/hypercc --emit-macho=arm64-macos --macho-cxx --macho-closed \
+  -std=c++23 -O3 module.cpp helpers.cpp -o module.o
+xcrun clang -arch arm64 -c host.c -o host.o
+xcrun clang++ -arch arm64 -std=c++23 -fno-exceptions -O3 \
+  -fvisibility=hidden -c src/os/macos/closed.cpp -o closed.o
+xcrun clang++ -arch arm64 host.o module.o closed.o -Wl,-dead_strip -o host
+```
+
+For iOS, change the emitter target and compile the adapter and caller with Apple's matching SDK and deployment target. Link the adapter once. The host provides process startup and libSystem. The adapter handles delayed frees during container growth, assertion and termination diagnostics, and standard output/error routing. Only use ordinary scalar or pointer formatting arguments. Other streams and general I/O are unsupported.
+
+- Use `extern "C"` definitions with `export_name`, scalar or void results, and scalar or flat data-buffer parameters. The caller owns all buffers. Never encode a callback or C++ object in a buffer or integer. Internal function pointers are dispatcher IDs. Unknown IDs trap. The compiler cannot validate the contents of host buffers.
+- The mode undefines `__cpp_exceptions` and `__EXCEPTIONS` and rejects programs requiring the exception runtime, even if an exception path would be optimized out. Bundled library failures that would throw terminate instead. No user imports, custom terminate handlers, virtual calls, module TLS, global dynamic initialization or C++ unwinding.
+- Private data, including string literals, uses a local Mach-O section symbol and must fit in less than 8 MiB. Alignment above 16 KiB is unsupported. Only a limited set of runtime helpers is accepted. Keep memory ownership inside the module.
+- Plain atomic loads and stores and 32/64-bit compare-exchange are supported. Compare-exchange uses an exclusive load/store loop on all three targets. Other read-modify-write operations are rejected. This keeps the device code compatible with iOS 16 CPUs without LSE.
+- Serialize calls into a module in the host. The compiler rejects references to the executable's thread flag because host threads bypass its startup hooks. The adapter uses a pthread key for delayed frees so a host destructor can call an export during thread teardown. Aligned allocations round up with overflow checking before calling Darwin.
+
+The [regression test](../tests/macho-closed.sh) builds a complete module and caller at both optimization levels and checks rejected inputs.

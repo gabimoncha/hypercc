@@ -258,6 +258,7 @@ struct Options {
     u32 system_from = 0;
     Ftl::Backend::MachOPlatform macho_object = Ftl::Backend::MachOPlatform::None;
     bool android_object = false;
+    bool android_cxx = false;
     bool level_default = false;
     bool level_given = false;
     bool deps_only = false;
@@ -271,6 +272,7 @@ struct Options {
     u8 pic = 0, pie = 0;
     bool reactor = false;
     bool macho_cxx = false;
+    bool macho_closed = false;
     bool strip = false;
     bool c_before_c23 = false;
     bool gnu89_inline = false;
@@ -548,7 +550,9 @@ String target_topic() {
             (Ftl::target_ptr_size == 8 ? "\tthe engine needs memory64, simd128 and (-O3) tail calls\n"
                                        : "\tthe engine needs simd128 and (-O3) tail calls\n"));
     if constexpr (Ftl::target_os_macos)
-        t += "--emit-macho=<target>\tnative C object for arm64-ios, arm64-ios-simulator or arm64-macos\n";
+        t += "--emit-macho=<target>\tnative C object for arm64-ios, arm64-ios-simulator or arm64-macos\n"
+             "--macho-cxx\tallow C++ with extern \"C\" boundaries in --emit-macho\n"
+             "--macho-closed\tclosed C++ module with private state and no exceptions\n";
     t += "-fsanitize=undefined\tcheck for undefined behavior while the program\n"
          "\truns (gcc's checks and names)\n"
          "-ftrapv\tsigned overflow ends the program\n"
@@ -628,7 +632,8 @@ String help_lines(StringView text, bool c) {
                     "  --import=NAME            bind a declared C function through the Android loader\n"
                     "  --android-lib=/path.so   link against an additional shared library\n"
                     "  -shared                  link with ld.lld from ANDROID_NDK_HOME (API 24)\n"
-                    "  --android-object         write a PIC ELF relocatable object\n", name.c_str());
+                    "  --android-object         write a PIC ELF relocatable object\n"
+                    "  --android-cxx            isolated C++ with flat extern C noexcept exports\n", name.c_str());
         std::exit(0);
     }
     auto topic_text = [&](const char* t) -> String {
@@ -703,7 +708,8 @@ String help_lines(StringView text, bool c) {
                       c);
     if constexpr (Ftl::target_os_macos)
         out += help_lines("--emit-macho=<target>\tnative C object for arm64-ios, arm64-ios-simulator or arm64-macos\n"
-                          "--macho-cxx\tallow freestanding C++ with extern \"C\" boundaries in --emit-macho\n", c);
+                          "--macho-cxx\tallow freestanding C++ with extern \"C\" boundaries in --emit-macho\n"
+                          "--macho-closed\tclosed C++ module with private state and no exceptions\n", c);
     out += String("\n") + H + "Topics" + R + " (" + name + " help <topic>):\n  ";
     for (auto [n, text] : help_topics) out += String(D) + n + R + "  ";
     out += String(D) + "all" + R + "\n\n";
@@ -948,6 +954,7 @@ Options parse_args(int argc, char** argv) {
         else if (a.starts_with("-o") && a.size() > 2) o.output = a.substr(2), o.output_set = true;
         else if (a == "-c") o.compile_only = true;
         else if (Ftl::target_os_macos && a == "--macho-cxx") o.macho_cxx = true;
+        else if (Ftl::target_os_macos && a == "--macho-closed") o.macho_closed = true;
         else if (Ftl::target_os_macos && a.starts_with("--emit-macho=")) {
             using Platform = Ftl::Backend::MachOPlatform;
             if (o.macho_object != Platform::None) option_error("duplicate --emit-macho");
@@ -1263,6 +1270,7 @@ Options parse_args(int argc, char** argv) {
             while (++i < argc) o.inputs.push_back(argv[i]), o.input_langs.push_back(o.lang);
         else if (a == "--param" && i + 1 < argc) ++i;
         else if (a.starts_with("--param=")) continue;
+        else if (Ftl::target_android && a == "--android-cxx") o.android_cxx = true;
         else if (Ftl::target_android && (a == "-shared" || a == "--android-object")) {
             o.reactor = true;
             o.android_object = a == "--android-object";
@@ -1299,6 +1307,10 @@ Options parse_args(int argc, char** argv) {
         }
         else o.inputs.push_back(argv[i]), o.input_langs.push_back(o.lang);
     }
+    if (o.macho_closed) {
+        if (!o.macho_cxx) option_error("--macho-closed requires --macho-cxx");
+        o.predefs += "#undef __cpp_exceptions\n#undef __EXCEPTIONS\n";
+    }
     if (o.macho_cxx && o.macho_object == Ftl::Backend::MachOPlatform::None)
         option_error("--macho-cxx requires --emit-macho");
     if (o.macho_object != Ftl::Backend::MachOPlatform::None) {
@@ -1311,6 +1323,9 @@ Options parse_args(int argc, char** argv) {
         if (!o.reactor || o.compile_only || o.assembly || !o.output_set)
             option_error("use -shared or --android-object and -o <file> for Android");
         if (o.android_object && !o.android_libs.empty()) option_error("--android-lib requires -shared");
+        if (o.android_cxx && (o.link.debug || o.pgo != Options::Pgo::None || !o.pgo_train.empty()
+                              || Ftl::sanitize.checks || o.emit_ir || o.preprocess || o.syntax_only || o.deps_only))
+            option_error("--android-cxx requires an uninstrumented Android object or shared library");
         if (o.link.hardened || o.link.ssp || o.link.ssp_strong || o.link.ssp_all)
             option_error("stack protection is unsupported on Android");
         o.link.pie = true;
@@ -3381,6 +3396,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Plugin::whole_program = !object;
     bool native_object = opt.macho_object != Backend::MachOPlatform::None;
     parse_setup.macho_object = native_object;
+    parse_setup.macho_closed = opt.macho_closed;
+    parse_setup.android_cxx = opt.android_cxx;
     parse_setup.main_optional = opt.assembly || object || opt.reactor || native_object;
     Program prog = parse(lx, user_start, cxx);
     if (Ftl::target_android && prog.main) fatal("Android shared libraries cannot define main");
@@ -3449,8 +3466,34 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             prog.host_names[*it][2] = interner().intern(name) + 1;
             if (!contains(prog.roots, *it)) prog.roots.push_back(*it);
         }
+    if (opt.android_cxx) {
+        auto scalar = [](const Type* t) {
+            return t->is_arith() && !t->is_enum && !t->mem_of && !t->bitw && t->size <= 8
+                && !(t->kind == TypeKind::Double && t->alt == 1);
+        };
+        auto flat = [&](const Type* t) {
+            return scalar(t) || (t->is_ptr() && !t->mem_of && !t->nullp
+                                  && (t->base->kind == TypeKind::Void || scalar(t->base)));
+        };
+        for (const auto& [f, names] : prog.host_names) {
+            if (f->runtime && !names[2]) continue;
+            if (f->runtime || names[0] || names[1])
+                fatal(f->loc, "--android-cxx supports only private runtime imports");
+            if (!f->extern_c || f->cls || f->tmpl_inst || (f->attrs & FnAttr::Internal) || !f->is_noexcept)
+                fatal(f->loc, "--android-cxx requires extern \"C\" noexcept entry points");
+            if (f->va || f->ty->variadic || (f->ty->base->kind != TypeKind::Void && !flat(f->ty->base))
+                || !std::ranges::all_of(f->ty->params, flat))
+                fatal(f->loc, "--android-cxx requires a flat C signature");
+            if (names[2] && !f->strict_noexcept)
+                fatal(f->loc, "--android-cxx requires strict noexcept exports");
+        }
+        erase_if(prog.roots, [](const Func* f) { return f->runtime; });
+        if (!prog.weak_addrs.empty()) fatal("--android-cxx does not support weak function pointers");
+    }
     if (native_object) {
         if (prog.main) fatal("--emit-macho requires sources without main");
+        if (opt.macho_closed && !cxx) fatal("--macho-closed requires C++");
+        if (opt.macho_closed && prog.exc_active) fatal("--macho-closed does not support exceptions");
         if (cxx && !opt.macho_cxx) fatal("--emit-macho requires --macho-cxx for C++ sources");
         if (cxx) {
             // Inside the module C++ types are private. At its boundary accept
@@ -3464,6 +3507,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             };
             UnorderedSet<u32> boundary;
             for (const auto& [f, names] : prog.host_names) {
+                if (opt.macho_closed && (names[0] || names[1] || !names[2] || f->ty->base->is_ptr()))
+                    fatal(f->loc, "--macho-closed forbids user imports and pointer results");
                 if (!f->extern_c || f->cls || f->tmpl_inst || (f->attrs & FnAttr::Internal))
                     fatal(f->loc, "--macho-cxx requires extern \"C\" imports and exports");
                 if (!boundary.insert(f->name).second)
@@ -3484,12 +3529,34 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 fatal("--emit-macho supports only export_name roots without initializers");
         }
         for (const Func* f : prog.fn_by_id)
-            if (!f->runtime)
+            if (!opt.macho_closed && !f->runtime)
                 fatal(f->loc, "--emit-macho cannot expose function IDs. Take the address of an export in the host");
         for (auto& [f, names] : prog.host_names) {
             const Type* result = f->ty->base;
             if (result->kind == TypeKind::Ptr && result->base->kind == TypeKind::Func)
                 fatal(f->loc, "--emit-macho cannot return a function ID as a native callback. Use export_name");
+        }
+        if (opt.macho_closed) {
+            // Replace only bundled definitions. Resolve these as typed host
+            // calls before IR reachability can pull in executable-only state.
+            for (Func* f : prog.funcs) {
+                if (!f->runtime || f->user_def || f->link || f->cls) continue;
+                StringView n = interner().name(f->name);
+                if (!f->c_runtime && n != "__ftl_uncaught" && n != "__ftl_terminate_report") continue;
+                StringView host;
+                if (n == "malloc" || n == "free" || n == "realloc" || n == "calloc"
+                    || n == "abort" || n == "vprintf") host = n;
+                if (n == "aligned_alloc") host = "hypercc_macho_aligned_alloc";
+                if (n == "__ftl_free_later") host = "hypercc_macho_free_later";
+                if (n == "__ftl_str_usable") host = "malloc_size";
+                if (n == "__ftl_out_of_memory" || n == "__ftl_uncaught" || n == "__ftl_hard_index_die") host = "abort";
+                if (n == "__ftl_assert_fail") host = "hypercc_macho_assert";
+                if (n == "vfprintf") host = "hypercc_macho_vfprintf";
+                if (n == "__ftl_terminate_report") host = "hypercc_macho_terminate";
+                if (host.empty()) continue;
+                f->body = nullptr;
+                prog.host_names[f][1] = interner().intern(host) + 1;
+            }
         }
     } else if (!prog.main && !opt.assembly && !opt.reactor) {
         link_again(prog, {}, "main");
@@ -3521,7 +3588,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     lo.strict_aliasing = opt.link.strict_aliasing && !lx.may_alias;
     lo.debug = opt.link.debug || !opt.facts.empty();
     lo.debug_vars = opt.link.debug && opt.opt_level == 0;
-    lo.call_scan = opt.opt_level == 0;
+    lo.call_scan = opt.opt_level == 0 && !opt.android_cxx;
     lo.nonnull = opt.opt_level >= 2 && !sanitize.checks && opt.link.delete_null_checks;
     Vec<String> unit_names;
     if (units && units->size() > 1) {
@@ -3542,25 +3609,67 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     linked = &prog;
     if (!dropped_members.empty()) IR::undefined_vars_hook = [] { link_again(*linked, {}); };
     IR::Module mod = IR::lower(prog, lo);
+#if defined(HYPERCC_ANDROID)
+    if (opt.android_cxx) Backend::android_cxx_runtime(mod);
+#endif
     if (native_object) {
         // Check the export graph before whole-program folding can turn an
         // unknown function ID or an executable runtime global into zero.
         for (const Func* f : reached) {
+            if (opt.macho_closed && f->runtime) {
+                StringView n = interner().name(f->name);
+                if (n == "set_terminate" || n == "get_terminate")
+                    fatal("--macho-closed does not support custom terminate handlers");
+            }
             if (f->dispatch_of())
                 fatal("--macho-cxx does not support virtual dispatch");
-            if (f->dispatcher)
+            if (f->dispatcher && !opt.macho_closed)
                 fatal("--emit-macho does not support indirect calls. Register an export_name callback in the host");
         }
         for (const IR::Function* f : mod.funcs) {
+            if (opt.macho_closed && f->c_runtime) {
+                // Only self-contained pieces of the bundled library may run
+                // without the executable's allocator, thread state or startup.
+                static constexpr StringView helpers[] = {
+                    "memcpy", "memmove", "memset", "strlen", "ceil", "copysign", "floor", "isnan", "isinf", "round",
+                    "__builtin_clzl", "__builtin_clzll", "__builtin_is_constant_evaluated", "__builtin_unreachable",
+                    "__ftl_alloc_raw", "__ftl_elem_copy", "__ftl_fmt_u64", "__ftl_hard_index", "__ftl_memeq",
+                    "__ftl_memeq_long", "__ftl_mismatch16", "__ftl_mismatch32", "__ftl_msg_put", "__ftl_scap",
+                    "__ftl_sdata", "__ftl_slen", "__ftl_ssetlen", "__ftl_str_copy", "__ftl_str_copy_slow",
+                    "__ftl_str_cstr", "__ftl_str_eq", "__ftl_str_eq_heap", "__ftl_str_free", "__ftl_str_set",
+                    "__ftl_str_set_cstr", "__ftl_str_set_slow", "__ftl_um_alloc", "__ftl_um_alloc_aligned",
+                    "__ftl_um_node_free", "__ftl_um_str_usable_for", "__ftl_um_vec_set_capacity", "__ftl_vec_alloc",
+                    "__ftl_vec_alloc_aligned", "__ftl_vec_copy", "__ftl_vec_drop", "__ftl_vec_erase",
+                    "__ftl_vec_fill_copy", "__ftl_vec_free", "__ftl_vec_insert_copy", "__ftl_vec_insert_gap",
+                    "__ftl_vec_push_slot", "__ftl_vec_regrow_zeroed", "__ftl_vec_reserve", "__ftl_vec_resize",
+                    "__ftl_vec_resize_uninit", "__ftl_word", "__ftl_zeros"
+                };
+                if (!std::ranges::contains(helpers, StringView(f->name)))
+                    fatal("--macho-closed unsupported runtime function '{}'", f->name);
+            }
             for (const IR::Inst* i : insts_of(*f)) {
                 if (i->op == IR::Op::Call && mod.host_imports.contains(i->callee)
                     && i->ops.size() != i->callee->params.size())
                     fatal("--emit-macho requires a complete prototype matching each imported call");
-                if (i->op == IR::Op::GlobalAddr)
+                if (opt.macho_closed && i->op == IR::Op::GlobalAddr) {
+                    const auto& g = mod.globals[i->imm];
+                    if (g.tls) fatal("--macho-closed does not support TLS");
+                    // This flag is set by the executable's thread startup.
+                    // Folding it to zero in a host library can elide synchronization.
+                    if (g.name == "__ftl_threaded") fatal("--macho-closed cannot infer host threading");
+                }
+                if (!opt.macho_closed && i->op == IR::Op::GlobalAddr)
                     fatal("--emit-macho supports text only. Cannot reference global '{}' in '{}'",
                           mod.globals[i->imm].name, f->name);
                 // iOS 16 still runs on arm64 devices without FEAT_LSE.
                 // The executable's CPU dispatch and fallback require startup state.
+                if (opt.macho_closed && i->op == IR::Op::Syscall) {
+                    AsmOp op = asm_kind(i);
+                    if (op == AsmOp::AtomicCas && ((asm_arg(i) & 15) == 4 || (asm_arg(i) & 15) == 8)) continue;
+                    if (op != AsmOp::AtomicLoad && op != AsmOp::AtomicStore && op != AsmOp::Barrier
+                        && op != AsmOp::Mfence && op != AsmOp::Trap)
+                        fatal("--macho-closed unsupported assembly or atomic operation in '{}'", f->name);
+                }
                 if (opt.macho_object == Backend::MachOPlatform::IOS && i->op == IR::Op::Syscall) {
                     AsmOp op = asm_kind(i);
                     if ((op >= AsmOp::AtomicXchg && op <= AsmOp::AtomicXor) || op == AsmOp::AtomicCas16)
@@ -3617,6 +3726,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     mod.fma = (opt.isa & Fma) != 0;
     Backend::CodegenOptions co;
     co.macho_object = opt.macho_object;
+    co.macho_closed = opt.macho_closed;
     co.optimize = opt.opt_level > 0;
     co.isa = opt.isa;
     co.debug = opt.link.debug, co.input = opt.input, co.cxx = cxx;
@@ -4130,8 +4240,8 @@ int compile_main(Options& opt) {
     using namespace Ftl;
     if (target_android)
         for (usize k = 0; k < opt.inputs.size(); ++k)
-            if (input_lang(opt, opt.inputs[k], k) != Options::Lang::C)
-                option_error("Android requires C input");
+            if (input_lang(opt, opt.inputs[k], k) != (opt.android_cxx ? Options::Lang::Cxx : Options::Lang::C))
+                option_error(opt.android_cxx ? "--android-cxx requires C++ input" : "Android requires C input");
     if (opt.assembly && !opt.preprocess && !opt.syntax_only) {
         if (opt.inputs.size() > 1 && opt.output_set && opt.output != "-"
             && any_of(opt.inputs, [&](const char* in) { return asm_extension(in) == 2; }))

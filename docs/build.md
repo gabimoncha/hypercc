@@ -4,7 +4,9 @@
 
 These experimental **hypercc** cross compilers require an x86-64 Linux host
 with GCC 14 or newer and the Android NDK. Set `ANDROID_NDK_HOME` to the NDK
-root. Build from the repository root in Bash.
+root. The C++ shared linker uses the Clang 18 compiler-rt layout in NDK
+27.1.12297006. The tests require GNU binutils, coreutils and qemu-aarch64
+from qemu-user. Build from the repository root in Bash.
 
 ```bash
 set -eu
@@ -18,7 +20,9 @@ for arch in x64 a64; do
   "$gen/mkimage" "$gen/libimage.bin" "$gen/libimage_embed.cpp"
   g++ "${flags[@]}" src/unity.cpp -o "build/hypercc-$arch-android"
 done
+export QEMU_AARCH64="${QEMU_AARCH64:-$(command -v qemu-aarch64)}"
 bash tests/android.sh
+bash tests/android-cxx.sh
 ```
 
 For example, build a library with a fixed set of exported C functions.
@@ -32,7 +36,11 @@ readelf -Whlrd --dyn-syms build/libcheck.so
 The compiler emits PIC ELF64 code. Use `--android-object` in place of
 `-shared` for a native relocatable object. The shared link runs NDK
 `ld.lld` against API 24 libc with 16 KiB segment alignment, immediate binding
-and RELRO. Use `--import=NAME` for a declared external C function, or use
+and RELRO. Android builds bypass the compiler cache.
+
+### Default Android C mode
+
+Use `--import=NAME` for a declared external C function, or use
 `__attribute__((import_name("NAME")))` to bind a local declaration to a
 different name. Supply extra DSOs with `--android-lib=/absolute/path/libname.so`.
 Each must have a matching SONAME and be packaged by the caller.
@@ -51,9 +59,40 @@ levels. These are ABI controls. Exercise Bionic separately on Android.
 This prototype reuses the Linux frontend and freestanding code generator.
 Avoid runtime-dependent features, exceptions, TLS, variadics, dynamic
 global initialization, aggregates by value, weak symbols and assembly.
-C++ input, long double at native boundaries and AArch64 16-byte compare
-and exchange are unsupported. The Android link bypasses the compiler cache. Use explicit
-imports for Bionic functions, with aliases to avoid builtin names.
+Use explicit imports for Bionic functions, with aliases to avoid builtin names.
+Both Android modes reject long double at native boundaries and AArch64
+16-byte compare and exchange.
+
+### Isolated Android C++
+
+Pass all C++ sources for one library together with `--android-cxx`. For
+example, the following builds a library with a single entry point that
+catches a typed exception and returns a scalar.
+
+```bash
+build/hypercc-a64-android --android-cxx -std=c++23 -shared -O3 \
+  --export=exercise tests/android-cxx.cpp -o build/libexercise.so
+nm -D --defined-only build/libexercise.so
+```
+
+Exports must be `extern "C"` and explicitly `noexcept`. Use register-sized
+arithmetic values and pointers to plain caller-owned storage. Keep classes,
+function pointers, ownership and exceptions inside the module. User imports,
+host callbacks, user TLS and dynamic global initialization are unsupported.
+Do not unload a module that owns runtime or static state.
+
+Hypercc uses Bionic allocation, compiler-rt emulated TLS and its own C++
+runtime. Host threads can enter concurrently. Mutexes and shared ownership
+use synchronization from the first call. Thread creation belongs to the host.
+Catch exceptions inside the module and report errors in the return value.
+**An exception escaping a noexcept export calls abort directly.** A custom
+`std::set_terminate` handler will not run on this path.
+
+[The C++ test](../tests/android-cxx.sh) uses the NDK's API 29 static Bionic
+startup objects for ARM64 TLS alignment. It runs both optimization levels
+on x86-64 Linux and under AArch64 QEMU user mode, including four pthreads,
+typed catches, object cleanup, memory alignment and expected SIGABRT exits.
+Check dynamic loading and JNI separately on Android.
 
 ## Upstream compiler bootstrap
 

@@ -363,7 +363,7 @@ static void place_sections(LowerShared& sh, const Vec<Pair<Var*, u32>>& bounds) 
 
 class Lowerer {
     static bool native_callback(const Func* f) {
-        return target_android && f->dispatcher && !f->wrapper_dispatch
+        return target_android && !parse_setup.android_cxx && f->dispatcher && !f->wrapper_dispatch
             && interner().name(f->name).starts_with("__ftl_fnptr_call<");
     }
 

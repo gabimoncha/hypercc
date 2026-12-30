@@ -50,7 +50,8 @@ void Parser::finish_gates() {
                 more = true;
             } else ++i;
         auto it = runtime_.find("__ftl_thread_create");
-        bool threads = it != runtime_.end() && it->second->body;
+        // Android host threads can enter a module that never creates a thread.
+        bool threads = parse_setup.android_cxx || (it != runtime_.end() && it->second->body);
         if (threads && !thr_gated_.empty()) {
             for (Func* f : thr_gated_) lazy_queue_.push_back(f), f->gated = false;
             thr_gated_.clear();
@@ -957,6 +958,16 @@ Expr* Parser::cplx_binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
 }
 
 Expr* Parser::explicit_cast(Expr* e, Type* to) {
+    if (parse_setup.macho_closed && !in_runtime() && !unevaluated()) {
+        auto code = [](const Type* t) {
+            return t->kind == TypeKind::Func || (t->kind == TypeKind::Ptr && t->base->kind == TypeKind::Func);
+        };
+        if ((code(e->ty) || e->kind == ExprKind::FuncRef) && !code(to)
+            && to->kind != TypeKind::Bool && to->kind != TypeKind::Void)
+            fatal(e->loc, "--macho-closed cannot expose function IDs");
+        if (code(to) && !code(e->ty) && e->kind != ExprKind::FuncRef && !null_ptr_const(e))
+            fatal(e->loc, "--macho-closed cannot call native function pointers");
+    }
     if (sf_excess(e)) e->vec_elem = false;
     if (is_sf(to) && e->ty->is_enum) e = cast(e, promote(e->ty));
     if (!e->ty->is_class()) {

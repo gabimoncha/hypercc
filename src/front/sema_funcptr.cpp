@@ -134,7 +134,7 @@ Expr* Parser::func_address(Func* f, SrcLoc loc) {
     {
         // Use the existing address slots (including file-scope initializers)
         // so Android can lower each one to a loader-relocated code address.
-        if ((target_android && !in_runtime()) ||
+        if ((target_android && !parse_setup.android_cxx && !in_runtime()) ||
             ((f->attrs & FnAttr::Weak) && !f->runtime && !((!fn_ || static_init_) && f->body))) {
             Var* g = nullptr;
             for (auto& [wf, wg] : prog_.weak_addrs)
@@ -1846,7 +1846,7 @@ bool Parser::build_fn_dispatchers() {
                 ++(p->kind != TypeKind::Ref && p->is_float() ? floats : ints);
             }
             raw &= ints <= 5 && floats <= 8;
-            if (raw && from_data) raw_fn = runtime_func("__ftl_fnptr_raw");
+            if (raw && from_data && !parse_setup.macho_closed) raw_fn = runtime_func("__ftl_fnptr_raw");
             i64 span = 0;
             for (Func* f : *all) span = max(span, func_ids_[f]);
             table = raw && all->size() >= fp_table_min && usize(span) <= 32 * all->size() + 256;
@@ -1887,6 +1887,11 @@ bool Parser::build_fn_dispatchers() {
         bool wide = (open || (data_other && info.fty->variadic)) && !info.noproto && !info.wrapper && !(open ? fp_wide_fns_ : fp_data_fns_).empty()
             && fp_words(info.fty);
         auto no_function = [&](Stmt* to) {
+            if (parse_setup.macho_closed) {
+                // A native address or unknown ID must never fall through to a zero result.
+                to->list().push_back(expr_stmt(call(rt("__builtin_trap"), {}, loc), loc));
+                return;
+            }
             if (raw_fn && !wide) return returned(to, fp_raw_call(raw_fn, fn_, info.fty->base, loc));
             if (wide) {
                 if (raw_fn) to->list().push_back(fp_raw_test(raw_fn, fn_, info.fty->base, loc));

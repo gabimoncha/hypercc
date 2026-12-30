@@ -80,14 +80,19 @@ Program Parser::run() {
                 while (r->link) r = r->link;
                 if (!r->body) f->link = nullptr, r->link = f;
             }
-    if (user_malloc_ && runtime_func("__ftl_um_all"))
+    // Closed modules use the host heap. Keep calloc and aligned_alloc on
+    // the host too, away from the fallback allocator's metadata and errno.
+    if ((user_malloc_ || parse_setup.macho_closed || parse_setup.android_cxx) && runtime_func("__ftl_um_all"))
         for (auto [from, to] : {Pair<const char*, const char*>{"alloc", "alloc"}, {"node_take", "alloc"},
-                 {"node_alloc", "alloc"}, {"node_free", "node_free"}, {"", "calloc"}, {"alloc_exc", "alloc_exc"},
+                 {"node_alloc", "alloc"}, {"node_free", "node_free"}, {"", "calloc"},
+                 // Bionic free cannot consume the standalone emergency exception pool.
+                 {"alloc_exc", parse_setup.android_cxx ? "alloc" : "alloc_exc"},
                  {"alloc_aligned", "alloc_aligned"}, {"aligned", "aligned"}, {"vec_set_capacity", "vec_set_capacity"},
                  {"vec_set_capacity_slow", "vec_set_capacity"}, {"str_usable_for", "str_usable_for"}})
             if (String um = String("__ftl_um_all").substr(0, 9);
                 Func* r = runtime_func(*from ? um.substr(0, 6) + from : String(to)))
-                if (!r->link && !r->user_def) r->link = rt(um + to);
+                if (!r->link && !r->user_def && (!parse_setup.macho_closed || (*from && StringView(from) != "aligned")))
+                    r->link = rt(um + to);
     if (!asm_files_.empty()) define_asm_functions();
     if (!vtmpl_pending_.empty()) define_pending_var_templates();
     for (Var* g : explicit_vtmpls_)
@@ -251,6 +256,28 @@ Program Parser::run() {
     if (!prog_.main && !tu_main_lines_ && !parse_setup.main_optional) fatal("no definition of 'main'");
     if (target_android && global_init_ && !global_init_->body->list().empty())
         fatal("Android shared libraries do not support dynamic global initialization");
+    if (parse_setup.android_cxx) {
+        // Use the user-allocator variants above, with Bionic owning storage.
+        // No process startup, deferred frees, private heap or exit handlers.
+        for (const char* n : {"malloc", "free", "realloc", "malloc_usable_size", "abort"})
+            if (Func* f = runtime_func(n)) {
+                if (f->user_def || f->link) fatal("cannot replace Android runtime function '{}'", n);
+                f->body = nullptr;
+                prog_.host_names[f][1] = interner().intern(n) + 1;
+            }
+        for (auto [from, to] : {Pair{"__ftl_free_later", "free"}, {"__ftl_out_of_memory", "abort"},
+                               {"__ftl_aligned", "memalign"}, {"__ftl_um_aligned", "memalign"},
+                               {"__ftl_pure_virtual", "abort"}})
+            if (Func* f = runtime_func(from)) {
+                f->link = nullptr;
+                f->body = nullptr;
+                prog_.host_names[f][1] = interner().intern(to) + 1;
+            }
+        if (prog_.uncaught) {
+            prog_.uncaught->body = nullptr;
+            prog_.host_names[prog_.uncaught][1] = interner().intern("abort") + 1;
+        }
+    }
     if constexpr (target_has_host_names)
         if (!prog_.main && global_init_ && !global_init_->body->list().empty()) prog_.roots.push_back(global_init_);
     std::erase(prog_.globals, nullptr);

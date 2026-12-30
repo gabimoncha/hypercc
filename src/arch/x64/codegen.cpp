@@ -1287,7 +1287,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
             Block* b = u.add->block;
             if (!before.empty() && before[0].first->block != b) flush();
             Inst* base;
-            bool anchored = !u.value && symbols[u.at].size() > own_bases && only_address(u.add);
+            // An Android DSO has no standalone image-base anchor.
+            bool anchored = !target_android && !u.value && symbols[u.at].size() > own_bases && only_address(u.add);
             if (!anchored && u.at == b) continue;
             if (anchored) {
                 Inst* anchor = base_at(u.at, nullptr);
@@ -8397,6 +8398,10 @@ void generate(Function* f, const Module& m, const CodegenOptions& opts, FuncCode
                 return;
             }
     if (f->is_runtime && f->name == "__ftl_fnptr_raw") {
+        if (target_android && parse_setup.android_cxx) {
+            out.a.byte(0x0F), out.a.byte(0x0B); // unknown private function ID
+            return;
+        }
         for (u8 b : {0x48, 0x81, 0xFF, 0x00, 0x00, 0x01, 0x00, 0x72, 0x15, 0x49, 0x89, 0xFB, 0x48,
                      0x89, 0xF7, 0x48, 0x89, 0xD6, 0x48, 0x89, 0xCA, 0x4C, 0x89, 0xC1, 0x4D, 0x89,
                      0xC8, 0x41, 0xFF, 0xE3, 0x31, 0xC0, 0x31, 0xD2, 0x66, 0x0F, 0xEF, 0xC0, 0xC3})

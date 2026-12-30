@@ -22,6 +22,8 @@ struct ParseSetup {
     usize c_lib_begin = 0, c_lib_end = 0;
     bool main_optional = false;
     bool macho_object = false;
+    bool macho_closed = false;
+    bool android_cxx = false;
 };
 extern ParseSetup parse_setup;
 

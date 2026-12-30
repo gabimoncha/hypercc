@@ -9,6 +9,75 @@
 namespace Ftl::Backend {
 namespace {
 
+// API 24 uses compiler-rt's emulated TLS. Each private descriptor holds
+// size, alignment, runtime-assigned index and a null initializer pointer.
+// Materialize calls before optimization and register allocation so that
+// neither backend emits standalone thread-pointer addressing.
+void android_cxx_runtime(Module& m) {
+    // A DSO has no standalone thread launcher to switch mutexes and shared
+    // ownership to atomic operations. Publish that state in the initial image.
+    for (Global& g : m.globals) {
+        if (g.name != "__ftl_threaded") continue;
+        if (g.size != 4 || !g.zero || g.tls) fatal("unexpected Android threading flag layout");
+        g.data = {1, 0, 0, 0};
+        g.zero = false;
+    }
+    // These private Linux runtime helpers use the same kernel ABI on
+    // Android. Do not admit standalone startup, process or thread setup.
+    static const StringSet kernel_helpers{
+        "__ftl_fnptr_raw", "__ftl_heap_die", "__ftl_err_puts", "__ftl_stdout_is_tty",
+        "__ftl_flush_raw", "__ftl_put_fmt_real", "__ftl_fd_write", "__ftl_fbuf_write",
+        "__ftl_wseek", "__ftl_wflush", "__ftl_write_fd", "__ftl_futex_wait",
+        "__ftl_futex_wake", "__ftl_futex_wait_ns", "__ftl_gettid"};
+    static const StringSet tls{
+        "__ftl_exc_active", "__ftl_exc_parked", "__ftl_exc_obj", "__ftl_exc_type",
+        "__ftl_exc_hobj", "__ftl_exc_htype", "__ftl_cap_depth", "__ftl_cap_stack",
+        "__ftl_cap_room", "__ftl_cap", "__ftl_tid", "__ftl_fmt_direct", "__ftl_fmt_base",
+        "__ftl_fmt_fail", "__ftl_sink_cap", "__ftl_sink_n", "__ftl_sink_room",
+        "__ftl_sink_p", "__ftl_strerror_buf", "__ftl_fmt_rmode", "__ftl_fmt_long",
+        "__ftl_dg", "__ftl_big", "__ftl_out_held", "errno"};
+    auto* lookup = arena().make<Function>();
+    lookup->name = "__emutls_get_address";
+    lookup->params = {ptr_ty};
+    lookup->ret_ty = ptr_ty;
+    lookup->undefined = true;
+    m.host_imports[lookup] = {"env", lookup->name};
+    Vec<i32> descriptors(m.globals.size(), -1);
+    for (auto* f : m.funcs) {
+        for (auto* b : f->blocks) {
+            for (usize k = 0; k < b->insts.size(); ++k) {
+                Inst* i = b->insts[k];
+                if (i->op == Op::Syscall && (asm_kind(i) == AsmOp::ThreadPtr ||
+                    (asm_kind(i) == AsmOp::Syscall && (!f->is_runtime || !kernel_helpers.contains(f->name)))))
+                    fatal("unsupported Android C++ process runtime in '{}'", f->name);
+                if (i->op != Op::GlobalAddr || i->imm < 0 || !m.globals[i->imm].tls) continue;
+                i32& id = descriptors[i->imm];
+                if (id < 0) {
+                    auto& g = m.globals[i->imm];
+                    if (!g.zero || !tls.contains(g.name))
+                        fatal("unsupported Android C++ TLS: '{}'", g.name);
+                    u64 control[] = {g.size, g.align, 0, 0};
+                    Global desc;
+                    desc.name = "emutls." + g.name;
+                    desc.zero = false;
+                    desc.size = sizeof control;
+                    desc.data.resize(desc.size);
+                    std::memcpy(desc.data.data(), control, desc.size);
+                    id = i32(m.globals.size());
+                    m.globals.push_back(std::move(desc));
+                }
+                Inst* arg = IRBuilder(*f).at(b, k).make(Op::GlobalAddr, ptr_ty);
+                arg->imm = id;
+                i->op = Op::Call;
+                i->callee = lookup;
+                i->ops = {arg};
+            }
+        }
+    }
+    m.exc_flag = -1;
+    m.global_uses_ready = false;
+}
+
 // The dispatcher receives the function pointer as the last integer argument.
 // A tail branch leaves all scalar arguments and the return address in place.
 void callback_branch(String& text, const Function& f) {
@@ -123,6 +192,7 @@ static void write_android_object(const char* path, LinkImage& img, IR::Module& m
         o.symbol(o.name(name), ELF64_ST_INFO(STB_GLOBAL, STT_FUNC), O::Text, f->text_pos);
     }
     UnorderedMap<const Function*, O::Ref> targets;
+    UnorderedMap<String, u32> imports;
     auto function = [&](const Function* f) -> O::Ref {
         if (f->text_pos >= 0) return {O::Text, f->text_pos};
         auto [it, fresh] = targets.try_emplace(f);
@@ -133,7 +203,8 @@ static void write_android_object(const char* path, LinkImage& img, IR::Module& m
         } else {
             auto imp = m.host_imports.find(f);
             if (imp == m.host_imports.end()) fatal("unresolved Android function '{}'", f->name);
-            u32 id = o.symbol(o.name(imp->second.second), ELF64_ST_INFO(STB_GLOBAL, STT_FUNC), SHN_UNDEF, 0);
+            auto& id = imports[imp->second.second];
+            if (!id) id = o.symbol(o.name(imp->second.second), ELF64_ST_INFO(STB_GLOBAL, STT_FUNC), SHN_UNDEF, 0);
             it->second = {id, 0};
         }
         return it->second;
@@ -171,6 +242,16 @@ static void write_android_object(const char* path, LinkImage& img, IR::Module& m
         u32 word = 0;
         if (!target_is_x64) std::memcpy(&word, img.code + r.at, sizeof word);
         switch (r.kind) {
+            case RelocKind::TableRel32:
+                if (r.func->table_pos < 0) fatal("missing Android dispatch table");
+                o.relocate(O::TextRel, r.at, {O::Text, r.func->table_pos}, R_X86_64_PC32, -4);
+                break;
+            case RelocKind::FuncTable64: {
+                if (r.func->text_pos < 0) fatal("missing Android dispatch target");
+                i64 offset = r.func->text_pos - r.addend;
+                std::memcpy(o.bytes[O::Text].data() + r.at, &offset, sizeof offset);
+                break;
+            }
             case RelocKind::CallRel32:
                 o.relocate(O::TextRel, r.at, function(r.func), R_X86_64_PLT32, -4);
                 break;
@@ -210,6 +291,11 @@ static void link_android(Executable& exe, const String& output, const Vec<String
                      "-z", "now", "-z", "noexecstack", "-z", "max-page-size=16384", "-soname",
                      output.substr(output.rfind('/') + 1), "-o", output, obj};
     args.insert(args.end(), libs.begin(), libs.end());
+    if (parse_setup.android_cxx) {
+        args.push_back("--exclude-libs=ALL");
+        args.push_back(toolchain + "/lib/clang/18/lib/linux/libclang_rt.builtins-" +
+                       (target_is_x64 ? "x86_64" : "aarch64") + "-android.a");
+    }
     args.push_back(toolchain + "/sysroot/usr/lib/" + (target_is_x64 ? "x86_64" : "aarch64") + "-linux-android/24/libc.so");
     Vec<char*> argv;
     for (auto& arg : args) argv.push_back(arg.data());

@@ -3,6 +3,8 @@
 hypercc is an experimental fork of Rysana's FTLC 0.5.6, a C23 and C++23 compiler with its own runtime and library.
 The experimental library targets produce [native arm64 Mach-O objects](docs/macho.md)
 and [Android ELF shared libraries](docs/build.md#android-shared-libraries).
+Android's opt-in [isolated C++ mode](docs/build.md#isolated-android-c)
+keeps exceptions and C++ objects private behind flat C exports.
 
 - Rysana reports testing upstream FTLC against GCC and Clang on tens of millions of programs and real-world projects.
   The fork has separate, narrower test coverage.
@@ -16,6 +18,20 @@ and [Android ELF shared libraries](docs/build.md#android-shared-libraries).
 ## Build
 
 [Build hypercc from source](docs/install.md). The release checksums refer to the upstream bootstrap compiler.
+
+## Closed C++ modules on Apple silicon
+
+Use [`--macho-cxx --macho-closed`](docs/macho.md#closed-c-modules) with
+`--emit-macho=arm64-macos`, `arm64-ios-simulator` or `arm64-ios` to compile
+all sources together behind named C exports. This experimental mode runs
+unmodified Yoga layout code using its no-exceptions path. The module owns
+its C++ types, function IDs and static data. Link the small
+[Apple Clang adapter](src/os/macos/closed.cpp) once with the host.
+
+Serialize host calls into the same module. The compiler rejects exception handling, virtual dispatch, user imports,
+pointer results and module TLS. A failed runtime check or throwing allocation
+terminates the process. Keep the default freestanding mode for modules that
+call host imports. Run `bash tests/macho-closed.sh build/hypercc` on Apple silicon.
 
 ## More
 
