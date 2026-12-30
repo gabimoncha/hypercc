@@ -230,13 +230,15 @@ Stmt* Parser::try_stmt(SrcLoc loc, Vec<Stmt*>* prefix, bool rethrow, const TryPa
     }
     try_fn_ = outer_try;
     try_depth_ = outer_try_depth;
-    Var* cap_level = new_temp(int_type, loc);
+    // Closed Apple objects reject the executable's output capture runtime.
+    Var* cap_level = parse_setup.macho_exceptions ? nullptr : new_temp(int_type, loc);
     Var* outer_obj = new_temp(ptr(void_type), loc);
     Var* outer_type = new_temp(int_type, loc);
     Var* outer_active = new_temp(int_type, loc);
     {
         Stmt* b = mk_stmt(StmtKind::Block, loc);
-        b->list().push_back(expr_stmt(assign(var_ref(cap_level, loc), rt_call(HookId::rt_cap_level, {}, loc)), loc));
+        if (cap_level)
+            b->list().push_back(expr_stmt(assign(var_ref(cap_level, loc), rt_call(HookId::rt_cap_level, {}, loc)), loc));
         b->list().push_back(expr_stmt(assign(var_ref(outer_obj, loc), var_ref(exc_obj_, loc)), loc));
         b->list().push_back(expr_stmt(assign(var_ref(outer_type, loc), var_ref(exc_type_, loc)), loc));
         b->list().push_back(expr_stmt(assign(var_ref(outer_active, loc), var_ref(exc_active_, loc)), loc));
@@ -370,7 +372,8 @@ Stmt* Parser::try_stmt(SrcLoc loc, Vec<Stmt*>* prefix, bool rethrow, const TryPa
         {
             Stmt* b = mk_stmt(StmtKind::Block, hl);
             if (rec_init) b->list().push_back(rec_init);
-            b->list().push_back(expr_stmt(rt_call(HookId::rt_cap_unwind, {var_ref(cap_level, hl)}, hl), hl));
+            if (cap_level)
+                b->list().push_back(expr_stmt(rt_call(HookId::rt_cap_unwind, {var_ref(cap_level, hl)}, hl), hl));
             b->list().push_back(h->body);
             h->body = b;
         }

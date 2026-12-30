@@ -889,6 +889,10 @@ struct Module {
     Vec<bool> string_used;
     Function* main = nullptr;
     i64 exc_flag = -1;
+#if defined(HYPERCC_ANDROID)
+    Function* exc_lookup = nullptr;
+    i32 exc_descriptor = -1;
+#endif
     bool lazy_guards = false;
     bool global_uses_ready = false;
     bool avx2 = false;

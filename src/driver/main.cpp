@@ -273,6 +273,7 @@ struct Options {
     bool reactor = false;
     bool macho_cxx = false;
     bool macho_closed = false;
+    bool macho_exceptions = false;
     bool strip = false;
     bool c_before_c23 = false;
     bool gnu89_inline = false;
@@ -518,6 +519,7 @@ constexpr Pair<const char*, const char*> help_topics[] = {
     {"env",
      "NO_COLOR, FORCE_COLOR\tcolors off, or on through a pipe\n"
      "FTLC_CACHE=1\tuse the cache for every compile\n"
+     "FTLC_CACHE=link\tcache final builds only, skipping -c (Linux)\n"
      "FTLC_CACHE_DIR\tthe cache directory (see --cache=stats for the path)\n"
      "FTLC_CACHE_SIZE\tthe cache's largest size (default: 2G)\n"
      "FTLC_JOBS\tthe default thread count (as -j)\n"
@@ -552,7 +554,8 @@ String target_topic() {
     if constexpr (Ftl::target_os_macos)
         t += "--emit-macho=<target>\tnative C object for arm64-ios, arm64-ios-simulator or arm64-macos\n"
              "--macho-cxx\tallow C++ with extern \"C\" boundaries in --emit-macho\n"
-             "--macho-closed\tclosed C++ module with private state and no exceptions\n";
+             "--macho-closed\tclosed C++ module with private state\n"
+             "--macho-exceptions\tprivate exceptions inside noexcept closed modules\n";
     t += "-fsanitize=undefined\tcheck for undefined behavior while the program\n"
          "\truns (gcc's checks and names)\n"
          "-ftrapv\tsigned overflow ends the program\n"
@@ -709,7 +712,8 @@ String help_lines(StringView text, bool c) {
     if constexpr (Ftl::target_os_macos)
         out += help_lines("--emit-macho=<target>\tnative C object for arm64-ios, arm64-ios-simulator or arm64-macos\n"
                           "--macho-cxx\tallow freestanding C++ with extern \"C\" boundaries in --emit-macho\n"
-                          "--macho-closed\tclosed C++ module with private state and no exceptions\n", c);
+                          "--macho-closed\tclosed C++ module with private state\n"
+                          "--macho-exceptions\tprivate exceptions inside noexcept closed modules\n", c);
     out += String("\n") + H + "Topics" + R + " (" + name + " help <topic>):\n  ";
     for (auto [n, text] : help_topics) out += String(D) + n + R + "  ";
     out += String(D) + "all" + R + "\n\n";
@@ -955,6 +959,7 @@ Options parse_args(int argc, char** argv) {
         else if (a == "-c") o.compile_only = true;
         else if (Ftl::target_os_macos && a == "--macho-cxx") o.macho_cxx = true;
         else if (Ftl::target_os_macos && a == "--macho-closed") o.macho_closed = true;
+        else if (Ftl::target_os_macos && a == "--macho-exceptions") o.macho_exceptions = true;
         else if (Ftl::target_os_macos && a.starts_with("--emit-macho=")) {
             using Platform = Ftl::Backend::MachOPlatform;
             if (o.macho_object != Platform::None) option_error("duplicate --emit-macho");
@@ -1307,9 +1312,10 @@ Options parse_args(int argc, char** argv) {
         }
         else o.inputs.push_back(argv[i]), o.input_langs.push_back(o.lang);
     }
+    if (o.macho_exceptions && !o.macho_closed) option_error("--macho-exceptions requires --macho-closed");
     if (o.macho_closed) {
         if (!o.macho_cxx) option_error("--macho-closed requires --macho-cxx");
-        o.predefs += "#undef __cpp_exceptions\n#undef __EXCEPTIONS\n";
+        if (!o.macho_exceptions) o.predefs += "#undef __cpp_exceptions\n#undef __EXCEPTIONS\n";
     }
     if (o.macho_cxx && o.macho_object == Ftl::Backend::MachOPlatform::None)
         option_error("--macho-cxx requires --emit-macho");
@@ -3397,6 +3403,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     bool native_object = opt.macho_object != Backend::MachOPlatform::None;
     parse_setup.macho_object = native_object;
     parse_setup.macho_closed = opt.macho_closed;
+    parse_setup.macho_exceptions = opt.macho_exceptions;
     parse_setup.android_cxx = opt.android_cxx;
     parse_setup.main_optional = opt.assembly || object || opt.reactor || native_object;
     Program prog = parse(lx, user_start, cxx);
@@ -3493,7 +3500,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (native_object) {
         if (prog.main) fatal("--emit-macho requires sources without main");
         if (opt.macho_closed && !cxx) fatal("--macho-closed requires C++");
-        if (opt.macho_closed && prog.exc_active) fatal("--macho-closed does not support exceptions");
+        if (opt.macho_closed && !opt.macho_exceptions && prog.exc_active)
+            fatal("--macho-closed does not support exceptions without --macho-exceptions");
         if (cxx && !opt.macho_cxx) fatal("--emit-macho requires --macho-cxx for C++ sources");
         if (cxx) {
             // Inside the module C++ types are private. At its boundary accept
@@ -3503,7 +3511,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             };
             auto flat = [&](const Type* t) {
                 return scalar(t) || (t->is_ptr() && !t->mem_of && !t->nullp
-                                     && (t->base->kind == TypeKind::Void || scalar(t->base)));
+                                     && ((!opt.macho_exceptions && t->base->kind == TypeKind::Void) || scalar(t->base)));
             };
             UnorderedSet<u32> boundary;
             for (const auto& [f, names] : prog.host_names) {
@@ -3513,9 +3521,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                     fatal(f->loc, "--macho-cxx requires extern \"C\" imports and exports");
                 if (!boundary.insert(f->name).second)
                     fatal(f->loc, "--macho-cxx does not support overloaded entry points");
-                if (f->may_throw || f->exc_checks)
+                if (opt.macho_exceptions && (!f->is_noexcept || !f->strict_noexcept || f->may_throw))
+                    fatal(f->loc, "--macho-exceptions requires strict noexcept exports");
+                if (!opt.macho_exceptions && (f->may_throw || f->exc_checks))
                     fatal(f->loc, "--macho-cxx does not support exceptions");
-                if (f->va || (f->ty->base->kind != TypeKind::Void && !flat(f->ty->base))
+                if (f->va || f->ty->variadic || (f->ty->base->kind != TypeKind::Void && !flat(f->ty->base))
                     || !std::ranges::all_of(f->ty->params, flat))
                     fatal(f->loc, "--macho-cxx requires a flat C signature");
             }
@@ -3550,6 +3560,14 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 if (n == "__ftl_free_later") host = "hypercc_macho_free_later";
                 if (n == "__ftl_str_usable") host = "malloc_size";
                 if (n == "__ftl_out_of_memory" || n == "__ftl_uncaught" || n == "__ftl_hard_index_die") host = "abort";
+                if (opt.macho_exceptions) {
+                    if (n == "__ftl_pure_virtual") host = "abort";
+                    if (n == "__ftl_mutex_lock") host = "os_unfair_lock_lock";
+                    if (n == "__ftl_mutex_unlock") host = "os_unfair_lock_unlock";
+                    if (n == "__ftl_guard_acquire") host = "hypercc_macho_guard_acquire";
+                    if (n == "__ftl_guard_release") host = "hypercc_macho_guard_release";
+                    if (n == "__ftl_guard_abort") host = "hypercc_macho_guard_abort";
+                }
                 if (n == "__ftl_assert_fail") host = "hypercc_macho_assert";
                 if (n == "vfprintf") host = "hypercc_macho_vfprintf";
                 if (n == "__ftl_terminate_report") host = "hypercc_macho_terminate";
@@ -3588,7 +3606,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     lo.strict_aliasing = opt.link.strict_aliasing && !lx.may_alias;
     lo.debug = opt.link.debug || !opt.facts.empty();
     lo.debug_vars = opt.link.debug && opt.opt_level == 0;
-    lo.call_scan = opt.opt_level == 0 && !opt.android_cxx;
+    lo.call_scan = opt.opt_level == 0 && !opt.android_cxx && !opt.macho_exceptions;
     lo.nonnull = opt.opt_level >= 2 && !sanitize.checks && opt.link.delete_null_checks;
     Vec<String> unit_names;
     if (units && units->size() > 1) {
@@ -3609,8 +3627,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     linked = &prog;
     if (!dropped_members.empty()) IR::undefined_vars_hook = [] { link_again(*linked, {}); };
     IR::Module mod = IR::lower(prog, lo);
+#if defined(FTL_OS_MACOS)
+    if (opt.macho_exceptions) Backend::macho_exception_runtime(mod, prog);
+#endif
 #if defined(HYPERCC_ANDROID)
-    if (opt.android_cxx) Backend::android_cxx_runtime(mod);
+    if (opt.android_cxx) Backend::android_cxx_runtime(mod, opt.opt_level >= 3);
 #endif
     if (native_object) {
         // Check the export graph before whole-program folding can turn an
@@ -3621,7 +3642,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 if (n == "set_terminate" || n == "get_terminate")
                     fatal("--macho-closed does not support custom terminate handlers");
             }
-            if (f->dispatch_of())
+            if (f->dispatch_of() && !opt.macho_exceptions)
                 fatal("--macho-cxx does not support virtual dispatch");
             if (f->dispatcher && !opt.macho_closed)
                 fatal("--emit-macho does not support indirect calls. Register an export_name callback in the host");
@@ -3644,7 +3665,12 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                     "__ftl_vec_push_slot", "__ftl_vec_regrow_zeroed", "__ftl_vec_reserve", "__ftl_vec_resize",
                     "__ftl_vec_resize_uninit", "__ftl_word", "__ftl_zeros"
                 };
-                if (!std::ranges::contains(helpers, StringView(f->name)))
+                static constexpr StringView exception_helpers[] = {
+                    "__builtin_expect", "__ftl_str_eq_raw", "__ftl_str_cat", "__ftl_str_cat_slow",
+                    "__ftl_str_append_raw", "__ftl_str_append_slow"
+                };
+                if (!std::ranges::contains(helpers, StringView(f->name))
+                    && !(opt.macho_exceptions && std::ranges::contains(exception_helpers, StringView(f->name))))
                     fatal("--macho-closed unsupported runtime function '{}'", f->name);
             }
             for (const IR::Inst* i : insts_of(*f)) {
@@ -3656,7 +3682,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                     if (g.tls) fatal("--macho-closed does not support TLS");
                     // This flag is set by the executable's thread startup.
                     // Folding it to zero in a host library can elide synchronization.
-                    if (g.name == "__ftl_threaded") fatal("--macho-closed cannot infer host threading");
+                    if (g.name == "__ftl_threaded" && !(opt.macho_exceptions && f->is_runtime))
+                        fatal("--macho-closed cannot infer host threading");
                 }
                 if (!opt.macho_closed && i->op == IR::Op::GlobalAddr)
                     fatal("--emit-macho supports text only. Cannot reference global '{}' in '{}'",
@@ -3666,6 +3693,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 if (opt.macho_closed && i->op == IR::Op::Syscall) {
                     AsmOp op = asm_kind(i);
                     if (op == AsmOp::AtomicCas && ((asm_arg(i) & 15) == 4 || (asm_arg(i) & 15) == 8)) continue;
+                    if (opt.macho_exceptions && op == AsmOp::AtomicXadd && (asm_arg(i) & 15) == 8) continue;
                     if (op != AsmOp::AtomicLoad && op != AsmOp::AtomicStore && op != AsmOp::Barrier
                         && op != AsmOp::Mfence && op != AsmOp::Trap)
                         fatal("--macho-closed unsupported assembly or atomic operation in '{}'", f->name);
@@ -4074,7 +4102,7 @@ int main_on_large_stack(int argc, char** argv) {
     catch_crashes(opt.inputs);
     if (wp.source_dep_target && opt.deps && opt.input)
         opt.dep_target = make_quote(source_stem(opt.input) + ".o");
-    BuildCache::Config cache_cfg = BuildCache::config(cache_flag);
+    BuildCache::Config cache_cfg = BuildCache::config(cache_flag, false, opt.compile_only);
     Hash128 key, pack_key;
     if (!target_android && cache_cfg.enabled && cache_key(opt, argc, argv, cache_cfg, key, pack_key)) {
         static CacheSession session;

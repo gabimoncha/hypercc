@@ -28,10 +28,13 @@ unmodified Yoga layout code using its no-exceptions path. The module owns
 its C++ types, function IDs and static data. Link the small
 [Apple Clang adapter](src/os/macos/closed.cpp) once with the host.
 
-Serialize host calls into the same module. The compiler rejects exception handling, virtual dispatch, user imports,
-pointer results and module TLS. A failed runtime check or throwing allocation
-terminates the process. Keep the default freestanding mode for modules that
-call host imports. Run `bash tests/macho-closed.sh build/hypercc` on Apple silicon.
+By default, serialize host calls and use the non-throwing implementation.
+Add [`--macho-exceptions`](docs/macho.md#private-exceptions) for private
+throws and catches behind `extern "C"` `noexcept` exports. Exception state
+is isolated by module and thread. Both modes reject user imports, pointer
+results and user TLS. Keep the default freestanding mode for modules that
+call host imports. Run `bash tests/macho-closed.sh build/hypercc` and
+`bash tests/macho-exceptions.sh build/hypercc` on Apple silicon.
 
 ## More
 

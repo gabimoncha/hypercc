@@ -93,3 +93,26 @@ For iOS, change the emitter target and compile the adapter and caller with Apple
 - Serialize calls into a module in the host. The compiler rejects references to the executable's thread flag because host threads bypass its startup hooks. The adapter uses a pthread key for delayed frees so a host destructor can call an export during thread teardown. Aligned allocations round up with overflow checking before calling Darwin.
 
 The [regression test](../tests/macho-closed.sh) builds a complete module and caller at both optimization levels and checks rejected inputs.
+
+### Private exceptions
+
+Add `--macho-exceptions` to the closed module command above to keep C++ exception support enabled. Every export must be explicitly `extern "C"` and `noexcept`. Use scalar arguments or pointers to scalar buffers. Opaque `void*` arguments and pointer results are rejected. For example:
+
+```cpp
+static int positive(int n) {
+    if (n < 0) throw n;
+    return n;
+}
+extern "C" __attribute__((export_name("checked"))) int checked(int n) noexcept {
+    try { return positive(n); }
+    catch (int) { return 0; }
+}
+```
+
+Keep all C++ objects, virtual calls, throws, catches and rethrows inside the single compiled unit. The compiler uses its own exception flags and type IDs. The adapter owns per-thread storage keyed by module-local symbols. An exception escaping a `noexcept` boundary aborts the process. No native unwinding, custom termination handlers, arbitrary thread-local variables, stream capture or cross-compiler C++ ABI is provided.
+
+The host can call independent exports concurrently. Synchronize shared application state separately. The runtime enables atomic reference counts, uses exclusive instructions for 64-bit fetch-add, and routes ordinary mutex lock/unlock and function-local static initialization through Darwin. Avoid code requiring teardown of static objects, thread creation or dynamic unloading. The host still owns startup and exit. Allocation failure can abort.
+
+Library support depends on which runtime helpers remain after optimization. Calls such as `vector::at`, `vector::reserve` and `std::stoi` can require unsupported string or TLS helpers. The adapter does not implement `try_lock`, recursive or shared mutexes, condition variables or `std::call_once`. Check each optimization level you intend to use.
+
+The [exception regression](../tests/macho-exceptions.sh) covers concurrent nested throws, rethrows, destructor cleanup, contended static initialization with two failed attempts, uncaught termination and invalid exports at both optimization levels.

@@ -5,6 +5,65 @@
 #include <cstdlib>
 #include <pthread.h>
 
+// A function-local static's fast path reads its guard with LDAR. Zero
+// permits initialization, negative means busy, positive means complete.
+namespace {
+pthread_mutex_t guard_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t guard_changed = PTHREAD_COND_INITIALIZER;
+
+void publish_guard(long* guard, long value) noexcept {
+    if (pthread_mutex_lock(&guard_lock)) std::abort();
+    __atomic_store_n(guard, value, __ATOMIC_RELEASE);
+    if (pthread_cond_broadcast(&guard_changed) || pthread_mutex_unlock(&guard_lock)) std::abort();
+}
+}
+
+extern "C" int hypercc_macho_guard_acquire(long* guard) noexcept {
+    if (pthread_mutex_lock(&guard_lock)) std::abort();
+    long value;
+    while ((value = __atomic_load_n(guard, __ATOMIC_ACQUIRE)) < 0)
+        if (pthread_cond_wait(&guard_changed, &guard_lock)) std::abort();
+    if (!value) __atomic_store_n(guard, -1L, __ATOMIC_RELEASE);
+    if (pthread_mutex_unlock(&guard_lock)) std::abort();
+    return !value;
+}
+
+extern "C" void hypercc_macho_guard_release(long* guard, long* sequence) noexcept {
+    publish_guard(guard, __atomic_add_fetch(sequence, 1L, __ATOMIC_RELAXED));
+}
+
+extern "C" void hypercc_macho_guard_abort(long* guard) noexcept {
+    publish_guard(guard, 0);
+}
+
+extern "C" void* hypercc_macho_exception_slot(const void* key) noexcept {
+    // Keep addresses stable across nested throws. One pthread key per adapter
+    // avoids consuming six system keys per module and permits late reentry.
+    struct Slot {
+        const void* key;
+        Slot* next;
+        alignas(8) unsigned char storage[8];
+    };
+    static pthread_key_t slots;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    if (pthread_once(&once, [] {
+            if (pthread_key_create(&slots, [](void* p) {
+                    while (auto* slot = static_cast<Slot*>(p)) {
+                        p = slot->next;
+                        std::free(slot);
+                    }
+                })) std::abort();
+        })) std::abort();
+    auto* head = static_cast<Slot*>(pthread_getspecific(slots));
+    for (auto* s = head; s; s = s->next)
+        if (s->key == key) return s->storage;
+    auto* slot = static_cast<Slot*>(std::calloc(1, sizeof(Slot)));
+    if (!slot || pthread_setspecific(slots, slot)) std::abort();
+    slot->key = key;
+    slot->next = head;
+    return slot->storage;
+}
+
 extern "C" void* hypercc_macho_aligned_alloc(std::size_t alignment, std::size_t size) noexcept {
     if (!alignment || (alignment & (alignment - 1))) return nullptr;
     if (alignment <= alignof(std::max_align_t)) return std::malloc(size);

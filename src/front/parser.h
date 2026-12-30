@@ -23,6 +23,7 @@ struct ParseSetup {
     bool main_optional = false;
     bool macho_object = false;
     bool macho_closed = false;
+    bool macho_exceptions = false;
     bool android_cxx = false;
 };
 extern ParseSetup parse_setup;

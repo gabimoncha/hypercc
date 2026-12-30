@@ -11,6 +11,50 @@ using namespace IR;
 
 namespace {
 
+// Lower only the six zero-initialized slots created by Parser::init_exceptions.
+// The addresses of their local data symbols identify the slots to the adapter,
+// even when several independent modules share one adapter in a host.
+void macho_exception_runtime(Module& m, const Program& prog) {
+    for (Global& g : m.globals) {
+        if (g.name != "__ftl_threaded") continue;
+        if (g.size != 4 || !g.zero || g.tls) fatal("unexpected Apple threading flag layout");
+        g.data = {1, 0, 0, 0};
+        g.zero = false;
+    }
+    if (!prog.exc_active) return;
+    constexpr StringView slots[] = {
+        "__ftl_exc_active", "__ftl_exc_obj", "__ftl_exc_type",
+        "__ftl_exc_hobj", "__ftl_exc_htype", "__ftl_exc_parked"
+    };
+    i32 first = prog.exc_active->id;
+    for (usize n = 0; n < std::size(slots); ++n) {
+        if (first + n >= m.globals.size()) fatal("missing Apple exception slots");
+        Global& g = m.globals[first + n];
+        if (g.name != slots[n] || !g.tls || !g.zero || g.size > 8 || g.align > 8)
+            fatal("unexpected Apple exception slot layout");
+        g.tls = false;
+    }
+    auto* lookup = arena().make<Function>();
+    lookup->name = "hypercc_macho_exception_slot";
+    lookup->params = {ptr_ty};
+    lookup->ret_ty = ptr_ty;
+    lookup->undefined = true;
+    m.host_imports[lookup] = {"env", lookup->name};
+    for (Function* f : m.funcs)
+        for (auto* b : f->blocks)
+            for (usize k = 0; k < b->insts.size(); ++k) {
+                Inst* i = b->insts[k];
+                if (i->op != Op::GlobalAddr || i->imm < first || usize(i->imm - first) >= std::size(slots)) continue;
+                Inst* key = IRBuilder(*f).at(b, k).make(Op::GlobalAddr, ptr_ty);
+                key->imm = i->imm;
+                i->op = Op::Call;
+                i->callee = lookup;
+                i->ops = {key};
+            }
+    m.exc_flag = -1;
+    m.global_uses_ready = false;
+}
+
 constexpr u64 image_base = 0x100000000;
 constexpr u64 page = os_info.max_page;
 constexpr usize headers_size = 4096;

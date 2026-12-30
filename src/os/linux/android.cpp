@@ -11,9 +11,9 @@ namespace {
 
 // API 24 uses compiler-rt's emulated TLS. Each private descriptor holds
 // size, alignment, runtime-assigned index and a null initializer pointer.
-// Materialize calls before optimization and register allocation so that
-// neither backend emits standalone thread-pointer addressing.
-void android_cxx_runtime(Module& m) {
+// Materialize calls before register allocation so that neither backend
+// emits standalone thread-pointer addressing.
+void android_cxx_runtime(Module& m, bool defer_flag) {
     // A DSO has no standalone thread launcher to switch mutexes and shared
     // ownership to atomic operations. Publish that state in the initial image.
     for (Global& g : m.globals) {
@@ -41,6 +41,7 @@ void android_cxx_runtime(Module& m) {
     lookup->params = {ptr_ty};
     lookup->ret_ty = ptr_ty;
     lookup->undefined = true;
+    lookup->keeps_exc_flag = true;
     m.host_imports[lookup] = {"env", lookup->name};
     Vec<i32> descriptors(m.globals.size(), -1);
     for (auto* f : m.funcs) {
@@ -66,6 +67,13 @@ void android_cxx_runtime(Module& m) {
                     id = i32(m.globals.size());
                     m.globals.push_back(std::move(desc));
                 }
+                // Preserve the private flag's identity through inlining and
+                // exception dataflow. Only the surviving accesses need TLS.
+                if (defer_flag && i->imm == m.exc_flag) {
+                    m.exc_lookup = lookup;
+                    m.exc_descriptor = id;
+                    continue;
+                }
                 Inst* arg = IRBuilder(*f).at(b, k).make(Op::GlobalAddr, ptr_ty);
                 arg->imm = id;
                 i->op = Op::Call;
@@ -74,7 +82,7 @@ void android_cxx_runtime(Module& m) {
             }
         }
     }
-    m.exc_flag = -1;
+    if (!m.exc_lookup) m.exc_flag = -1;
     m.global_uses_ready = false;
 }
 

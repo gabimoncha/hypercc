@@ -40,6 +40,11 @@ hypercc --diff-opt main.c      # run at -O0 and -O3 and compare the output
 hypercc --facts=facts.json main.c   # what the optimizer did, as JSON
 ```
 
+On Linux, set `FTLC_CACHE=link` in a Make or Ninja build to cache the final compiler command while leaving
+`-c` to the build system. On x86-64 the final command can reuse machine code for unchanged functions after
+an edit. It still parses the program and checks headers. Explicit `--cache` and `--cache=off` override the
+environment setting. Set `FTLC_CACHE_DIR` to a directory with trusted writers.
+
 On Linux, `FTLC_UNIT_JOBS=4 hypercc -j8 -c a.c b.c c.c d.c` compiles up to four of the sources at once (largest
 first), each with its share of the threads (here two); `-fsyntax-only` too. The default is one source at a time.
 Diagnostics show in the order the command names the sources, and the exit status is the worst. Each source

@@ -37,7 +37,7 @@ struct DataFix {
     RelocKind kind;
 };
 bool pie_output = target_os_macos;
-bool closed_cas = false;
+bool closed_atomics = false;
 void mov_addr(A64Asm& a, Vec<DataFix>& fixes, u32 r, i32 index, bool is_string, bool tls) {
     if (pie_output && !tls) {
         fixes.push_back({u32(a.pos()), index, 0, is_string, RelocKind::A64AdrPage21});
@@ -191,7 +191,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     static bool in_place_asm(const Inst* i) {
         if (i->op != Op::Syscall) return false;
-        if (closed_cas && asm_kind(i) == AsmOp::AtomicCas) return false;
+        if (closed_atomics && (asm_kind(i) == AsmOp::AtomicCas || asm_kind(i) == AsmOp::AtomicXadd)) return false;
         switch (asm_kind(i)) {
             case AsmOp::Pause:
             case AsmOp::Isb:
@@ -3214,6 +3214,18 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 a_.ins(mov_reg(1, X0, T0));
                 break;
             }
+            case AsmOp::AtomicXadd: {
+                // Private exception and shared_ptr counts. x0=p, x1=delta.
+                // Keep p intact until the exclusive store succeeds.
+                usize loop = a_.pos();
+                a_.ins(ldaxr(3, T0, X0));
+                a_.ins(add_reg(1, T1, T0, 1));
+                a_.ins(stlxr(3, S0, T1, X0));
+                a_.ins(cbnz(0, S0, i64(loop) - i64(a_.pos())));
+                a_.ins(dmb_ish());
+                a_.ins(mov_reg(1, X0, T0));
+                break;
+            }
             case AsmOp::AtomicNand: {
                 usize loop = a_.pos();
                 a_.ins(ldaxr(size, X0, 1));
@@ -4602,7 +4614,7 @@ void Executable::begin(IR::Module& m) {
     m_ = &m;
     A64Asm& a = s_->entry.a;
     pie_output = target_os_macos || opts_.pie;
-    closed_cas = opts_.macho_closed;
+    closed_atomics = opts_.macho_closed;
     if (target_android || opts_.macho_object != MachOPlatform::None) return;
     Function* exit_fn = find_function(m, "__ftl_exit");
     s_->tcb = add_tcb_global(m);

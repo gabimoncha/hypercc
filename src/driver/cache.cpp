@@ -26,10 +26,11 @@ struct Config {
     u64 max_bytes = u64{2} << 30;
 };
 
-inline Config config(int flag , bool always_dir = false) {
+inline Config config(int flag, bool always_dir = false, bool compile_only = false) {
     Config c;
     const char* e = std::getenv("FTLC_CACHE");
-    c.enabled = e && (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0);
+    c.enabled = e && (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0
+                      || (target_os_linux && !target_android && !compile_only && std::strcmp(e, "link") == 0));
     if (flag >= 0) c.enabled = flag == 1;
     if (!c.enabled && !always_dir) return c;
     if (const char* n = std::getenv("FTLC_NOCACHE"); n && *n && std::strcmp(n, "0") != 0) c.enabled = false;

@@ -85,8 +85,8 @@ Program Parser::run() {
     if ((user_malloc_ || parse_setup.macho_closed || parse_setup.android_cxx) && runtime_func("__ftl_um_all"))
         for (auto [from, to] : {Pair<const char*, const char*>{"alloc", "alloc"}, {"node_take", "alloc"},
                  {"node_alloc", "alloc"}, {"node_free", "node_free"}, {"", "calloc"},
-                 // Bionic free cannot consume the standalone emergency exception pool.
-                 {"alloc_exc", parse_setup.android_cxx ? "alloc" : "alloc_exc"},
+                 // Host free cannot consume the standalone emergency exception pool.
+                 {"alloc_exc", parse_setup.android_cxx || parse_setup.macho_exceptions ? "alloc" : "alloc_exc"},
                  {"alloc_aligned", "alloc_aligned"}, {"aligned", "aligned"}, {"vec_set_capacity", "vec_set_capacity"},
                  {"vec_set_capacity_slow", "vec_set_capacity"}, {"str_usable_for", "str_usable_for"}})
             if (String um = String("__ftl_um_all").substr(0, 9);
@@ -1551,8 +1551,14 @@ bool Parser::read_reached(u32 read, bool exact) const {
         read_line_at_.clear();
         for (u32 l : after)
             if (l) read_line_at_[l] = 0;
-        for (usize i = tu_start_; i < prog_end_ && toks_[i].kind != Tok::Eof; ++i)
-            if (auto at = read_line_at_.find(toks_[i].line); at != read_line_at_.end()) at->second = i;
+        // unit_out_line records the last token before a shared include in
+        // this unit only. Index its positions once without rescanning the
+        // remaining units for every translation unit in a large link.
+        for (usize i = tu_start_; i < prog_end_; ++i) {
+            const Token& t = toks_[i];
+            if (t.kind == Tok::Eof || (t.kind == Tok::Ident && t.sym == sym_tu_end_)) break;
+            if (auto at = read_line_at_.find(t.line); at != read_line_at_.end()) at->second = i;
+        }
     }
     return pos_ > read_line_at_[line];
 }
