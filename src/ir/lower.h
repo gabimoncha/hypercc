@@ -15,6 +15,7 @@ struct UndefinedUse {
 };
 
 struct LowerOptions {
+    bool freestanding_cxx = false;
     bool lifetime_marks = false;
     bool strict_aliasing = false;
     bool debug = false;

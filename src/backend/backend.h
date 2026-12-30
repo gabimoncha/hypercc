@@ -9,10 +9,14 @@
 
 namespace Ftl::Backend {
 
+// Values from <mach-o/loader.h> for LC_BUILD_VERSION.
+enum class MachOPlatform : u32 { None = 0, MacOS = 1, IOS = 2, IOSSimulator = 7 };
+
 struct CodegenOptions {
     const char* input = nullptr;
     bool optimize = false;
     bool pie = false;
+    MachOPlatform macho_object = MachOPlatform::None;
     u64 isa = 0;
     bool debug = false;
     bool frame_pointer = false;
@@ -195,6 +199,7 @@ struct StartFixups {
 };
 StartFixups start_fixups(const LinkImage& img, const IR::Module& m);
 void write_executable(const char* path, LinkImage& img, IR::Module& m);
+void write_macho_object(const char* path, LinkImage& img, const IR::Module& m, MachOPlatform platform);
 
 String object_file(const String& payload);
 StringView object_unit_section(StringView o);

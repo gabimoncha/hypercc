@@ -415,7 +415,7 @@ Type* Parser::declared_array(Type* base, i64 n) {
         && !(base->kind == TypeKind::Void && cxx() && auto_paren_array())) [[unlikely]]
         fatal(peek().loc(), "creating array of '{}'", Types::display(base));
     if (n > 0 && base->size && u64(n) > u64{0xFFFFFFFF} / base->size && !in_runtime())
-        fatal(peek().loc(), "array of %lld elements of %u byte%s is too large (FTLC objects must be smaller than 4 GiB)",
+        fatal(peek().loc(), "array of %lld elements of %u byte%s is too large (hypercc objects must be smaller than 4 GiB)",
               static_cast<long long>(n), base->size, base->size == 1 ? "" : "s");
     return array(base, n);
 }
@@ -625,6 +625,8 @@ const Entry* Parser::lookup_in_ns(u32 ns, u32 sym, bool via_using, NsSeen* seen)
     const Entry *unnamed = nullptr, *unread = nullptr;
     for (usize i = st.size(); i-- > 0;) {
         if (st[i].depth != 0 || type_lookup_hides(st[i])) continue;
+        if (view_filter_ && st[i].kind == EntryKind::EnumConst && !st[i].rt && view_hides(st[i].p, true)) [[unlikely]]
+            continue;
         if (view_filter_ && st[i].kind == EntryKind::Type && !st[i].rt && view_hides(st[i].p)) [[unlikely]]
             continue;
         if (st[i].member
@@ -716,6 +718,8 @@ const Entry* Parser::lookup_ns(const Vec<Entry>& st, u32 sym, bool* local, const
             return &x;
         }
         if (view_filter_ && !x.rt && (x.kind == EntryKind::Type || class_template_entry(x)) && view_hides(x.p)) [[unlikely]]
+            continue;
+        if (view_filter_ && !x.rt && x.kind == EntryKind::EnumConst && view_hides(x.p, true)) [[unlikely]]
             continue;
         if (view_filter_ && !x.rt && x.kind == EntryKind::Namespace && ns_view_hides(u64(x.value))) [[unlikely]]
             continue;
@@ -1058,7 +1062,7 @@ void Parser::declare_checked(u32 sym, EntryKind kind, void* p, i64 value, SrcLoc
         fatal(loc, "redefinition of '{}'", interner().name(sym));
     if (member_shadow) member_shadows_.push_back({sym, p});
     if (view_filter_ && depth() == 0 && class_body_depth_ == 0 && !in_runtime() && cxx()
-        && (kind == EntryKind::Type ? static_cast<Type*>(p)->is_class()
+        && (kind == EntryKind::Type ? static_cast<Type*>(p)->is_class() || static_cast<Type*>(p)->is_enum
                                     : kind == EntryKind::Template && static_cast<TemplateDef*>(p)->is_class))
         tu_view_decls_[p].push_back({static_cast<u32>(tu_count_), read_of_line(loc.line ? loc.line : peek().loc().line)});
     if (tu_main_lines_ && depth() == 0 && class_body_depth_ == 0) {
@@ -1385,6 +1389,12 @@ const Entry* Parser::lookup_ns_memo(const Vec<Entry>& st, u32 sym) const {
 const Entry* Parser::lookup_global_entry(const Vec<Entry>& st) const {
     for (usize i = st.size(); i-- > 0;) {
         if ((st[i].depth != 0 && st[i].depth < floor_) || type_lookup_hides(st[i])) continue;
+        if (view_filter_ && st[i].depth == 0 && st[i].kind == EntryKind::EnumConst && !st[i].rt
+            && view_hides(st[i].p, true)) [[unlikely]]
+            continue;
+        if (view_filter_ && st[i].depth == 0 && st[i].kind == EntryKind::Type && !st[i].rt
+            && static_cast<Type*>(st[i].p)->is_enum && view_hides(st[i].p)) [[unlikely]]
+            continue;
         if (st[i].depth == 0 && !st[i].rt && in_runtime()) {
             for (usize j = i; j-- > 0;)
                 if (st[j].depth == 0 && st[j].rt) return &st[j];

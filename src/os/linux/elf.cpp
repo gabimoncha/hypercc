@@ -221,7 +221,14 @@ StartFixups start_fixups(const LinkImage& img, const IR::Module& m) {
     return need;
 }
 
+#if defined(HYPERCC_ANDROID)
+static void write_android_object(const char* path, LinkImage& img, IR::Module& m);
+#endif
+
 void write_executable(const char* path, LinkImage& img, IR::Module& m) {
+#if defined(HYPERCC_ANDROID)
+    return write_android_object(path, img, m);
+#endif
     const u64 image_base = img.pie ? 0 : fixed_image_base;
     const StartFixups need = start_fixups(img, m);
     const u16 headers = u16(4 + img.pie + need.relocates() + 2 * need.relro);
@@ -297,7 +304,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     for (usize i = 0; i < m.globals.size(); ++i)
         if (m.globals[i].tls && glob_live[i]) {
             if (m.globals[i].align > 4096)
-                fatal("thread-local '%s' is aligned to %u bytes: ftlc supports at most 4096", m.globals[i].name.c_str(),
+                fatal("thread-local '%s' is aligned to %u bytes: hypercc supports at most 4096", m.globals[i].name.c_str(),
                       m.globals[i].align);
             tls_align = max(tls_align, m.globals[i].align);
         }

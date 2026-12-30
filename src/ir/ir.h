@@ -459,7 +459,19 @@ inline void missed_tail(ThinVec<MustTail>& list, const Inst* c, TailMiss why) {
         if (x.call == c && x.why == TailMiss::None) x.why = why;
 }
 
+// Signed byte counts describe the extension to perform at a native boundary.
+// Zero leaves a register untouched. Only the integer argument bank is indexed.
+struct AndroidAbi {
+    i8 gp[8] = {};
+    i8 result = 0;
+};
+
 struct Function {
+#if defined(HYPERCC_ANDROID)
+    AndroidAbi android_abi;
+#else
+    static constexpr AndroidAbi android_abi{};
+#endif
     String name;
     GlobalUses global_uses;
     Vec<Function*> lowered_callees;
@@ -602,7 +614,8 @@ struct Function {
     }
 };
 #ifndef FTL_CHECKED
-static_assert(sizeof(void*) != 8 || sizeof(Function) == 480 + sizeof(String), "Function: 504 bytes (ftlc)");
+static_assert(sizeof(void*) != 8 || sizeof(Function) == 480 + sizeof(String) + (target_android ? 16 : 0),
+              "unexpected Function layout");
 #endif
 [[nodiscard, gnu::always_inline]] inline usize id_count(const Function& f, const Inst*) { return usize(f.next_id); }
 [[nodiscard, gnu::always_inline]] inline usize id_count(const Function& f, const Block*) { return f.blocks.size(); }
@@ -844,6 +857,9 @@ struct Global {
         i32 string_index;
         i32 global_index = -1;
         i64 addend = 0;
+#if defined(HYPERCC_ANDROID)
+        Function* callback = nullptr;
+#endif
     };
     Vec<Reloc> relocs;
 };

@@ -1,25 +1,7 @@
-# Install, upgrade, remove
+# Build and update hypercc
 
-Each release's files are under `https://rysana.com/ftlc/releases/<version>/`. Or [build from source](build.md).
+This fork is distributed as source. Follow the [Apple silicon build and test commands](macho.md) or the [upstream bootstrap procedure](build.md) for other targets. Name the final compiler `hypercc` and run it from the build directory, for example `build/hypercc --version`.
 
-The release has binaries for x86-64 (2013+) Linux and, experimental, arm64 Linux, macOS on Apple silicon and x86-64 Windows,
-and FTLC as a [WebAssembly module](targets/wasm.md) (`ftlc-wasm64-wasi.wasm`, `ftlc-wasm32-wasi.wasm`: experimental; the
-installer does not fetch them). The
-x86-64 `ftlc` needs a CPU with AVX2 and BMI2: Intel Haswell (2013) or AMD Excavator, or newer; the arm64 Linux one
-runs on every ARMv8.0 CPU (Cortex-A53 and newer, Raspberry Pi 3 and newer).
+To update, rebuild from the desired revision. Self-upgrade is disabled because the original release channel distributes a different compiler. The [checksums](../checksums.txt) identify the original seed binaries only.
 
-```sh
-curl -fsSL https://ftlc.sh | bash   # install the newest release in ~/.ftlc/bin
-irm https://ftlc.sh/install.ps1 | iex   # Windows (PowerShell): in %LOCALAPPDATA%\ftlc\bin
-```
-
-```sh
-ftlc upgrade   # the newest release (ftlc upgrade 0.5.5: that version)
-```
-
-```sh
-rm -rf ~/.ftlc ~/.cache/ftlc   # remove FTLC and its compile cache
-```
-
-`curl -fsSL https://ftlc.sh | FTLC_INSTALL=<dir> bash` installs in `<dir>/bin` instead. The cache is in `$FTLC_CACHE_DIR`
-when that is set, else in `$XDG_CACHE_HOME/ftlc` when that is.
+To remove the local build, remove the compiler and generated files you created. The cache defaults to `$XDG_CACHE_HOME/ftlc` or `~/.cache/ftlc` for compatibility. Use `FTLC_CACHE_DIR` to isolate the fork's cache and `hypercc --cache=stats` to inspect its location.

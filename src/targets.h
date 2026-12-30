@@ -16,6 +16,12 @@
 
 namespace Ftl {
 
+#if defined(HYPERCC_ANDROID)
+inline constexpr bool target_android = true;
+#else
+inline constexpr bool target_android = false;
+#endif
+
 enum class Arch : u8 { X64, A64, Wasm };
 enum class LongDouble : u8 { X87, Double };
 
@@ -113,7 +119,7 @@ inline constexpr bool target_runs_here = target_os_macos;
 #elif defined(__ftl_windows__)
 inline constexpr bool target_runs_here = target_os_windows;
 #else
-inline constexpr bool target_runs_here = target_os_linux;
+inline constexpr bool target_runs_here = target_os_linux && !target_android;
 #endif
 
 inline constexpr bool target_has_x86_vector_ops = per_arch(true, false, false);
@@ -150,7 +156,7 @@ inline constexpr bool target_has_sockets = target_os_unix;
 inline constexpr bool target_has_ipc = target_os_unix;
 inline constexpr bool target_has_dup = target_os_unix;
 inline constexpr bool target_has_users = target_os_unix;
-inline constexpr bool target_has_host_names = !target_os_linux;
+inline constexpr bool target_has_host_names = !target_os_linux || target_android;
 
 struct TargetOps {
     bool mulh = target_has_mulh;
@@ -184,7 +190,7 @@ inline i64 target_char_max() { return plain_char_signed ? 127 : 255; }
 inline constexpr i64 target_wchar_min = arch_info.wchar_signed ? -2147483647LL - 1 : 0;
 inline constexpr i64 target_wchar_max = arch_info.wchar_signed ? 2147483647LL : 0xffffffffLL;
 
-inline String target_name() { return String(arch_info.name) + "-" + String(os_info.name); }
+inline String target_name() { return String(arch_info.name) + "-" + (target_android ? "android" : String(os_info.name)); }
 
 inline u32 shift_count(i64 n, u32 bits) { return u32(n) & (bits <= 32 ? 31 : bits <= 64 ? 63 : 127); }
 inline i64 fp_to_int_insn(f64 x, bool wide) {

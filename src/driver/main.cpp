@@ -33,6 +33,11 @@ extern const char* const runtime_source;
 extern const char* const prelude_source;
 extern const char lib_image[];
 extern const unsigned long lib_image_size;
+
+inline String experimental_host(bool color) {
+    return String(color ? "\x1b[1;33m" : "") + "experimental:" + (color ? "\x1b[0m" : "") + " hypercc on "
+           + experimental_host_name + " has less test coverage than x86-64 Linux. Verify generated code before use.\n";
+}
 }
 
 namespace {
@@ -186,7 +191,7 @@ WpArgs expand_wp_options(int argc, char** argv) {
             bool with_arg = contains(joinable, q) || q == "-MF" || q == "-MT" || q == "-MQ" || q == "-MD"
                          || q == "-MMD";
             if (!joined && !with_arg && q != "-MP" && q != "-P" && q != "-nostdinc" && q != "-nostdinc++")
-                option_error("'-Wp,%s': not an option FTLC knows (FTLC accepts in -Wp, the preprocessor options it "
+                option_error("'-Wp,%s': not an option hypercc knows (hypercc accepts in -Wp, the preprocessor options it "
                            "implements: -D -U -I -iquote -isystem -idirafter -MD -MMD -MF -MT -MQ -MP -P -nostdinc "
                            "-nostdinc++)",
                            q.c_str());
@@ -230,6 +235,8 @@ struct Options {
     Vec<const char*> inputs;
     Vec<String> lib_dirs;
     Vec<String> exports;
+    Vec<String> android_libs;
+    Vec<String> android_imports;
     Vec<Pair<usize, String>> libs;
     String dep_file, dep_target;
     String output = Ftl::target_os_windows ? "a.exe" : "a.out";
@@ -249,6 +256,8 @@ struct Options {
     int opt_level = 0;
     u32 quote_count = 0;
     u32 system_from = 0;
+    Ftl::Backend::MachOPlatform macho_object = Ftl::Backend::MachOPlatform::None;
+    bool android_object = false;
     bool level_default = false;
     bool level_given = false;
     bool deps_only = false;
@@ -261,6 +270,7 @@ struct Options {
     Tri x87_long_double = Tri::Default;
     u8 pic = 0, pie = 0;
     bool reactor = false;
+    bool macho_cxx = false;
     bool strip = false;
     bool c_before_c23 = false;
     bool gnu89_inline = false;
@@ -301,12 +311,12 @@ static void wasm_link_options(Options& o, const String& a, Vec<String>& warnings
         } else if (w[k] == "-z" && k + 1 < w.size() && w[k + 1].starts_with("stack-size=")) {
             char* end = nullptr;
             if (std::strtoull(w[++k].c_str() + 11, &end, 10) > 8u << 20 || *end || end == w[k].c_str() + 11)
-                Ftl::fatal("'%s': the stack of FTLC's WebAssembly modules is a fixed 8 MiB",
+                Ftl::fatal("'%s': the stack of hypercc's WebAssembly modules is a fixed 8 MiB",
                            a.c_str());
         } else if (!w[k].starts_with("-l") && !w[k].starts_with("-L")) {
             String word = w[k];
             if (word == "-z" && k + 1 < w.size()) word += " " + w[++k];
-            warnings.push_back("'" + word + "' in " + a + " is ignored: FTLC's WebAssembly linker acts on -l, -L, "
+            warnings.push_back("'" + word + "' in " + a + " is ignored: hypercc's WebAssembly linker acts on -l, -L, "
                                "--export=NAME, --max-memory=N and -z stack-size=N");
         }
 }
@@ -322,9 +332,9 @@ static bool wasm_feature_option(StringView a) {
     if (!is_used && f != "memory64" && !contains(unused, f)) return false;
     if (!is_used && off) return true;
     if (!is_used)
-        Ftl::fatal("'%.*s': FTLC's WebAssembly modules do not use %.*s", int(a.size()), a.data(), int(f.size()), f.data());
+        Ftl::fatal("'%.*s': hypercc's WebAssembly modules do not use %.*s", int(a.size()), a.data(), int(f.size()), f.data());
     if (off)
-        Ftl::fatal("'%.*s': FTLC's WebAssembly modules may use %.*s: it cannot be turned off", int(a.size()), a.data(),
+        Ftl::fatal("'%.*s': hypercc's WebAssembly modules may use %.*s: it cannot be turned off", int(a.size()), a.data(),
                    int(f.size()), f.data());
     return true;
 }
@@ -353,13 +363,13 @@ String target_triple() {
     const char* wasm = Ftl::target_ptr_size == 8 ? "wasm64" : "wasm32";
     String arch = Ftl::per_arch<const char*>("x86_64", Ftl::target_os_macos ? "arm64" : "aarch64", wasm);
     const char* os = Ftl::target_os_linux ? "-linux-gnu" : Ftl::target_os_macos ? "-apple-darwin" : "-wasi";
-    return arch + (Ftl::target_os_windows ? "-w64-mingw32" : os);
+    return arch + (Ftl::target_android ? "-linux-android" : Ftl::target_os_windows ? "-w64-mingw32" : os);
 }
 
 void print_version(FILE* to) {
     const char* stamp = std::getenv("FTLC_BUILD_STAMP") && *FTLC_VERSION_FULL ? FTLC_VERSION_FULL : nullptr;
-    std::fprintf(to, "ftlc %s (%s%s)%s%s\n", ftlc_public_version, Ftl::target_name().c_str(),
-                 !(Ftl::target_is_x64 && Ftl::target_os_linux) ? ", experimental" : "", stamp ? ", build " : "",
+    std::fprintf(to, "hypercc %s (%s%s)%s%s\n", ftlc_public_version, Ftl::target_name().c_str(),
+                 Ftl::target_android || !(Ftl::target_is_x64 && Ftl::target_os_linux) ? ", experimental" : "", stamp ? ", build " : "",
                  stamp ? stamp : "");
 }
 
@@ -395,7 +405,7 @@ constexpr bool cross_compiler = !(Ftl::arch_info.arch == Ftl::Arch::A64 && Ftl::
 #else
 constexpr bool cross_compiler = true;
 #endif
-String program_name() { return cross_compiler ? "ftlc-" + Ftl::target_name() : String("ftlc"); }
+String program_name() { return cross_compiler ? "hypercc-" + Ftl::target_name() : String("hypercc"); }
 
 constexpr Pair<const char*, const char*> help_topics[] = {
     {"output",
@@ -409,10 +419,10 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "-fsyntax-only\tcheck the program, write nothing\n"
      "-MD, -MMD\talso write make dependencies (.d), as gcc does\n"
      "-MF -MT -MQ -MP\tthe dependency file's name, targets, phony rules\n"
-     "-l<name>, -L<dir>\tlink lib<name>.a, made by ftlc, from <dir>; -lm,\n"
+     "-l<name>, -L<dir>\tlink lib<name>.a, made by hypercc, from <dir>; -lm,\n"
      "\t-lpthread, -lstdc++ need nothing\n"
      "-Wl,<options>\tlinker options: -l, -L and, on Linux, -pie, -no-pie\n"
-     "-static, -s\thave no effect: FTLC's programs are static\n"
+     "-static, -s\thave no effect: hypercc's programs are static\n"
      "-pie\tload the program at a random address (Linux)\n"
      "--cache\treuse the results of unchanged compiles\n"
      "\t(FTLC_CACHE=1: always)\n"
@@ -496,7 +506,7 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "\tvectorizing) to <file> as JSON\n"},
     {"target", nullptr},
     {"plugins",
-     "--plugins\tlist the plugins built into this ftlc\n"
+     "--plugins\tlist the plugins built into this hypercc\n"
      "--plugin-trace\tprint what each plugin generates\n"
      "--plugin-out=<dir>\twhere plugins write their files\n"
      "\t(default: <output>.out)\n"
@@ -506,17 +516,16 @@ constexpr Pair<const char*, const char*> help_topics[] = {
     {"env",
      "NO_COLOR, FORCE_COLOR\tcolors off, or on through a pipe\n"
      "FTLC_CACHE=1\tuse the cache for every compile\n"
-     "FTLC_CACHE_DIR\tthe cache's directory (default: ~/.cache/ftlc,\n"
-     "\tor under $XDG_CACHE_HOME)\n"
+     "FTLC_CACHE_DIR\tthe cache directory (see --cache=stats for the path)\n"
      "FTLC_CACHE_SIZE\tthe cache's largest size (default: 2G)\n"
      "FTLC_JOBS\tthe default thread count (as -j)\n"
      "FTLC_UNIT_JOBS\thow many sources of -c or -fsyntax-only compile\n"
      "\tat once (Linux; default: 1)\n"
-     "FTLC_RUN_CACHE_MAX\thow many programs 'ftlc run' keeps (default: 256)\n"
+     "FTLC_RUN_CACHE_MAX\thow many programs 'hypercc run' keeps (default: 256)\n"
      "FTLC_DIFF_TIMEOUT\tseconds each --diff-opt run may take\n"
      "SOURCE_DATE_EPOCH\tsets __DATE__ and __TIME__\n"
      "TMPDIR\twhere temporary files go\n"
-     "@Read by the programs FTLC builds\n"
+     "@Read by the programs hypercc builds\n"
      "FTLC_THREADS\tthe most threads the parallel algorithms use\n"
      "FTLC_PROFILE\twhere -fprofile-generate's profile goes\n"},
 };
@@ -538,6 +547,8 @@ String target_topic() {
                "-Wl,--export=<name>\texport the function <name> from the module\n") +
             (Ftl::target_ptr_size == 8 ? "\tthe engine needs memory64, simd128 and (-O3) tail calls\n"
                                        : "\tthe engine needs simd128 and (-O3) tail calls\n"));
+    if constexpr (Ftl::target_os_macos)
+        t += "--emit-macho=<target>\tnative C object for arm64-ios, arm64-ios-simulator or arm64-macos\n";
     t += "-fsanitize=undefined\tcheck for undefined behavior while the program\n"
          "\truns (gcc's checks and names)\n"
          "-ftrapv\tsigned overflow ends the program\n"
@@ -545,11 +556,11 @@ String target_topic() {
          "-fhardened\tgcc's hardening: -fstack-protector-strong and\n"
          "\tthe library's checks\n"
          "@Targets\n"
-         "x86-64 Linux\tftlc (stable)\n"
-         "arm64 Linux\tftlc-a64-linux (experimental)\n"
-         "arm64 macOS\tftlc-a64-macos (experimental)\n"
-         "x86-64 Windows\tftlc-x64-windows (experimental)\n"
-         "WebAssembly\tftlc-wasm64-wasi, ftlc-wasm32-wasi (experimental)\n";
+         "x86-64 Linux\thypercc\n"
+         "arm64 Linux\thypercc-a64-linux (experimental)\n"
+         "arm64 macOS\thypercc-a64-macos (experimental)\n"
+         "x86-64 Windows\thypercc-x64-windows (experimental)\n"
+         "WebAssembly\thypercc-wasm64-wasi, hypercc-wasm32-wasi (experimental)\n";
     return t;
 }
 
@@ -612,6 +623,14 @@ String help_lines(StringView text, bool c) {
     const char* H = c ? "\x1b[1;36m" : "";
     const char* R = c ? "\x1b[0m" : "";
     String name = program_name(), out;
+    if (Ftl::target_android) {
+        std::printf("Usage: %s (-shared | --android-object) -o FILE --export=NAME [options] FILE.c\n"
+                    "  --import=NAME            bind a declared C function through the Android loader\n"
+                    "  --android-lib=/path.so   link against an additional shared library\n"
+                    "  -shared                  link with ld.lld from ANDROID_NDK_HOME (API 24)\n"
+                    "  --android-object         write a PIC ELF relocatable object\n", name.c_str());
+        std::exit(0);
+    }
     auto topic_text = [&](const char* t) -> String {
         if (StringView(t) == "target") return target_topic();
         if (StringView(t) == "warnings") return String(help_topics[2].second) + warning_groups_text();
@@ -652,7 +671,7 @@ String help_lines(StringView text, bool c) {
                        : Ftl::target_os_unix                      ? "a C and C++ compiler for arm64 Linux (experimental)"
                                                                   : "a C and C++ compiler for WebAssembly (experimental)";
     const char* exe = Ftl::target_os_windows ? "a.exe" : "a.out";
-    out += String(B) + "FTLC is " + what + R + " " + D + "(" + ftlc_public_version + ")" + R + "\n\n";
+    out += String(B) + "hypercc is " + what + R + " " + D + "(" + ftlc_public_version + ")" + R + "\n\n";
     auto use = [&](const char* first, const char* args, const char* desc) {
         String a = name + " " + args;
         out += String(H) + first + R + a + String(a.size() < 30 ? 30 - a.size() : 2, ' ') + D + desc + R + "\n";
@@ -661,7 +680,6 @@ String help_lines(StringView text, bool c) {
                                                                      : "compile and link a program (a.out)");
     use("        ", "run <file> [args]...", "compile and run it (also a #! script)");
     use("        ", "help [<topic>]", "more options and details");
-    use("        ", "upgrade [<version>]", "get the newest version, or <version>");
     String run_it = Ftl::target_os_windows ? " && a.exe"
                     : Ftl::target_os_macos ? ""
                     : !Ftl::target_os_unix ? ""
@@ -683,11 +701,13 @@ String help_lines(StringView text, bool c) {
                           "--fix\tapply the fixes the diagnostics suggest\n"
                           "-j <n>\tuse <n> threads (default: one per core)\n",
                       c);
+    if constexpr (Ftl::target_os_macos)
+        out += help_lines("--emit-macho=<target>\tnative C object for arm64-ios, arm64-ios-simulator or arm64-macos\n"
+                          "--macho-cxx\tallow freestanding C++ with extern \"C\" boundaries in --emit-macho\n", c);
     out += String("\n") + H + "Topics" + R + " (" + name + " help <topic>):\n  ";
     for (auto [n, text] : help_topics) out += String(D) + n + R + "  ";
     out += String(D) + "all" + R + "\n\n";
-    out += String("Learn more:     ") + H + "https://rysana.com/ftlc" + R + "\n";
-    out += String("Stay updated:   ") + H + "https://rysana.com/ftlc/news" + R + "\n";
+    out += "See docs/command-line.md in the hypercc source tree.\n";
     if constexpr (Ftl::host_is_experimental) out = Ftl::experimental_host(c) + out;
     std::fwrite(out.data(), 1, out.size(), stdout);
     std::exit(0);
@@ -698,7 +718,7 @@ String help_lines(StringView text, bool c) {
     const char* B = c ? "\x1b[1m" : "";
     const char* R = c ? "\x1b[0m" : "";
     std::fprintf(
-        stderr, "%sftlc:%s %serror:%s %s%s%s\n", B, R, c ? "\x1b[1;31m" : "", R, problem, arg ? " " : "",
+        stderr, "%shypercc:%s %serror:%s %s%s%s\n", B, R, c ? "\x1b[1;31m" : "", R, problem, arg ? " " : "",
         arg ? arg : ""
     );
     if (!usage_line) std::exit(2);
@@ -767,14 +787,14 @@ void sanitize_option(StringView a) {
         auto named = std::ranges::find(named_checks, c, &Pair<StringView, u32>::first);
         if (named != std::end(named_checks)) bits |= named->second;
         else if (c == "vptr" && !off && name == "sanitize")
-            option_error("FTLC does not support '-fsanitize=vptr' (it has -fsanitize=undefined)");
+            option_error("hypercc does not support '-fsanitize=vptr' (it has -fsanitize=undefined)");
         else if (c == "object-size" || c == "vptr" || c == "float-divide-by-zero" || c.empty() || off
                  || name == "sanitize-recover") {
         } else {
             String s = "-f" + String(name) + "=" + String(c);
             if (c == "address" || c == "thread" || c == "leak" || c == "hwaddress")
-                option_error("FTLC does not support '%s' (it has -fsanitize=undefined)", s.c_str());
-            option_error("'%s' is not supported by FTLC yet (FTLC has the -fsanitize=undefined checks)", s.c_str());
+                option_error("hypercc does not support '%s' (it has -fsanitize=undefined)", s.c_str());
+            option_error("'%s' is not supported by hypercc yet (hypercc has the -fsanitize=undefined checks)", s.c_str());
         }
     }
     if (name == "sanitize") {
@@ -866,6 +886,7 @@ bool is_object_path(StringView p) {
 Options parse_args(int argc, char** argv) {
     Options o;
     IsaState isa;
+    if (Ftl::target_android && Ftl::target_is_x64) isa.apply("-march=x86-64");
     if (argc < 2) help();
     bool raw_diagnostics = false;
     Vec<String> ignored_hardening;
@@ -926,6 +947,15 @@ Options parse_args(int argc, char** argv) {
         else if (a == "-o" && i + 1 < argc) o.output = argv[++i], o.output_set = true;
         else if (a.starts_with("-o") && a.size() > 2) o.output = a.substr(2), o.output_set = true;
         else if (a == "-c") o.compile_only = true;
+        else if (Ftl::target_os_macos && a == "--macho-cxx") o.macho_cxx = true;
+        else if (Ftl::target_os_macos && a.starts_with("--emit-macho=")) {
+            using Platform = Ftl::Backend::MachOPlatform;
+            if (o.macho_object != Platform::None) option_error("duplicate --emit-macho");
+            if (a == "--emit-macho=arm64-ios") o.macho_object = Platform::IOS;
+            else if (a == "--emit-macho=arm64-ios-simulator") o.macho_object = Platform::IOSSimulator;
+            else if (a == "--emit-macho=arm64-macos") o.macho_object = Platform::MacOS;
+            else option_error("expected --emit-macho=arm64-ios, arm64-ios-simulator or arm64-macos");
+        }
         else if (a == "-E") o.preprocess = true;
         else if (a == "-P") o.linemarkers = false;
         else if (a == "-dM") o.dump_macros = true;
@@ -950,7 +980,7 @@ Options parse_args(int argc, char** argv) {
             continue;
         else if (Ftl::target_os_macos && a == "-arch" && i + 1 < argc) {
             if (StringView(argv[++i]) != "arm64")
-                option_error("'-arch %s': this ftlc builds arm64 programs only", argv[i]);
+                option_error("'-arch %s': this hypercc builds arm64 programs only", argv[i]);
         } else if (Ftl::target_os_macos && a == "-isysroot" && i + 1 < argc) ++i;
         else if (Ftl::target_os_macos && a.starts_with("-mmacosx-version-min=")) continue;
         else if (!Ftl::target_is_x64 && a.starts_with("-mbranch-protection=")) {
@@ -983,7 +1013,7 @@ Options parse_args(int argc, char** argv) {
                 if (Ftl::target_can_pie && (flag == "-pie" || flag == "--pie" || flag == "-static-pie" || flag == "-pic-executable" || flag == "--pic-executable")) o.link.pie = true;
                 if (Ftl::target_can_pie && (flag == "-no-pie" || flag == "--no-pie")) o.link.pie = false;
                 if (flag == "-shared" || flag == "--shared" || flag == "-Bshareable")
-                    option_error("'%s': FTLC does not support shared libraries (it writes static executables)", a.c_str());
+                    option_error("'%s': hypercc does not support shared libraries (it writes static executables)", a.c_str());
                 if (e == v && e < a.size() && (flag == "-l" || flag == "-L" || flag == "-z")) v = e + 1, e = min(a.find(',', v), a.size());
                 if (e > v && a.compare(at, 2, "-l") == 0) o.libs.push_back({o.inputs.size(), a.substr(v, e - v)});
                 if (e > v && a.compare(at, 2, "-L") == 0) o.lib_dirs.push_back(a.substr(v, e - v));
@@ -991,9 +1021,9 @@ Options parse_args(int argc, char** argv) {
             if (!Ftl::target_os_unix) {
                 if (a[2] == 'l') wasm_link_options(o, a, link_warnings);
             } else if (a.contains(",--export=")) {
-                option_error("'%s' is a WebAssembly option: this ftlc does not write WebAssembly", a.c_str());
+                option_error("'%s' is a WebAssembly option: this hypercc does not write WebAssembly", a.c_str());
             } else if (a.contains(",stack-size=")) {
-                option_error("FTLC does not support '%s': the main thread's stack size comes from the "
+                option_error("hypercc does not support '%s': the main thread's stack size comes from the "
                              "system (ulimit -s)", a.c_str());
             }
         }
@@ -1028,13 +1058,13 @@ Options parse_args(int argc, char** argv) {
         else if (f_switch("trapv", trapv)) {
             if (trapv) o.link.wrapv = false;
         } else if (a == "-fshort-enums" || a == "-fpack-struct" || a.starts_with("-fpack-struct="))
-            option_error("FTLC does not support '%s'", a.c_str());
+            option_error("hypercc does not support '%s'", a.c_str());
         else if (a.starts_with("-fexec-charset=") || a.starts_with("-finput-charset=")) {
             if (!is_utf8_charset(StringView(a).substr(a.find('=') + 1)))
-                option_error("FTLC does not support '%s'", a.c_str());
+                option_error("hypercc does not support '%s'", a.c_str());
         } else if (a == "-mexec-model=reactor" || a == "-mexec-model=command") {
             if (Ftl::target_os_unix)
-                option_error("'%s' is a WebAssembly option: this ftlc does not write WebAssembly", a.c_str());
+                option_error("'%s' is a WebAssembly option: this hypercc does not write WebAssembly", a.c_str());
             o.reactor = a.ends_with("reactor");
         } else if (Ftl::target_os_windows && (a == "-mwindows" || a == "-mconsole"))
             Ftl::Backend::windows_gui = a == "-mwindows";
@@ -1075,9 +1105,9 @@ Options parse_args(int argc, char** argv) {
             }
             if (a == "-fopenmp-simd" || a == "-fno-openmp-simd") continue;
             if (a == "-fopenmp" || a == "-fopenacc" || a.starts_with("-fopenmp-"))
-                option_error("'%s': FTLC does not support OpenMP or OpenACC", a.c_str());
+                option_error("'%s': hypercc does not support OpenMP or OpenACC", a.c_str());
             if (!e)
-                option_error("'%s': not an option FTLC knows (FTLC accepts the -f options it implements and those that "
+                option_error("'%s': not an option hypercc knows (hypercc accepts the -f options it implements and those that "
                              "change nothing in its output)", a.c_str());
             if (e->warn && !contains(ignored_hardening, a)) ignored_hardening.push_back(a);
         }
@@ -1093,7 +1123,7 @@ Options parse_args(int argc, char** argv) {
             continue;
         else if (Ftl::target_can_pie && (a == "-pie" || a == "-static-pie" || a == "-no-pie")) o.link.pie = a[1] != 'n';
         else if ((a == "-pie" || a == "-static-pie") && !Ftl::target_os_macos)
-            note_no_effect(a + " has no effect: FTLC's executables load at a fixed address");
+            note_no_effect(a + " has no effect: hypercc's executables load at a fixed address");
         else if (a.starts_with("-g") || a == "-pipe" || a.starts_with("-pedantic") || a == "-m64" || a == "-rdynamic"
                  || a == "-no-pie" || a.starts_with("-static"))
             continue;
@@ -1124,9 +1154,9 @@ Options parse_args(int argc, char** argv) {
                 if (!ident) option_error("'%s': macro names must be identifiers", a.c_str());
             }
             if (StringView name = StringView(d).substr(0, d.find('=')); a[1] == 'D' && name == "_FORTIFY_SOURCE" && d != "_FORTIFY_SOURCE=0")
-                note_no_effect("-D" + d + " has no effect: FTLC's C library has no fortified functions");
+                note_no_effect("-D" + d + " has no effect: hypercc's C library has no fortified functions");
             else if (a[1] == 'D' && name == "_GLIBCXX_ASSERTIONS")
-                note_no_effect("-D" + d + " has no effect: FTLC's C++ library has no assertion mode");
+                note_no_effect("-D" + d + " has no effect: hypercc's C++ library has no assertion mode");
             if (a[1] == 'U') {
                 o.predefs += "#undef " + d + "\n";
                 continue;
@@ -1152,7 +1182,7 @@ Options parse_args(int argc, char** argv) {
         }
         else if (a == "--version" || a == "-V") {
             print_version(stdout);
-            if constexpr (Ftl::host_is_experimental)
+            if constexpr (Ftl::host_is_experimental && !Ftl::target_android)
                 std::fputs(Ftl::experimental_host(Ftl::diag_color()).c_str(), stdout);
             std::exit(0);
         } else if (a == "-v") {
@@ -1233,16 +1263,26 @@ Options parse_args(int argc, char** argv) {
             while (++i < argc) o.inputs.push_back(argv[i]), o.input_langs.push_back(o.lang);
         else if (a == "--param" && i + 1 < argc) ++i;
         else if (a.starts_with("--param=")) continue;
-        else if (a == "-shared")
-            option_error("'%s': FTLC does not support shared libraries (it writes static executables)",
+        else if (Ftl::target_android && (a == "-shared" || a == "--android-object")) {
+            o.reactor = true;
+            o.android_object = a == "--android-object";
+        } else if (Ftl::target_android && a.starts_with("--export=")) o.exports.push_back(a.substr(9));
+        else if (Ftl::target_android && a.starts_with("--import=")) o.android_imports.push_back(a.substr(9));
+        else if (Ftl::target_android && a.starts_with("--android-lib=")) {
+            String path = a.substr(14);
+            if (!path.starts_with("/") || !path.ends_with(".so"))
+                option_error("--android-lib requires an absolute .so path");
+            o.android_libs.push_back(path);
+        } else if (a == "-shared")
+            option_error("'%s': hypercc does not support shared libraries (it writes static executables)",
                          a.c_str());
         else if (a == "-pg" || a == "--coverage")
-            option_error("'%s': FTLC does not support profiling or coverage",
+            option_error("'%s': hypercc does not support profiling or coverage",
                        a.c_str());
         else if (a == "-m32" || a == "-mx32" || a == "-m16")
-            option_error("'%s': this ftlc writes %d-bit programs only", a.c_str(), Ftl::arch_info.ptr_size * 8);
+            option_error("'%s': this hypercc writes %d-bit programs only", a.c_str(), Ftl::arch_info.ptr_size * 8);
         else if (a == "-nostdlib" || a == "-nostdlib++" || a == "-nodefaultlibs" || a == "-nostartfiles")
-            option_error("'%s': FTLC does not support it: every program gets FTLC's own C and C++ runtime",
+            option_error("'%s': hypercc does not support it: every program gets hypercc's own C and C++ runtime",
                        a.c_str());
         else if (a[0] == '-' && a.size() > 1) {
             static constexpr StringView known[] = {"--help", "--version", "--fix", "--fix-dry-run", "--time",
@@ -1259,12 +1299,30 @@ Options parse_args(int argc, char** argv) {
         }
         else o.inputs.push_back(argv[i]), o.input_langs.push_back(o.lang);
     }
+    if (o.macho_cxx && o.macho_object == Ftl::Backend::MachOPlatform::None)
+        option_error("--macho-cxx requires --emit-macho");
+    if (o.macho_object != Ftl::Backend::MachOPlatform::None) {
+        if (o.compile_only || o.assembly || o.preprocess || o.syntax_only || o.emit_ir || o.deps_only
+            || o.link.debug || o.pgo != Options::Pgo::None || !o.pgo_train.empty())
+            option_error("--emit-macho requires a native object build without -c, -g, PGO or other output modes");
+        if (!o.output_set) o.output = "a.o", o.output_set = true;
+    }
+    if (Ftl::target_android) {
+        if (!o.reactor || o.compile_only || o.assembly || !o.output_set)
+            option_error("use -shared or --android-object and -o <file> for Android");
+        if (o.android_object && !o.android_libs.empty()) option_error("--android-lib requires -shared");
+        if (o.link.hardened || o.link.ssp || o.link.ssp_strong || o.link.ssp_all)
+            option_error("stack protection is unsupported on Android");
+        o.link.pie = true;
+        o.pic = 2;
+        o.pie = 0;
+    }
     if (o.link.wrapv) Ftl::sanitize.checks &= ~(Ftl::SanSignedOverflow | Ftl::SanShiftBase);
     else if (trapv) Ftl::sanitize.checks |= Ftl::SanSignedOverflow, Ftl::sanitize.abort |= Ftl::SanSignedOverflow;
     if (o.link.hardened && !ssp_given) o.link.ssp_strong = true;
     if (!pic_option.empty() && !o.link.pie && !Ftl::target_os_macos)
         note_no_effect(pic_option + (Ftl::target_can_pie ? " only defines its macros: -pie makes a position-independent executable"
-                                                         : " has no effect: FTLC's executables load at a fixed address"));
+                                                         : " has no effect: hypercc's executables load at a fixed address"));
     if (o.link.hardened && !ssp_given && !Ftl::target_has_stack_protector)
         ignored_hardening.push_back("-fstack-protector-strong (from -fhardened)");
     if (!Ftl::diag_no_warnings()) {
@@ -1275,7 +1333,7 @@ Options parse_args(int argc, char** argv) {
             Ftl::diag_driver_message(false, h + " is ignored: "
                                                 + (!Ftl::target_has_stack_protector && h.starts_with("-fstack-protector")
                                                        ? "stack canaries are not implemented for " + Ftl::target_name()
-                                                       : String("FTLC does not implement this hardening")));
+                                                       : String("hypercc does not implement this hardening")));
         for (const String& w : no_effect) Ftl::diag_driver_message(false, w);
     }
     if (verbose && !getenv("FTLC_LINK_AGAIN")) {
@@ -1289,10 +1347,10 @@ Options parse_args(int argc, char** argv) {
         StringView base = slash == StringView::npos ? in : in.substr(slash + 1);
         bool by_ext = o.input_langs[k] == Options::Lang::ByExtension;
         if (!Ftl::target_is_x64 && (o.input_langs[k] >= Options::Lang::Asm || (by_ext && asm_extension(base))))
-            Ftl::fatal("'%s': assembly source files are supported on x86-64 only (this ftlc targets %s)", o.inputs[k],
+            Ftl::fatal("'%s': assembly source files are supported on x86-64 only (this hypercc targets %s)", o.inputs[k],
                        Ftl::target_name().c_str());
         if (by_ext && (base.ends_with(".so") || base.contains(".so.") || base.ends_with(".dylib")))
-            Ftl::fatal("'%s': FTLC does not support shared libraries", o.inputs[k]);
+            Ftl::fatal("'%s': hypercc does not support shared libraries", o.inputs[k]);
     }
     for (const String* out : {&o.output, &o.dep_file, &o.facts})
         if (struct stat os{}; (out != &o.output || o.output_set) && *out != "-" && !out->empty()
@@ -2022,7 +2080,7 @@ Vec<String> asm_reads;
 String asm_preprocess(const Options& opt, const char* path, StringView text, bool markers) {
 #if defined(__wasi__)
     static_cast<void>(opt), static_cast<void>(text), static_cast<void>(markers);
-    Ftl::fatal("'%s': .S files are not available in the WebAssembly ftlc", path);
+    Ftl::fatal("'%s': .S files are not available in the WebAssembly hypercc", path);
 #else
     String tmp = Ftl::temp_root() + "/ftlc-asm-XXXXXX";
     int fd = mkstemp(tmp.data());
@@ -2353,12 +2411,12 @@ void read_objects(const char* path, Vec<Unit>& units, bool runtime = false) {
         }
         if (!deserialize_unit(Ftl::Backend::object_unit_section(o), u))
             Ftl::fatal(
-                "'%s' is not an object file produced by ftlc -c for %s (FTLC does not link prebuilt objects or libraries: "
+                "'%s' is not an object file produced by hypercc -c for %s (hypercc does not link prebuilt objects or libraries: "
                 "compile their sources with it)", what.c_str(), Ftl::target_name().c_str()
             );
         if (u.target != Ftl::target_name())
             Ftl::fatal(
-                "'%s' was compiled for %s: this ftlc links %s objects only", what.c_str(), u.target.c_str(),
+                "'%s' was compiled for %s: this hypercc links %s objects only", what.c_str(), u.target.c_str(),
                 Ftl::target_name().c_str()
             );
         static UnorderedMap<String, u64> hashes;
@@ -2404,7 +2462,7 @@ void read_objects(const char* path, Vec<Unit>& units, bool runtime = false) {
         at += 60 + size + (size & 1);
     }
     if (units.size() > first && !foreign.empty())
-        Ftl::fatal("'%s' is not an object file produced by ftlc -c for %s (FTLC does not link prebuilt objects or "
+        Ftl::fatal("'%s' is not an object file produced by hypercc -c for %s (hypercc does not link prebuilt objects or "
                    "libraries: compile their sources with it)", foreign.c_str(), Ftl::target_name().c_str());
 }
 
@@ -2686,7 +2744,7 @@ struct ProviderPass {
             for (const Ftl::Plugin::Plugin* p : Ftl::Plugin::all())
                 for (const char* e : p->providers)
                     if (e) list += String(list.empty() ? "" : ", ") + e;
-            if (list.empty()) list = "none: this ftlc is built without plugins; ftlc-plugins has them";
+            if (list.empty()) list = "none: this hypercc is built without plugins; hypercc-plugins has them";
             error(at, "no plugin provides declarations for '" + found + "' (providers: " + list + ")");
             return "";
         }
@@ -2983,10 +3041,10 @@ static void report_missed_tail_calls(const ThinVec<Ftl::IR::MustTail>& list) {
             case IR::TailMiss::WorkAfter:
                 why = "work is left after it returns (a destructor, or a conversion or copy of its result)";
                 break;
-            case IR::TailMiss::Other: why = "FTLC cannot make this kind of call a jump on this target"; break;
+            case IR::TailMiss::Other: why = "hypercc cannot make this kind of call a jump on this target"; break;
         }
         warning(Warn::Musttail, SrcLoc{u32(t.at >> 24), u32(t.at & 0xffffff)},
-                "FTLC does not make this 'musttail' call a tail call: {}", why);
+                "hypercc does not make this 'musttail' call a tail call: {}", why);
     }
     diag_set_late(false);
     if (lift) diag_set_no_warnings(true);
@@ -3050,11 +3108,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         for (Unit& u : *units) {
             auto name = [](const Unit& v) { return (v.shown.empty() ? v.path : v.shown).c_str(); };
             if (u.link.unsigned_char != (*units)[0].link.unsigned_char)
-                Ftl::fatal("'%s' was compiled with -funsigned-char, '%s' without: FTLC links all units with one "
+                Ftl::fatal("'%s' was compiled with -funsigned-char, '%s' without: hypercc links all units with one "
                            "char signedness", name(u.link.unsigned_char ? u : (*units)[0]),
                            name(u.link.unsigned_char ? (*units)[0] : u));
             if (!u.cxx && u.gnu89_inline != first_c->gnu89_inline)
-                Ftl::fatal("'%s' and '%s' disagree on -fgnu89-inline: FTLC links all C units with one inline rule",
+                Ftl::fatal("'%s' and '%s' disagree on -fgnu89-inline: hypercc links all C units with one inline rule",
                            name(u), name(*first_c));
             unit_langs.push_back(u.cxx), unit_common.push_back(u.link.common), unit_contracts.push_back(u.contracts);
             cxx |= u.cxx;
@@ -3173,13 +3231,13 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         lib_from = "source (no usable image)";
         if (img && !Ftl::debug_env().libimage && !library_image_current(img, img_size) && !Ftl::diag_no_warnings())
             Ftl::diag_driver_message(false, "the embedded library image is stale or corrupt (another library source or "
-                                            "layout); the library is lexed from source: rebuild ftlc");
+                                            "layout); the library is lexed from source: rebuild hypercc");
         init_keywords();
         lex_options.cxx = cxx;
-        set_diag_file("<ftlc runtime>");
+        set_diag_file("<hypercc runtime>");
         lex(StringView(runtime_source), lx, true);
         lx.runtime_end = lx.tokens.size() - 1;
-        set_diag_file("<ftlc prelude>");
+        set_diag_file("<hypercc prelude>");
         lex_prelude(sel, cxx, lx);
     }
     lex_options.cxx = cxx;
@@ -3321,8 +3379,18 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (!object && !lx.plugins_used.empty())
         emitters = Plugin::with_hook(lx.plugins_used, true);
     Plugin::whole_program = !object;
-    parse_setup.main_optional = opt.assembly || object || opt.reactor;
+    bool native_object = opt.macho_object != Backend::MachOPlatform::None;
+    parse_setup.macho_object = native_object;
+    parse_setup.main_optional = opt.assembly || object || opt.reactor || native_object;
     Program prog = parse(lx, user_start, cxx);
+    if (Ftl::target_android && prog.main) fatal("Android shared libraries cannot define main");
+    for (const String& name : opt.android_imports) {
+        auto it = find_if(prog.funcs, [&](const Func* f) {
+            return !f->runtime && !f->body && !(f->attrs & FnAttr::Internal) && interner().name(f->name) == name;
+        });
+        if (it == prog.funcs.end()) fatal("--import={}: no matching function declaration", name);
+        prog.host_names[*it][1] = interner().intern(name) + 1;
+    }
     if (opt.test_crash == 1) raise(SIGSEGV);
     if (opt.test_crash == 2) Ftl::fatal("internal: a check failed (--test-crash=internal)");
     Vec<Token>().swap(lx.tokens);
@@ -3381,11 +3449,53 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             prog.host_names[*it][2] = interner().intern(name) + 1;
             if (!contains(prog.roots, *it)) prog.roots.push_back(*it);
         }
-    if (!prog.main && !opt.assembly && !opt.reactor) {
+    if (native_object) {
+        if (prog.main) fatal("--emit-macho requires sources without main");
+        if (cxx && !opt.macho_cxx) fatal("--emit-macho requires --macho-cxx for C++ sources");
+        if (cxx) {
+            // Inside the module C++ types are private. At its boundary accept
+            // only arithmetic values and direct pointers to them or void.
+            auto scalar = [](const Type* t) {
+                return t->is_arith() && !t->is_enum && !t->mem_of && !t->bitw && t->size <= 8;
+            };
+            auto flat = [&](const Type* t) {
+                return scalar(t) || (t->is_ptr() && !t->mem_of && !t->nullp
+                                     && (t->base->kind == TypeKind::Void || scalar(t->base)));
+            };
+            UnorderedSet<u32> boundary;
+            for (const auto& [f, names] : prog.host_names) {
+                if (!f->extern_c || f->cls || f->tmpl_inst || (f->attrs & FnAttr::Internal))
+                    fatal(f->loc, "--macho-cxx requires extern \"C\" imports and exports");
+                if (!boundary.insert(f->name).second)
+                    fatal(f->loc, "--macho-cxx does not support overloaded entry points");
+                if (f->may_throw || f->exc_checks)
+                    fatal(f->loc, "--macho-cxx does not support exceptions");
+                if (f->va || (f->ty->base->kind != TypeKind::Void && !flat(f->ty->base))
+                    || !std::ranges::all_of(f->ty->params, flat))
+                    fatal(f->loc, "--macho-cxx requires a flat C signature");
+            }
+        }
+        // The embedding process owns initialization, TLS and exit. Only lower named exports and their callees.
+        erase_if(prog.roots, [](const Func* f) { return f->runtime; });
+        if (prog.roots.empty()) fatal("--emit-macho requires a definition with export_name");
+        for (Func* f : prog.roots) {
+            auto it = prog.host_names.find(f);
+            if (it == prog.host_names.end() || !it->second[2] || !f->body)
+                fatal("--emit-macho supports only export_name roots without initializers");
+        }
+        for (const Func* f : prog.fn_by_id)
+            if (!f->runtime)
+                fatal(f->loc, "--emit-macho cannot expose function IDs. Take the address of an export in the host");
+        for (auto& [f, names] : prog.host_names) {
+            const Type* result = f->ty->base;
+            if (result->kind == TypeKind::Ptr && result->base->kind == TypeKind::Func)
+                fatal(f->loc, "--emit-macho cannot return a function ID as a native callback. Use export_name");
+        }
+    } else if (!prog.main && !opt.assembly && !opt.reactor) {
         link_again(prog, {}, "main");
         fatal("undefined reference to 'main'");
     }
-    if (!prog.main)
+    if (!prog.main && !native_object)
     {
         auto exported = [&](const Func* f) {
             auto it = prog.host_names.find(const_cast<Func*>(f));
@@ -3406,6 +3516,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     }
 
     IR::LowerOptions lo;
+    lo.freestanding_cxx = native_object && cxx;
     lo.lifetime_marks = opt.opt_level > 0;
     lo.strict_aliasing = opt.link.strict_aliasing && !lx.may_alias;
     lo.debug = opt.link.debug || !opt.facts.empty();
@@ -3423,7 +3534,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         lo.units = &unit_names;
     }
     UnorderedSet<const Func*> reached;
-    if (warn_on(Warn::UnusedFunction)) lo.reached = &reached;
+    if (native_object || warn_on(Warn::UnusedFunction)) lo.reached = &reached;
     Vec<IR::UndefinedUse> undefined_uses;
     lo.undefined = &undefined_uses;
     lo.link = !opt.assembly;
@@ -3431,6 +3542,33 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     linked = &prog;
     if (!dropped_members.empty()) IR::undefined_vars_hook = [] { link_again(*linked, {}); };
     IR::Module mod = IR::lower(prog, lo);
+    if (native_object) {
+        // Check the export graph before whole-program folding can turn an
+        // unknown function ID or an executable runtime global into zero.
+        for (const Func* f : reached) {
+            if (f->dispatch_of())
+                fatal("--macho-cxx does not support virtual dispatch");
+            if (f->dispatcher)
+                fatal("--emit-macho does not support indirect calls. Register an export_name callback in the host");
+        }
+        for (const IR::Function* f : mod.funcs) {
+            for (const IR::Inst* i : insts_of(*f)) {
+                if (i->op == IR::Op::Call && mod.host_imports.contains(i->callee)
+                    && i->ops.size() != i->callee->params.size())
+                    fatal("--emit-macho requires a complete prototype matching each imported call");
+                if (i->op == IR::Op::GlobalAddr)
+                    fatal("--emit-macho supports text only. Cannot reference global '{}' in '{}'",
+                          mod.globals[i->imm].name, f->name);
+                // iOS 16 still runs on arm64 devices without FEAT_LSE.
+                // The executable's CPU dispatch and fallback require startup state.
+                if (opt.macho_object == Backend::MachOPlatform::IOS && i->op == IR::Op::Syscall) {
+                    AsmOp op = asm_kind(i);
+                    if ((op >= AsmOp::AtomicXchg && op <= AsmOp::AtomicXor) || op == AsmOp::AtomicCas16)
+                        fatal("--emit-macho=arm64-ios cannot guarantee LSE atomics on iOS 16 (in '{}')", f->name);
+                }
+            }
+        }
+    }
     if (opt.pgo != Options::Pgo::None) {
         String path = opt.profile.empty() ? opt.output + ".ftlprof" : opt.profile;
         if (String cwd = current_dir(); !path.starts_with("/") && !cwd.empty()) path = cwd + "/" + path;
@@ -3461,7 +3599,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             }
         }
     }
-    if (lo.reached) report_unused_functions(prog, reached);
+    if (warn_on(Warn::UnusedFunction)) report_unused_functions(prog, reached);
     if (undefined_uses.empty()) release_ast();
     auto t3 = stamp();
     Ftl::LoopStats l3 = loops();
@@ -3478,10 +3616,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     mod.isa = opt.isa | (mod.popcnt ? Popcnt : 0);
     mod.fma = (opt.isa & Fma) != 0;
     Backend::CodegenOptions co;
+    co.macho_object = opt.macho_object;
     co.optimize = opt.opt_level > 0;
     co.isa = opt.isa;
     co.debug = opt.link.debug, co.input = opt.input, co.cxx = cxx;
-    co.symbols = opt.assembly;
+    co.symbols = opt.assembly || Ftl::target_android;
     co.stack_protector = Ftl::stack_protector;
     co.frame_pointer = opt.link.frame_pointer;
     co.pie = opt.link.pie;
@@ -3504,7 +3643,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (facts) IR::Facts::on = true, IR::Facts::begin(mod);
     IR::optimize(mod, opt.opt_level, opt.emit_ir ? nullptr : &exe);
     if (exe.memo_on && memo.verify)
-        std::fprintf(stderr, "ftlc: runtime memo: %zu functions verified\n", memo.hits.load());
+        std::fprintf(stderr, "hypercc: runtime memo: %zu functions verified\n", memo.hits.load());
     if (facts) IR::Facts::write(opt.facts, mod, opt.opt_level);
     if (inline_notes) report_inline_notes(prog, IR::take_inline_notes());
     for (const IR::Function* f : mod.funcs)
@@ -3535,7 +3674,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             fatal(
                 "-S: no listing for target {} yet ({})", Ftl::target_name(),
                 Ftl::target_os_unix ? "objdump -d shows an executable's code; -g adds a symbol table"
-                                    : "wasm2wat prints the module ftlc writes");
+                                    : "wasm2wat prints the module hypercc writes");
         String tmpl_s = Ftl::temp_root() + "/ftlc-S-exe-XXXXXX";
         char* tmpl = tmpl_s.data();
         int fd = mkstemp(tmpl);
@@ -3549,7 +3688,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 append_shown_name(n, f->name);
                 names.insert(n);
             }
-        String header = "# " + String(opt.input) + ": FTLC " + String(ftlc_public_version) + (opt.opt_level == 2 ? " -Os" : opt.opt_level ? " -O3" : " -O0")
+        String header = "# " + String(opt.input) + ": hypercc " + String(ftlc_public_version) + (opt.opt_level == 2 ? " -Os" : opt.opt_level ? " -O3" : " -O0")
             + ", the machine code of the program's functions (decoded by objdump; not meant to be re-assembled)\n";
         String error, listing = AsmListing().make(tmpl, names, header, error);
         unlink(tmpl);
@@ -3567,9 +3706,13 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (cache_session) cache_session->inputs_done();
     String exe_bytes;
     if (cache_session) Ftl::output_copy = &exe_bytes;
+#if defined(HYPERCC_ANDROID)
+    if (!opt.android_object) Backend::link_android(exe, opt.output, opt.android_libs);
+    else
+#endif
     exe.write(opt.output.c_str());
     Ftl::output_copy = nullptr;
-    if (cache_session) cache_session->wrote('x', opt.output, std::move(exe_bytes));
+    if (cache_session) cache_session->wrote(native_object ? 'f' : 'x', opt.output, std::move(exe_bytes));
     {
         Vec<String> outputs;
         if (opt.output != "/dev/null" || !opt.plugin_out.empty()) {
@@ -3632,7 +3775,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             {"write object", us(t4, t5), l4, l5}
         };
         std::fprintf(
-            stderr, "%sftlc --time%s  %s%s, -O%s, library from %s%s\n", B, R, D, opt.input, opt.opt_level == 2 ? "s" : opt.opt_level ? "3" : "0", lib_from, R
+            stderr, "%shypercc --time%s  %s%s, -O%s, library from %s%s\n", B, R, D, opt.input, opt.opt_level == 2 ? "s" : opt.opt_level ? "3" : "0", lib_from, R
         );
         for (const Phase& p : phases) {
             f64 frac = total > 0 ? p.t / total : 0;
@@ -3770,11 +3913,11 @@ static void on_crash(int sig) {
 }
 static void catch_crashes(const Vec<const char*>& inputs) {
 #if !defined(__SANITIZE_ADDRESS__)
-    String s = "ftlc: internal compiler error (signal ";
+    String s = "hypercc: internal compiler error (signal ";
     crash_at = s.size();
     s += ")";
     for (usize k = 0; k < inputs.size(); ++k) s += (k ? ", " : " while compiling "), s += inputs[k];
-    s += "\nThis is a bug in FTLC. Report it: https://rysana.com/ftlc/issues\n";
+    s += "\nThis is a bug in hypercc.\n";
     if constexpr (Ftl::host_is_experimental) s += Ftl::experimental_host(false);
     crash_len = min(s.size(), sizeof crash_line);
     std::memcpy(crash_line, s.data(), crash_len);
@@ -3793,8 +3936,7 @@ int main_on_large_stack(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "help") == 0) help(argc > 2 ? argv[2] : nullptr);
     if (argc >= 2 && std::strcmp(argv[1], "run") == 0) return Run::main(argc, argv, 2, false);
     if (argc >= 2 && std::strcmp(argv[1], "upgrade") == 0)
-        return argc > 2 && (!std::strcmp(argv[2], "--help") || !std::strcmp(argv[2], "-h")) ? Upgrade::help()
-                                                                                         : Upgrade::main(argc, argv);
+        fatal("hypercc is a source build. Rebuild from source to upgrade");
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--diff-opt") == 0) return Run::main(argc, argv, 1, true);
         if (argv[i][0] != '-') break;
@@ -3824,7 +3966,7 @@ int main_on_large_stack(int argc, char** argv) {
         opt.dep_target = make_quote(source_stem(opt.input) + ".o");
     BuildCache::Config cache_cfg = BuildCache::config(cache_flag);
     Hash128 key, pack_key;
-    if (cache_cfg.enabled && cache_key(opt, argc, argv, cache_cfg, key, pack_key)) {
+    if (!target_android && cache_cfg.enabled && cache_key(opt, argc, argv, cache_cfg, key, pack_key)) {
         static CacheSession session;
         session.key = key;
         BuildCache::Result hit;
@@ -3986,6 +4128,10 @@ static int compile_sources(const Vec<const char*>& sources, int width, Compile&&
 
 int compile_main(Options& opt) {
     using namespace Ftl;
+    if (target_android)
+        for (usize k = 0; k < opt.inputs.size(); ++k)
+            if (input_lang(opt, opt.inputs[k], k) != Options::Lang::C)
+                option_error("Android requires C input");
     if (opt.assembly && !opt.preprocess && !opt.syntax_only) {
         if (opt.inputs.size() > 1 && opt.output_set && opt.output != "-"
             && any_of(opt.inputs, [&](const char* in) { return asm_extension(in) == 2; }))
@@ -4010,7 +4156,7 @@ int compile_main(Options& opt) {
     auto forked = [](const char* what, auto&& fn) {
 #if defined(__wasi__)
         static_cast<void>(fn);
-        return (Ftl::fatal("%s is not available in the WebAssembly ftlc", what), 1);
+        return (Ftl::fatal("%s is not available in the WebAssembly hypercc", what), 1);
 #else
         static_cast<void>(what);
         pid_t pid = Ftl::Run::fork_child();
@@ -4054,7 +4200,7 @@ int compile_main(Options& opt) {
         unlink(exe.c_str()), unlink(prof.c_str()), rmdir(dir);
         auto s = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<f64>(b - a).count(); };
         if (opt.time_phases)
-            std::fprintf(stderr, "ftlc --pgo-train  instrumented compile %.3f s, training run %.3f s, final compile "
+            std::fprintf(stderr, "hypercc --pgo-train  instrumented compile %.3f s, training run %.3f s, final compile "
                          "%.3f s, total %.3f s\n", s(t0, t1), s(t1, t2), s(t2, t3), s(t0, t3));
         if (opt.time_json)
             std::fprintf(stderr, "{\"pgo_gen\": %.6f, \"pgo_train\": %.6f, \"pgo_use\": %.6f, \"pgo_total\": %.6f}\n",
@@ -4122,7 +4268,7 @@ int compile_main(Options& opt) {
             }
         if (lib_paths[l].empty() && !runtime_library(name))
             Ftl::fatal(
-                "-l%s: FTLC does not link prebuilt libraries (it builds a program and its dependencies from source): "
+                "-l%s: hypercc does not link prebuilt libraries (it builds a program and its dependencies from source): "
                 "add the library's sources to the command", name.c_str()
             );
         libs_linked |= !lib_units[l].empty();
@@ -4170,9 +4316,9 @@ int compile_main(Options& opt) {
 
 #if defined(__FTLC__) && defined(__x86_64__) && defined(__linux__)
 #if defined(__AVX2__) && defined(__BMI2__)
-#define FTL_GATE_HEAD "ftlc: this build needs a CPU with AVX2 and BMI2 (Intel Haswell, 2013, or newer); missing:"
+#define FTL_GATE_HEAD "hypercc: this build needs a CPU with AVX2 and BMI2 (Intel Haswell, 2013, or newer); missing:"
 #else
-#define FTL_GATE_HEAD "ftlc: this build needs a newer CPU; missing:"
+#define FTL_GATE_HEAD "hypercc: this build needs a newer CPU; missing:"
 #endif
 #define FTL_CPUID(leaf, a, b, c, d) __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf), "c"(sub))
 __attribute__((target("arch=x86-64"), noinline)) static void gate_say(const char* s, long n) {

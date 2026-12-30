@@ -2948,6 +2948,11 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const 
         work.push_back(g);
     };
     for (const auto& [w, name] : m.host_exports) visit(w);
+#if defined(HYPERCC_ANDROID)
+    for (const Global& g : m.globals)
+        for (const auto& r : g.relocs)
+            if (r.callback && !r.callback->undefined) visit(r.callback);
+#endif
   again:
     while (!work.empty()) {
         Function* f = take_back(work);

@@ -1,5 +1,62 @@
 # Build from source
 
+## Android shared libraries
+
+These experimental **hypercc** cross compilers require an x86-64 Linux host
+with GCC 14 or newer and the Android NDK. Set `ANDROID_NDK_HOME` to the NDK
+root. Build from the repository root in Bash.
+
+```bash
+set -eu
+mkdir -p build
+g++ -std=c++23 -O0 -w src/tools/mkembed.cpp -o build/mkembed
+for arch in x64 a64; do
+  gen=build/$arch
+  build/mkembed src "$gen" "$arch-linux"
+  flags=(-std=c++23 -O0 -w -DHYPERCC_ANDROID -DFTL_ARCH_${arch^^} -Isrc -I"$gen")
+  g++ "${flags[@]}" src/tools/mkimage.cpp -o "$gen/mkimage"
+  "$gen/mkimage" "$gen/libimage.bin" "$gen/libimage_embed.cpp"
+  g++ "${flags[@]}" src/unity.cpp -o "build/hypercc-$arch-android"
+done
+bash tests/android.sh
+```
+
+For example, build a library with a fixed set of exported C functions.
+
+```bash
+build/hypercc-a64-android -shared -O3 --export=address --export=check \
+  tests/android.c -o build/libcheck.so
+readelf -Whlrd --dyn-syms build/libcheck.so
+```
+
+The compiler emits PIC ELF64 code. Use `--android-object` in place of
+`-shared` for a native relocatable object. The shared link runs NDK
+`ld.lld` against API 24 libc with 16 KiB segment alignment, immediate binding
+and RELRO. Use `--import=NAME` for a declared external C function, or use
+`__attribute__((import_name("NAME")))` to bind a local declaration to a
+different name. Supply extra DSOs with `--android-lib=/absolute/path/libname.so`.
+Each must have a matching SONAME and be packaged by the caller.
+
+Use C input with fixed scalar or pointer arguments and results. All native
+arguments must fit in registers. Callbacks also need a free integer register
+for their code pointer. Integer arguments and results of 8, 16 and 32 bits
+are normalized at native boundaries. Android uses real relocated function
+addresses, including in file-scope aggregate initializers.
+The host test links the x64 object with Linux GCC. With `QEMU_AARCH64` set to
+the qemu-aarch64 executable, the tests also run the arm64 object in a static
+Linux process. The Clang peer in `tests/android-abi.sh` supplies nonzero
+upper bits in narrow argument and return registers at both optimization
+levels. These are ABI controls. Exercise Bionic separately on Android.
+
+This prototype reuses the Linux frontend and freestanding code generator.
+Avoid runtime-dependent features, exceptions, TLS, variadics, dynamic
+global initialization, aggregates by value, weak symbols and assembly.
+C++ input, long double at native boundaries and AArch64 16-byte compare
+and exchange are unsupported. The Android link bypasses the compiler cache. Use explicit
+imports for Bionic functions, with aliases to avoid builtin names.
+
+## Upstream compiler bootstrap
+
 With an installed `ftlc` on x86-64 Linux, from the release's top directory (on another machine see
 [other targets](#other-targets)):
 
@@ -25,7 +82,7 @@ build/stage1 $flags $memo -Isrc -Ibuild/gen src/unity.cpp -static -o build/stage
 build/stage2 $flags $memo -Isrc -Ibuild/gen src/unity.cpp -static -o build/stage3 && cmp build/stage2 build/stage3
 ```
 
-`build/stage2` is `ftlc-x64-linux`; its SHA-256 matches `checksums.txt`. Without an `ftlc`, build the first
+Use `build/stage2` as `hypercc`. The upstream checksums apply only to unmodified seed binaries. Without an `ftlc`, build the first
 compiler with GCC 14 or later: `g++ -std=c++23 -O0 -w -Isrc -Ibuild/gen src/unity.cpp -static -o build/stage0`
 (and `mkembed`, `mkimage` with g++ the same way), then use `build/stage0` for stage 1.
 
@@ -41,15 +98,14 @@ build/stage2 -std=c++23 -O3 $defines -Isrc -I$gen src/tools/mkimage.cpp -o build
 build/mkimage-$target $gen/libimage.bin $gen/libimage_embed.cpp
 build/stage2 $flags $defines -Isrc -I$gen src/unity.cpp -static -o build/cross-$target   # a cross compiler
 mkdir -p build/$target
-build/cross-$target $flags $defines -fsigned-char -Isrc -I$gen src/unity.cpp -o build/$target/ftlc   # runs there
+build/cross-$target $flags $defines -fsigned-char -Isrc -I$gen src/unity.cpp -o build/$target/hypercc   # runs there
 ```
 
 On an arm64 machine, build for that target from the start: use the installed `ftlc` in place of `build/stage2`, and the
 last command is not needed: `build/cross-$target` runs there. On arm64 Linux give `-fsigned-char` to every one of these
 commands, also to the one that builds `mkembed`; on macOS leave out `-static`.
 
-`-fsigned-char` is needed for a compiler that runs on arm64 Linux: `build/a64-linux/ftlc` is `ftlc-a64-linux` of
-`checksums.txt`. With `target=a64-macos` (`-DFTL_ARCH_A64 -DFTL_OS_MACOS`, no `-fsigned-char`),
-`build/a64-macos/ftlc` is `ftlc-a64-macos` of `checksums.txt`. The other cross compilers take
+Use `-fsigned-char` on arm64 Linux. For macOS, use `target=a64-macos` with
+`-DFTL_ARCH_A64 -DFTL_OS_MACOS` and omit `-fsigned-char`. The other cross compilers take
 `-DFTL_ARCH_X64 -DFTL_OS_WINDOWS` (`x64-windows`), `-DFTL_ARCH_WASM64 -DFTL_OS_WASI` (`wasm64-wasi`) and
 `-DFTL_ARCH_WASM32 -DFTL_OS_WASI` (`wasm32-wasi`).

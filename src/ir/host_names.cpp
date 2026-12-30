@@ -6,6 +6,31 @@
 
 namespace Ftl::IR {
 
+#if defined(HYPERCC_ANDROID)
+static AndroidAbi android_signature(const Type* fn, SrcLoc at, bool callback = false) {
+    auto invalid = [&] { fatal(at, "Android requires a fixed scalar C signature (numbers or pointers)"); };
+    if (fn->variadic || fn->noproto) invalid();
+    auto width = [&](const Type* t) -> i8 {
+        if (!t->is_scalar() || t->size > 8 || (t->kind == TypeKind::Double && t->alt == 1)) invalid();
+        if (t->is_ptr() && t->base->kind == TypeKind::Func) android_signature(t->base, at, true);
+        if (!t->is_integer() || t->size == 8) return 0;
+        if (t->size != 1 && t->size != 2 && t->size != 4) invalid();
+        return t->is_unsigned() ? i8(t->size) : -i8(t->size);
+    };
+    AndroidAbi abi;
+    if (fn->base->kind != TypeKind::Void) abi.result = width(fn->base);
+    // A pointer call also passes the branch target in a trailing GP register.
+    int gp = 0, fp = 0;
+    for (const Type* t : fn->params) {
+        i8 n = width(t);
+        if (t->is_float() ? fp++ >= target_fp_arg_regs : gp >= target_int_arg_regs - int(callback))
+            fatal(at, "Android requires register arguments for native functions and callbacks");
+        if (!t->is_float()) abi.gp[gp++] = n;
+    }
+    return abi;
+}
+#endif
+
 static Function* host_wrapper(Function* f) {
     Function* w = arena().make<Function>();
     w->name = "__ftl_export." + f->name;
@@ -19,7 +44,7 @@ static Function* host_wrapper(Function* f) {
         Inst* arg = w->new_inst(Op::Arg, narrow ? w->params[k] = Ty::I64 : f->params[k]);
         arg->imm = i64(k);
         w->blocks[0]->insert_at(k, arg);
-        call->ops.push_back(narrow ? b.make(Op::Trunc, Ty::I32, {arg}) : arg);
+        call->ops.push_back(narrow ? b.before(call).make(Op::Trunc, Ty::I32, {arg}) : arg);
     }
     if (f->ret_ty == Ty::None) b.make(Op::Ret, Ty::None);
     else b.make(Op::Ret, Ty::None, {call});
@@ -34,18 +59,21 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
     auto text = [](u32 sym) { return String(interner().name(sym - 1)); };
     for (auto [irf, f] : named) {
         const Array<u32, 3>& names = prog.host_names.at(f);
+#if defined(HYPERCC_ANDROID)
+        irf->android_abi = android_signature(f->ty, f->loc);
+#endif
         auto number = [](const Type* t) { return t->is_scalar() && t->size <= 8; };
         bool numbers =
             (f->ty->base->kind == TypeKind::Void || number(f->ty->base)) && std::ranges::all_of(f->ty->params, number);
-        if (f->va || !numbers)
+        if (f->va || (target_android && f->ty->variadic) || !numbers)
             fatal(f->loc, "'{}' is imported or exported: its parameters and result must be numbers or pointers",
                   irf->name);
         if constexpr (target_os_unix) {
             auto code = [](const Type* t) { return t->kind == TypeKind::Ptr && t->base->kind == TypeKind::Func; };
-            if (any_of(f->ty->params, code))
+            if (!target_android && any_of(f->ty->params, code))
                 fatal(
                     f->loc,
-                    "'{}' is named to the host: a function pointer of FTLC's is no address the host can call: "
+                    "'{}' is named to the host: a function pointer of hypercc's is no address the host can call: "
                     "declare the parameter void* and pass the address the system finds for a function with "
                     "export_name ({})",
                     irf->name, arch_info.arch == Arch::A64 ? "dlsym" : "GetProcAddress");
@@ -58,6 +86,10 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
         if (!f->body && (names[0] || names[1]))
             mod.host_imports[irf] = {names[0] ? text(names[0]) : String("env"), names[1] ? text(names[1]) : irf->name};
         if (f->body && names[2]) {
+            if (target_android) {
+                mod.host_exports.push_back({irf, text(names[2])});
+                continue;
+            }
             Function* w = host_wrapper(irf);
             mod.funcs.push_back(w);
             mod.host_exports.push_back({w, text(names[2])});

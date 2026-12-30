@@ -362,6 +362,11 @@ static void place_sections(LowerShared& sh, const Vec<Pair<Var*, u32>>& bounds) 
 }
 
 class Lowerer {
+    static bool native_callback(const Func* f) {
+        return target_android && f->dispatcher && !f->wrapper_dispatch
+            && interner().name(f->name).starts_with("__ftl_fnptr_call<");
+    }
+
    public:
     Lowerer(LowerShared& sh, LoweredRefs& refs) : sh_(sh), prog_(sh.prog), opts_(sh.opts), refs_(refs) {}
 
@@ -421,6 +426,28 @@ class Lowerer {
             Lowerer l(sh, top);
             if (prog.main) l.func_of(prog.main);
             for (Func* r : prog.roots) l.func_of(r);
+#if defined(HYPERCC_ANDROID)
+            UnorderedMap<i32, Function*> callbacks;
+            for (auto [fn, obj] : prog.weak_addrs) {
+                if (fn->attrs & FnAttr::Weak) fatal(fn->loc, "weak callbacks are unsupported on Android");
+                if (!prog.section_vars.empty()) fatal("Android callbacks with custom sections are unsupported");
+                Function* target = l.func_of(fn);
+                target->android_abi = android_signature(fn->ty, fn->loc, true);
+                auto& g = mod.globals[obj->id];
+                g.zero = false;
+                g.relocs.push_back({0, -1, -1, 0, target});
+                callbacks.emplace(obj->id, target);
+            }
+            // Initializers refer to the slot symbolically. Relocate them to
+            // the function itself, preserving ordinary data and string links.
+            if (!callbacks.empty())
+                for (auto& g : mod.globals)
+                    for (auto& r : g.relocs)
+                        if (auto it = callbacks.find(r.global_index); it != callbacks.end()) {
+                            r.callback = it->second;
+                            r.global_index = -1;
+                        }
+#endif
         }
         for (usize done = 0; done < sh.created.size();) {
             Vec<Func*> wave(sh.created.begin() + done, sh.created.end());
@@ -452,7 +479,7 @@ class Lowerer {
             for (u32 nd : r.nodes) {
                 if (seen[nd]) continue;
                 seen[nd] = 1;
-                if (!sh.node[nd].f->body) {
+                if (!sh.node[nd].f->body || native_callback(sh.node[nd].f)) {
                     undefined.push_back({sh.node[nd].f, user});
                     continue;
                 }
@@ -467,7 +494,7 @@ class Lowerer {
             user = sh.node[nd].f;
             reach(*sh.node[nd].refs);
         }
-#if !defined(FTL_OS_LINUX)
+#if !defined(FTL_OS_LINUX) || defined(HYPERCC_ANDROID)
         lower_host_names(prog, mod,
                          [](const Func* f) { return f->lower_node ? LowerShared::node_of(f).irf : nullptr; });
 #endif
@@ -486,6 +513,15 @@ class Lowerer {
                 continue;
             }
             irf->undefined = true;
+#if defined(HYPERCC_ANDROID)
+            if (native_callback(g)) {
+                if (g->hidden || g->va || g->fp_id + 1u != g->ty->params.size())
+                    fatal(g->loc, "Android requires a fixed scalar C signature");
+                // This signature already includes the trailing address parameter.
+                irf->android_abi = android_signature(g->ty, g->loc);
+                continue;
+            }
+#endif
             if (g->runtime && target_host_function(irf->name)) continue;
             if (mod.host_imports.contains(irf)) continue;
             opts.undefined->push_back({g, u, irf});
@@ -674,7 +710,7 @@ class Lowerer {
         file = file.substr(file.rfind('/') + 1);
         usize dot = file.rfind('.');
         if (!best && !g->runtime && dot != StringView::npos && file.substr(dot + 1).starts_with('h'))
-            diag_help("if a library defines it, add the library's sources to the command (FTLC does not link prebuilt "
+            diag_help("if a library defines it, add the library's sources to the command (hypercc does not link prebuilt "
                       "libraries)");
         if (use) diag_secondary(name_loc(use->loc, g), 0, "used here, in '{}'", Types::signature(user));
         if (units && !units->empty()) {
@@ -827,7 +863,7 @@ class Lowerer {
         sh_.node.push_back({f, irf, nullptr});
         refs_.nodes.push_back(index);
         slot.store(arena().make<LowerShared::Node>(LowerShared::Node{irf, index}), std::memory_order_release);
-        if (!f->body) return irf;
+        if (!f->body || native_callback(f)) return irf;
         sh_.created.push_back(f);
         if (TaskQueue* h = sh_.helpers.load(std::memory_order_relaxed)) {
             LoweredRefs* out = sh_.new_refs(f);
@@ -3023,6 +3059,27 @@ class Lowerer {
             case ExprKind::Float: return fconst(e->fval);
             case ExprKind::Str: return addr(e);
             case ExprKind::Var:
+                // Materialize a direct read of an immutable floating constant
+                // even at -O0. Its address still requires a data relocation.
+                if (opts_.freestanding_cxx && e->ty->is_float() && e->var->global && e->var->has_init
+                    && e->var->is_const && usize(e->var->id) < sh_.mod.globals.size()
+                    && !e->var->alias && !e->var->undefined && !e->var->tls && !e->var->lazy_guard
+                    && !(e->var->cv & Var::obj_vol) && !barrier_access(e->ty, vol_lvalue(e))) {
+                    const Global& g = sh_.mod.globals[e->var->id];
+                    if (g.readonly && g.relocs.empty() && g.data.size() == e->ty->size && g.size == e->ty->size) {
+                        if (e->ty->kind == TypeKind::Float && g.data.size() == sizeof(f32)) {
+                            f32 v;
+                            std::memcpy(&v, g.data.data(), sizeof v);
+                            return fconst(f32_as_f64(v));
+                        }
+                        if (e->ty->kind == TypeKind::Double && g.data.size() == sizeof(f64)) {
+                            f64 v;
+                            std::memcpy(&v, g.data.data(), sizeof v);
+                            return fconst(v);
+                        }
+                    }
+                }
+                [[fallthrough]];
             case ExprKind::Deref:
             case ExprKind::Member: {
                 Inst* a = addr(e);
@@ -3199,6 +3256,15 @@ class Lowerer {
                 return e->kind == ExprKind::PreInc ? nv : old;
             }
             case ExprKind::Call: {
+                // Same hardware round-toward-zero as the arm64 runtime's
+                // trunc, without retaining its out-of-line body at -O0.
+                if (opts_.freestanding_cxx && e->fn->runtime && !e->fn->user_def && !e->fn->link && !e->fn->cls
+                    && interner().name(e->fn->name) == "trunc" && e->cargs().size() == 1
+                    && e->ty->kind == TypeKind::Double && e->cargs()[0]->ty->kind == TypeKind::Double) {
+                    Inst* r = emit(Op::FRound, Ty::F64, {value(e->cargs()[0])});
+                    r->imm = 11;
+                    return r;
+                }
                 if (e->fn->runtime && interner().name(e->fn->name) == "__builtin_trap") {
                     emit(Op::Syscall, Ty::I64)->imm = asm_imm(AsmOp::Trap);
                     emit(Op::Unreachable, Ty::None);
@@ -3375,7 +3441,7 @@ class Lowerer {
                 Inst* b = value(e->cargs()[1]);
                 return emit(Op::FFma, Ty::F64, {a, b, value(e->cargs()[2])});
             }
-            case ExprKind::FuncRef: fatal(e->loc, "this use of a function pointer is not supported by FTLC yet");
+            case ExprKind::FuncRef: fatal(e->loc, "this use of a function pointer is not supported by hypercc yet");
             case ExprKind::InitList:
             case ExprKind::Desig: fatal(e->loc, "internal: unexpected initializer list");
         }

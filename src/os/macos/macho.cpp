@@ -136,6 +136,86 @@ String signature(StringView file, StringView ident, u64 text_size, Vec<Array<u8,
 
 }
 
+void write_macho_object(const char* path, LinkImage& img, const Module& m, MachOPlatform platform) {
+    // Keep __text as one atom (no MH_SUBSECTIONS_VIA_SYMBOLS). Local B/BL
+    // displacements then remain valid when ld moves the section as a unit.
+    if (img.code_size >= (1u << 27)) fatal("--emit-macho text exceeds arm64 branch range");
+    if (m.host_exports.empty()) fatal("--emit-macho requires an export_name");
+    for (const Function* f : m.funcs)
+        if (f->is_runtime && f->text_pos >= 0)
+            fatal("--emit-macho cannot embed the executable runtime function '{}'", f->name);
+    String strings(1, '\0'), symbols;
+    UnorderedMap<String, u32> indices;
+    auto symbol = [&](const String& name, i64 pos) {
+        if (name.empty() || name.find('\0') != String::npos)
+            fatal("--emit-macho requires nonempty symbol names without NUL");
+        auto [it, fresh] = indices.try_emplace(name, u32(indices.size()));
+        if (!fresh) {
+            if (pos >= 0 || it->second < m.host_exports.size())
+                fatal("--emit-macho conflicting symbol '{}'", name);
+            return it->second;
+        }
+        if (it->second >= (1u << 24) || strings.size() + name.size() >= (1u << 30))
+            fatal("--emit-macho symbol table too large");
+        put_le(symbols, u32(strings.size()));
+        // nlist_64: external definition in section 1 or undefined external.
+        put_le(symbols, pos >= 0 ? 0x10fu : 1u);
+        put_le(symbols, pos >= 0 ? u64(pos) : u64{0});
+        strings += '_', strings += name, strings += '\0';
+        return it->second;
+    };
+    for (const auto& [f, name] : m.host_exports) {
+        if (f->text_pos < 0) fatal("--emit-macho missing code for '{}'", name);
+        symbol(name, f->text_pos);
+    }
+
+    Vec<Pair<u32, u32>> branches;
+    for (const Reloc& r : img.relocs) {
+        if (r.kind != RelocKind::A64Call26)
+            fatal("--emit-macho supports text only. Data, TLS and jump table relocations are unsupported");
+        if (r.func->text_pos >= 0) {
+            i64 delta = r.func->text_pos - r.at;
+            u32 word;
+            std::memcpy(&word, img.code + r.at, 4);
+            word |= u32(delta >> 2) & 0x3ffffff;
+            std::memcpy(img.code + r.at, &word, 4);
+        } else {
+            auto it = m.host_imports.find(r.func);
+            if (it == m.host_imports.end() || it->second.first != "env")
+                fatal("--emit-macho requires import_name for external call '{}'", r.func->name);
+            branches.push_back({r.at, symbol(it->second.second, -1)});
+        }
+    }
+    sort(branches);
+    String relocs;
+    while (!branches.empty()) {
+        auto [at, index] = take_back(branches);
+        // ARM64_RELOC_BRANCH26, external, length=2 (4 bytes), PC relative.
+        put_le(relocs, at), put_le(relocs, 0x2d000000u | index);
+    }
+    constexpr u32 commands = 152 + 24 + 24 + 80; // segment, build version, symtab, dysymtab
+    constexpr u32 text = 32 + commands;
+    u32 size = u32(img.code_size), reloc = (text + size + 7) & ~7u;
+    u32 sym = reloc + u32(relocs.size()), str = sym + u32(symbols.size());
+    u32 count = u32(indices.size()), exports = u32(m.host_exports.size());
+    String head;
+    auto words = [&](InitList<u32> fields) { for (u32 v : fields) put_le(head, v); };
+    words({0xfeedfacf, 0x0100000c, 0, 1, 4, commands, 0, 0}); // MH_OBJECT
+    words({0x19, 152});
+    put_name16(head, "");
+    words({0, 0, size, 0, text, 0, size, 0, 7, 7, 1, 0});
+    put_name16(head, "__text"), put_name16(head, "__TEXT");
+    words({0, 0, size, 0, text, u32(std::countr_zero(img.code_align)),
+           relocs.empty() ? 0u : reloc, u32(relocs.size() / 8), 0x80000400, 0, 0, 0});
+    words({0x32, 24, u32(platform), platform == MachOPlatform::MacOS ? min_macos : 16u << 16, 0, 0});
+    words({2, 24, sym, count, str, u32(strings.size())});
+    words({0xb, 80, 0, 0, 0, exports, exports, count - exports, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    if (head.size() != text) fatal("internal: incorrect Mach-O header size");
+    StringView code(reinterpret_cast<const char*>(img.code), size);
+    String pad(reloc - text - size, '\0');
+    write_output_file(path, {head, code, pad, relocs, symbols, strings}, false);
+}
+
 void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     usize text_off = (headers_size + img.code_align - 1) & ~usize(img.code_align - 1);
     u64 text_addr = image_base + text_off;
@@ -206,7 +286,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         if (m.globals[i].tls && glob_live[i]) {
             if (m.globals[i].align > 4096)
                 fatal(
-                    "thread-local '%s' is aligned to %u bytes: ftlc supports at most 4096", m.globals[i].name.c_str(),
+                    "thread-local '%s' is aligned to %u bytes: hypercc supports at most 4096", m.globals[i].name.c_str(),
                     m.globals[i].align
                 );
             tls_align = max(tls_align, m.globals[i].align);

@@ -1,12 +1,9 @@
-# macOS (Apple silicon)
+# Apple silicon and arm64 iOS
 
-Experimental: macOS 11 or later on Apple silicon (no Intel Macs, no iOS).
+The [Apple silicon compiler](../macho.md) is experimental and runs on macOS 11 or later. It has less test coverage than x86-64 Linux. Intel Macs are unsupported.
 
-- Output: a signed Mach-O executable.
-- Programs see FTLC's own C library; Linux-only calls (`epoll`, `inotify`, ...) are compile errors.
-- Apple's framework headers (AppKit, Foundation, `<dispatch/dispatch.h>`) do not compile.
-- `int64_t` is `long` (Apple: `long long`); `long double` is 8 bytes.
-- No `-S`, no dylibs, no other compilers' objects.
-- Install: `curl -fsSL https://ftlc.sh | bash`; `ftlc upgrade` works too. `ftlc` is not notarized: if you downloaded
-  it with a browser, `xattr -d com.apple.quarantine ftlc` (curl sets no quarantine attribute).
-- `-g` writes the symbol table and the types, but no function or line information yet.
+- The default output is an ad hoc signed macOS Mach-O executable. The `-c` option still writes a serialized unit for a later hypercc link.
+- The [native C object mode](../macho.md) writes a relocatable Mach-O object. Select `--emit-macho=arm64-macos`, `--emit-macho=arm64-ios` or `--emit-macho=arm64-ios-simulator`. iOS targets require version 16 or later. Use Apple's linker for the final app or library.
+- Programs see the compiler's built-in C library. Linux-only calls such as `epoll` and `inotify` are compile errors. The Apple framework headers for AppKit, Foundation and Dispatch are unsupported.
+- `int64_t` is `long`. Apple's headers use `long long`. The size of `long double` is 8 bytes.
+- The driver does not consume other compilers' objects or write dylibs directly. There is no `-S` listing. For executables, `-g` writes the symbol table and types without function or line information.

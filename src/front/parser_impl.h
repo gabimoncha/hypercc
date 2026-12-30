@@ -3301,6 +3301,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     }
     void end_translation_unit();
     bool view_filter_ = parse_setup.unit_reads != nullptr;
+    bool enum_redeclaration_ = false;
     UnorderedMap<const void*, Vec<Pair<u32, u32>>> tu_view_decls_;
     UnorderedMap<const void*, Vec<Pair<u32, u32>>> tu_view_enums_;
     u32 read_of_line(u32 line) const;

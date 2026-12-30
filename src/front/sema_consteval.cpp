@@ -463,7 +463,7 @@ struct ConstEval {
 
     [[gnu::noinline]] bool limit(const char* what) {
         memo_drop |= ok;
-        if (trace) stop(here(), String("constant evaluation exceeds FTLC's limit: ") + what);
+        if (trace) stop(here(), String("constant evaluation exceeds hypercc's limit: ") + what);
         return hard_fail();
     }
     usize count_at = eval_max_blocks;
@@ -1615,7 +1615,10 @@ struct ConstEval {
             return undefined(e, "a reinterpret_cast is not a constant expression");
         if (from->is_ptr() != e->ty->is_ptr()) [[unlikely]] {
             taint += v != 0;
-            if (from->is_ptr() && from->base->kind == TypeKind::Func) v = fn_block(v);
+            // An Android callback read from a const object already has a
+            // symbolic address. Wrapping it as an integer ID loses the symbol.
+            if (from->is_ptr() && from->base->kind == TypeKind::Func && (!target_android || blk_of(v) >= mem.size()))
+                v = fn_block(v);
             if (from->is_ptr() && blk_of(v) < mem.size() && mem[blk_of(v)].named && depth == 0) {
                 if (e->ty->size < target_ptr_size) return fail(), 0;
                 addr_ints = true;

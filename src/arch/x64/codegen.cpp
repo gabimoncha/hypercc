@@ -4343,7 +4343,23 @@ class FuncGen : public FuncAlloc<FuncGen> {
         return m;
     }
 
+    void android_extend(Reg r, i8 width) {
+        switch (width) {
+            case -1: a_.movsx8(r, r); break;
+            case 1: a_.movzx8(r, r); break;
+            case -2: a_.movsx16(r, r); break;
+            case 2: a_.movzx16(r, r); break;
+            case -4: case 4: a_.mov_rr(r, r, false); break;
+        }
+    }
+
+    void android_args(const Function& f) {
+        for (int k = 0; k < sysv.n_int_args; ++k)
+            android_extend(static_cast<Reg>(sysv.int_args[k]), f.android_abi.gp[k]);
+    }
+
     void emit_args() {
+        if (target_android) android_args(f_);
         Vec<Inst*> args;
         for (Inst* i : f_.blocks[0]->insts)
             if (i->op == Op::Arg) args.push_back(i);
@@ -5244,6 +5260,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     static inline const ThinVec<Function*> no_table_;
     bool tail_call(const Inst* c) const {
         if ((!opt_ && !o0_tail(c)) || c->op != Op::Call || !c->callee || has_stack_args(c)) return false;
+        if (target_android && (f_.android_abi.result || c->callee->android_abi.result)) return false;
         const Vec<Inst*>& in = c->block->insts;
         usize n = in.size();
         const Inst* hi = n >= 3 && in[n - 2]->op == Op::CallHi && in[n - 2]->ops[0] == c ? in[n - 2] : nullptr;
@@ -7901,6 +7918,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     parallel_move(moves);
                     release_tmps();
                     leave_avx();
+                    if (target_android) android_args(*i->callee);
                     if (framed_) leave_frame();
                     if (!table.empty()) {
                         if (bound) {
@@ -7947,6 +7965,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 call_moves_ = std::move(moves);
                 release_tmps();
                 leave_avx();
+                if (target_android && i->callee) android_args(*i->callee);
                 if (!table.empty()) {
                     if (bound) {
                         a_.alu_ri(Alu::Cmp, id, i32(table.size()), true);
@@ -7961,6 +7980,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     out_.calls.push_back({a_.call(), i->callee});
                 }
                 if (stack_bytes) a_.alu_ri(Alu::Add, RSP, stack_bytes, true);
+                if (target_android && i->callee) android_extend(RAX, i->callee->android_abi.result);
                 load_pinned_masks();
                 if (i->ty != Ty::None) finish(i, sse_arg(i->ty) ? XMM0 : RAX);
                 restore_after_call(i);
@@ -8060,6 +8080,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                          {is_fp(i->ops[0]->ty) ? XMM0 : RAX, i->ops[0]}}
                     );
                 else if (!i->ops.empty()) move_to(sse_arg(i->ops[0]->ty) ? XMM0 : RAX, i->ops[0]);
+                if (target_android) android_extend(RAX, f_.android_abi.result);
                 epilogue();
                 return;
             case Op::CallHi:
@@ -8436,7 +8457,7 @@ void Executable::begin(IR::Module& m) {
     m_ = &m;
     s_->img.mod = &m;
     s_->img.optimize = opts_.optimize && !m.optimize_size;
-    s_->img.link.tcb = add_tcb_global(m);
+    if (!target_android) s_->img.link.tcb = add_tcb_global(m);
     s_->img.link.pie = opts_.pie;
     if (opts_.stack_protector) opts_.stack_chk_fail = find_function(m, "__stack_chk_fail");
     s_->memo_calls.clear();
@@ -9351,7 +9372,7 @@ void Executable::write(const char* path) {
     img.a.code.reserve(code);
     prefault(img.a.code.data() + img.a.code.size(), img.a.code.capacity() - img.a.code.size());
     img.link.relocs.reserve(relocs);
-    emit_start(img, m, opts_.stack_protector != 0);
+    if (!target_android) emit_start(img, m, opts_.stack_protector != 0);
     img.link.debug = opts_.debug, img.link.input = opts_.input, img.link.cxx = opts_.cxx;
     img.link.symbols = opts_.symbols;
     if (opts_.debug) {
@@ -9374,7 +9395,7 @@ void Executable::write(const char* path) {
 #if defined(FTL_OS_WINDOWS)
     append_host_thunks(img, m);
 #endif
-    if (img.link.pie) emit_relocate(img);
+    if (img.link.pie && !target_android) emit_relocate(img);
     img.link.code = img.a.code.data(), img.link.code_size = img.a.code.size();
     write_executable(path, img.link, m);
 }

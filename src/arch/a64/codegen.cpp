@@ -363,6 +363,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
 
     bool tail_call(const Inst* c) const {
         if (c->op != Op::Call || !may_tail_ || !c->block) return false;
+        if (target_android && (f_.android_abi.result || (c->callee && c->callee->android_abi.result))) return false;
         const Vec<Inst*>& v = c->block->insts;
         usize k = v.size();
         while (k > 0 && v[k - 1]->dead) --k;
@@ -2950,6 +2951,18 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
     }
 
+    void android_extend(u32 reg, i8 width) {
+        // The register allocator assumes the upper word of an I32 is zero.
+        // Even a 32-bit argument can arrive with unspecified upper bits.
+        if (width == 4 || width == -4) a_.ins(mov_reg(0, reg, reg));
+        else if (width < 0) a_.ins(sbfm(0, reg, reg, 0, u32(-width * 8 - 1)));
+        else if (width > 0) a_.ins(ubfm(0, reg, reg, 0, u32(width * 8 - 1)));
+    }
+
+    void android_args(const Function& f) {
+        for (u32 k = 0; k < 8; ++k) android_extend(k, f.android_abi.gp[k]);
+    }
+
     void call(Inst* i) {
         if (!i->callee) fatal("internal: a64: call without a callee in {}", codegen_fn);
         save_before_call(i);
@@ -2967,6 +2980,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             else mem_access(3, 0, false, R(o, S0), SP, 8 * (-1 - r));
         }
         parallel(moves);
+        if (target_android) android_args(*i->callee);
         Inst* r = next_inst(i);
         bool host_int = target_os_macos && i->callee->undefined && i->ty == Ty::I32;
         if (tail_call(i)) {
@@ -2978,6 +2992,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
         out_.calls.push_back({u32(a_.pos()), i->callee});
         a_.ins(bl(0));
+        if (target_android) android_extend(X0, i->callee->android_abi.result);
         if (host_int) a_.ins(mov_reg(0, X0, X0));
         Inst* hi = next_inst(i);
         if (!hi || hi->op != Op::CallHi || hi->ops[0] != i || !live(hi)) hi = nullptr;
@@ -3089,6 +3104,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (plain) return last_.at = SIZE_MAX, access(size, 0, fp, v, address(i)), void(last_.at = SIZE_MAX);
             return a_.ins(stlr(size, v, Rn(i->ops[0], S1)));
         }
+        if (target_android) fatal("Android reserves x18: atomic read-modify-write is unsupported");
         u32 p = Rn(i->ops[k == AsmOp::AtomicCas], S1), v = R(val, S2);
         u32 d = live(i) && !is_fp(i->ty) ? D(i, S0) : S0, e = ZR;
         if (k == AsmOp::AtomicCas) {
@@ -3171,6 +3187,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 break;
             }
             case AsmOp::AtomicCas16:
+                if (target_android) fatal("Android does not support 16-byte compare-exchange");
                 a_.ins(ldstp(true, false, 2, 4, 5, 2, 0));
                 a_.ins(ldstp(true, false, 2, 6, 7, 3, 0));
                 a_.ins(mov_reg(1, T0, 4));
@@ -3346,6 +3363,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 } else if (!i->ops.empty()) {
                     move(result_reg(i->ops[0], nullptr), loc_of(i->ops[0]), i->ops[0]);
                 }
+                if (target_android) android_extend(X0, f_.android_abi.result);
                 return epilogue();
             case Op::Unreachable: a_.ins(brk0()); return;
             case Op::VMem:
@@ -4000,6 +4018,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
 
     void entry_moves() {
+        if (target_android) android_args(f_);
         Vec<Inst*> args(f_.params.size(), nullptr);
         for (Inst* i : f_.blocks[0]->insts)
             if (i->op == Op::Arg && !i->dead && usize(i->imm) < args.size() && live(i)) args[i->imm] = i;
@@ -4540,6 +4559,7 @@ void Executable::begin(IR::Module& m) {
     m_ = &m;
     A64Asm& a = s_->entry.a;
     pie_output = target_os_macos || opts_.pie;
+    if (target_android || opts_.macho_object != MachOPlatform::None) return;
     Function* exit_fn = find_function(m, "__ftl_exit");
     s_->tcb = add_tcb_global(m);
     tls_bound = 64;
@@ -4641,7 +4661,7 @@ void Executable::write(const char* path) {
         for (auto [at, to] : fc.code_words)
             link.relocs.push_back({u32(base + at), RelocKind::Abs32Code, false, -1, i64(base + to)});
     }
-    if (!target_os_macos && opts_.pie) {
+    if (!target_os_macos && !target_android && opts_.pie) {
         StartFixups need = start_fixups(link, m);
         u32 align = need.image_align(4096);
         if (need.relocates() || align > 4096) {
@@ -4654,6 +4674,10 @@ void Executable::write(const char* path) {
         }
     }
     link.code = reinterpret_cast<u8*>(text.data()), link.code_size = text.size() * 4;
+#if defined(FTL_OS_MACOS)
+    if (opts_.macho_object != MachOPlatform::None)
+        return write_macho_object(path, link, m, opts_.macho_object);
+#endif
     write_executable(path, link, m);
 }
 

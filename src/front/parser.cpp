@@ -94,7 +94,7 @@ Program Parser::run() {
         if (auto it = find(prog_.globals, g); it != prog_.globals.end())
             prog_.globals.erase(it), prog_.globals.push_back(g);
     if (diag_errors()) diag_finish();
-    prog_.roots.push_back(rt(HookId::rt_exit));
+    if (!target_android) prog_.roots.push_back(rt(HookId::rt_exit));
     if (!target_start_hook.empty() && runtime_func(target_start_hook))
         prog_.roots.push_back(rt(target_start_hook));
     if (profiling)
@@ -249,6 +249,8 @@ Program Parser::run() {
     for (Func* f : prog_.funcs)
         if (!f->runtime && f->body && interner().name(f->name) == "main") prog_.main = f;
     if (!prog_.main && !tu_main_lines_ && !parse_setup.main_optional) fatal("no definition of 'main'");
+    if (target_android && global_init_ && !global_init_->body->list().empty())
+        fatal("Android shared libraries do not support dynamic global initialization");
     if constexpr (target_has_host_names)
         if (!prog_.main && global_init_ && !global_init_->body->list().empty()) prog_.roots.push_back(global_init_);
     std::erase(prog_.globals, nullptr);
@@ -582,7 +584,7 @@ static i64 gnu_mode_bytes(const Token& mt) {
     i64 n = m == "QI" || m == "byte" ? 1 : m == "HI" ? 2 : m == "SI" ? 4
         : m == "DI" ? 8 : m == "word" || m == "pointer" || m == "unwind_word" ? target_ptr_size : m == "TI" ? 16 : 0;
     if (!n)
-        fatal(mt.loc(), "machine mode '{}' in attribute 'mode' is not supported by FTLC yet", m);
+        fatal(mt.loc(), "machine mode '{}' in attribute 'mode' is not supported by hypercc yet", m);
     return n;
 }
 static void check_init_priority(const Token& n) {
@@ -838,7 +840,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 && (n.empty() || n[0].kind == Tok::IntLit)) {
                 i64 a = n.empty() ? 16 : n[0].ival;
                 if (a <= 0 || (a & (a - 1))) fatal(at.loc(), "requested alignment %lld is not a power of 2", (long long)a);
-                if (a > 4096) fatal(at.loc(), "a function alignment above 4096 is not supported by FTLC yet");
+                if (a > 4096) fatal(at.loc(), "a function alignment above 4096 is not supported by hypercc yet");
                 fn_align = max(fn_align, u32(a));
             }
         } else {
@@ -1566,15 +1568,25 @@ bool Parser::fn_view_hides(Func* f) {
     return false;
 }
 bool Parser::view_hides(const void* p, bool enums, bool exact) const {
-    if (foreign_pos() || class_inst_depth_ || (fn_ && fn_->inst_depth) || in_runtime() || !cxx()
-        || tu_count_ >= parse_setup.unit_reads->size())
-        return false;
+    if (in_runtime() || !cxx()) return false;
+    if (enum_redeclaration_ && !enums && enums_.contains(static_cast<const Type*>(p))) return false;
+    usize owner = tu_count_;
+    if (foreign_pos() || class_inst_depth_ || (fn_ && fn_->inst_depth)) {
+        // A non-dependent enum name in a template belongs to the unit that
+        // defined the template, even if a different unit instantiates it.
+        if (!enums && !enums_.contains(static_cast<const Type*>(p))) return false;
+        usize at = copied_from(pos_);
+        if (at < user_start_ || at >= prog_end_) return false;
+        owner = usize(std::ranges::upper_bound(tu_starts_, at) - tu_starts_.begin());
+    }
+    if (owner >= parse_setup.unit_reads->size()) return false;
     const auto& views = enums ? tu_view_enums_ : tu_view_decls_;
     auto it = views.find(p);
     if (it == views.end()) return false;
-    const Vec<u32>& reads = (*parse_setup.unit_reads)[tu_count_];
+    const Vec<u32>& reads = (*parse_setup.unit_reads)[owner];
     for (usize i = it->second.size(); i--;)
-        if (auto [unit, read] = it->second[i]; unit == tu_count_ || (read && reads_have(reads, read) && read_reached(read, exact)))
+        if (auto [unit, read] = it->second[i]; unit == owner
+            || (read && reads_have(reads, read) && (owner != tu_count_ || read_reached(read, exact))))
             return false;
     return true;
 }

@@ -1,45 +1,46 @@
 # Command line
 
 ```sh
-ftlc [options] <file.c|file.cpp|file.o>...
-ftlc run [options] <file> [args]...      # several files: ftlc run <files>... -- [args]...
-ftlc upgrade [<version>] [--check] [--force]
-ftlc help [<topic>]
+hypercc [options] <file.c|file.cpp|file.o>...
+hypercc run [options] <file> [args]...      # several files: hypercc run <files>... -- [args]...
+hypercc help [<topic>]
 ```
 
-Options follow GCC's spelling, so most build systems work with `CC=ftlc CXX=ftlc`. `ftlc help all` lists the main
+Options follow GCC's spelling, so most build systems work with `CC=hypercc CXX=hypercc`. `hypercc help all` lists the main
 ones.
 
 ## Output
 
 ```sh
-ftlc -o app main.c util.c   # a static executable (default name: a.out)
-ftlc -pie -o app main.c     # Linux: a static PIE, loaded at a random address
-ftlc -c util.c              # an object, for a later ftlc link only
-ftlc -S main.c              # writes main.s, an assembly listing for reading (needs objdump)
-ftlc -E main.c              # preprocess only
-ftlc -MD -MF dep.d main.c   # make dependencies (also -MMD -MT -MP)
+hypercc -o app main.c util.c   # a static executable (default name: a.out)
+hypercc -pie -o app main.c     # Linux: a static PIE, loaded at a random address
+hypercc -c util.c              # an object, for a later hypercc link only
+hypercc -S main.c              # writes main.s, an assembly listing for reading (needs objdump)
+hypercc -E main.c              # preprocess only
+hypercc -MD -MF dep.d main.c   # make dependencies (also -MMD -MT -MP)
 ```
 
 `-lm`, `-lpthread`, `-lstdc++` need nothing; any other library: add its sources.
 
 An object file (`-c`) and an archive of them hold the source text, absolute paths and the `-D` definitions:
-treat them as source; only `ftlc` can link them. To share a program without its source, ship the linked executable.
+treat them as source; only `hypercc` can link them. To share a program without its source, ship the linked executable.
+
+On Apple silicon, use `hypercc --emit-macho=arm64-ios-simulator bridge.c -o bridge.o` for an Apple-linkable object. The other targets are `arm64-ios` and `arm64-macos`. Use a named C export and link the result in the host. See [native Mach-O objects](macho.md) for the ABI limits. This output mode cannot be combined with `-c`, `run` or `--diff-opt`.
 
 ## Speed
 
 ```sh
-ftlc main.c                 # optimized: -O3 is the default
-ftlc -O0 main.c             # no optimization; -g alone also picks -O0
-ftlc -Os main.c             # smaller code
-ftlc -j 8 main.c            # threads (default: one per core)
-ftlc --cache main.c         # reuse unchanged compiles (FTLC_CACHE=1: always)
-ftlc --pgo-train='{exe} input.txt' main.c   # profile-guided, in one step
-ftlc --diff-opt main.c      # run at -O0 and -O3 and compare the output
-ftlc --facts=facts.json main.c   # what the optimizer did, as JSON
+hypercc main.c                 # optimized: -O3 is the default
+hypercc -O0 main.c             # no optimization; -g alone also picks -O0
+hypercc -Os main.c             # smaller code
+hypercc -j 8 main.c            # threads (default: one per core)
+hypercc --cache main.c         # reuse unchanged compiles (FTLC_CACHE=1: always)
+hypercc --pgo-train='{exe} input.txt' main.c   # profile-guided, in one step
+hypercc --diff-opt main.c      # run at -O0 and -O3 and compare the output
+hypercc --facts=facts.json main.c   # what the optimizer did, as JSON
 ```
 
-On Linux, `FTLC_UNIT_JOBS=4 ftlc -j8 -c a.c b.c c.c d.c` compiles up to four of the sources at once (largest
+On Linux, `FTLC_UNIT_JOBS=4 hypercc -j8 -c a.c b.c c.c d.c` compiles up to four of the sources at once (largest
 first), each with its share of the threads (here two); `-fsyntax-only` too. The default is one source at a time.
 Diagnostics show in the order the command names the sources, and the exit status is the worst. Each source
 compiling at once takes its own memory. A command that writes other files (`-o` with `-c`, `-MD`, `--fix`,
@@ -61,31 +62,21 @@ with `-c` there is nothing to write.
 ## Language and target
 
 ```sh
-ftlc -std=c17 main.c                    # C standard (default gnu23)
-ftlc -std=c++26 main.cpp                # C++ is C++23; c++26 adds contracts
-ftlc -I inc -D NAME=1 main.c            # headers from inc; define NAME as 1
-ftlc -march=x86-64 main.c               # any x86-64 CPU (default: haswell)
-ftlc -fsanitize=undefined main.c        # check for undefined behavior at run time
+hypercc -std=c17 main.c                    # C standard (default gnu23)
+hypercc -std=c++26 main.cpp                # C++ is C++23; c++26 adds contracts
+hypercc -I inc -D NAME=1 main.c            # headers from inc; define NAME as 1
+hypercc -march=x86-64 main.c               # any x86-64 CPU (default: haswell)
+hypercc -fsanitize=undefined main.c        # check for undefined behavior at run time
 ```
 
 ## Warnings and diagnostics
 
 ```sh
-ftlc -Wall -Wextra main.c       # more warnings
-ftlc -Wno-sign-compare main.c   # one warning off, by the [-W...] name it prints
-ftlc -Werror main.c             # warnings as errors
-ftlc --fix main.c               # apply the suggested fixes, build nothing (--fix-dry-run: a diff)
-ftlc --diagnostics-format=json main.c   # one JSON object per diagnostic
+hypercc -Wall -Wextra main.c       # more warnings
+hypercc -Wno-sign-compare main.c   # one warning off, by the [-W...] name it prints
+hypercc -Werror main.c             # warnings as errors
+hypercc --fix main.c               # apply the suggested fixes, build nothing (--fix-dry-run: a diff)
+hypercc --diagnostics-format=json main.c   # one JSON object per diagnostic
 ```
 
 See [diagnostics](diagnostics.md).
-
-## Other commands
-
-```sh
-ftlc upgrade                    # install the newest release (x86-64 or arm64 Linux, macOS on Apple silicon)
-ftlc upgrade --check            # only say whether there is one
-```
-
-`ftlc upgrade <version>` installs that release, newer or older. `--force` reinstalls this version, or installs
-the latest release when it is older than this one.
