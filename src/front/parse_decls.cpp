@@ -1038,15 +1038,32 @@ DeclSpec Parser::decl_spec_impl(Type* base, bool is_const) {
                 }
                 if (is_function_wrapper_name(n) && cxx() && peek(1).kind == Tok::Lt) {
                     next();
-                    next();
-                    Type* sig = type_name();
-                    if (sig->kind == TypeKind::Func && last_ref_qual_ == 2 && n == "move_only_function") {
-                        Type* rs = arena().make<Type>();
-                        *rs = *sig;
-                        rs->mref = 2;
-                        sig = rs;
+                    // A pack in an alias expands to the entire signature.
+                    // The single-type fast path below would discard the ellipsis.
+                    usize end = angle_end(pos_, false, true);
+                    if (end && toks_[end].kind != Tok::Shr) --end;
+                    Type* sig;
+                    if (end > pos_ && toks_[end - 1].kind == Tok::Ellipsis) {
+                        auto* td = hook_template(n == "move_only_function" ? HookId::fn_move_ttp : HookId::fn_ttp);
+                        auto args = parse_template_arg_list(td);
+                        if (args.size() != 1 || !args[0].ty) {
+                            // An empty substitution can be a discarded overload.
+                            if (sfinae_) sfinae_fail_ = true;
+                            base = undefined_function_wrapper(void_type, n);
+                            continue;
+                        }
+                        sig = args[0].ty;
+                    } else {
+                        next();
+                        sig = type_name();
+                        if (sig->kind == TypeKind::Func && last_ref_qual_ == 2 && n == "move_only_function") {
+                            Type* rs = arena().make<Type>();
+                            *rs = *sig;
+                            rs->mref = 2;
+                            sig = rs;
+                        }
+                        close_angle();
                     }
-                    close_angle();
                     if ((sig->kind != TypeKind::Func && sig->kind != TypeKind::TParam && !is_dependent(sig))
                         || (sig->kind == TypeKind::Func && n == "function" && (sig->fn_const || sig->mref || sig->nx))) {
                         base = undefined_function_wrapper(sig, n);

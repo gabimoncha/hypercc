@@ -289,10 +289,15 @@ struct Deduction {
             return a->mem_of && m && p->base && type(p->mem_of, a->mem_of) && type(p->base, m);
         }
         if (p->kind == TypeKind::Struct) {
-            if (ps.is_function_wrapper(p) && p->base && Parser::is_dependent(p->base))
-                return ps.is_function_wrapper(a)
-                    && ps.move_only_wrappers_.contains(p->sd) == ps.move_only_wrappers_.contains(a->sd)
-                    && type(p->base, a->base);
+            if (ps.is_function_wrapper(p) && p->base && Parser::is_dependent(p->base)) {
+                if (!ps.is_function_wrapper(a) || !a->base
+                    || ps.move_only_wrappers_.contains(p->sd) != ps.move_only_wrappers_.contains(a->sd)) return false;
+                // A pack representing the wrapper's whole argument list has one signature.
+                if (p->base->kind == TypeKind::TParam && p->base->pack && p->base->count >= 0
+                    && !in_cur(usize(p->base->count)))
+                    return bind_pack(usize(p->base->count), ps.make_pack({a->base}));
+                return type(p->base, a->base);
+            }
             if (p->is_vector()) return a->is_vector() && type(p->base, a->base);
             return Parser::same_type(p, a);
         }
