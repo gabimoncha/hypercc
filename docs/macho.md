@@ -16,6 +16,15 @@ build/mkimage build/gen/libimage.bin build/gen/libimage_embed.cpp
 bash tests/macho.sh build/hypercc
 ```
 
+## Export functions from unmodified C
+
+Use one `--export=name` per external C definition with a fixed prototype.
+For example, `hypercc --emit-macho=arm64-ios-simulator --export=checksum checksum.c -o checksum.o`
+exposes `checksum` under its C name. The usual signature and data restrictions
+below still apply. This option rejects old-style K&R definitions, inline-only
+definitions, weak symbols, assembly labels and bundled runtime replacements.
+Keep `export_name` for renamed exports and C++ modules.
+
 ## Link a callback
 
 ```c

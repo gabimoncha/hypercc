@@ -256,6 +256,36 @@ Program Parser::run() {
     if (!prog_.main && !tu_main_lines_ && !parse_setup.main_optional) fatal("no definition of 'main'");
     if (target_android && global_init_ && !global_init_->body->list().empty())
         fatal("Android shared libraries do not support dynamic global initialization");
+    // Resolve named C exports before the parser discards inline and K&R metadata.
+    if (parse_setup.macho_exports) {
+        for (const String& name : *parse_setup.macho_exports) {
+            auto it = find_if(prog_.funcs, [&](const Func* f) {
+                return !(f->attrs & FnAttr::Internal) && interner().name(f->name) == name
+                    && (f->body || f->runtime);
+            });
+            if (it == prog_.funcs.end()) fatal("--export={}: no external C definition", name);
+            Func* f = *it;
+            if (f->runtime) fatal("--export={}: cannot replace a bundled runtime function", name);
+            bool gnu = gnu89_inline || (f->attrs & FnAttr::GnuInline);
+            if (f->ty->variadic || f->ty->noproto || knr_fns_.contains(f->name))
+                fatal(f->loc, "--export requires a fixed C prototype");
+            if ((f->attrs & FnAttr::Weak) || pragma_weak(f->name))
+                fatal(f->loc, "--export cannot preserve weak linkage");
+            // In a multi-unit build only a declaration in the defining unit
+            // turns a C99 inline body into an external definition.
+            auto def = tu_defs_.find(f);
+            bool inline_only = def != tu_defs_.end() ? def->second.weak : !f->c_ext_unit();
+            if (gnu_inline_only_.contains(f) || (f->declared_inline && !gnu && inline_only))
+                fatal(f->loc, "--export={}: inline-only definition", name);
+            for (const auto& entry : lx_.asm_labels)
+                if (entry.first >> 32 == f->name) fatal(f->loc, "--export cannot preserve asm labels");
+            u32& alias = prog_.host_names[f][2];
+            if (alias && interner().name(alias - 1) != name)
+                fatal(f->loc, "--export={}: conflicting export_name", name);
+            alias = f->name + 1;
+            if (!contains(prog_.roots, f)) prog_.roots.push_back(f);
+        }
+    }
     if (parse_setup.android_cxx) {
         // Use the user-allocator variants above, with Bionic owning storage.
         // No process startup, deferred frees, private heap or exit handlers.

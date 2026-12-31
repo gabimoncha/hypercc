@@ -70,6 +70,63 @@ reject() {
 reject 'without -c' -c "$tmp/module.c"
 reject 'without main' "$tmp/main.c"
 reject 'duplicate --emit-macho' --emit-macho=arm64-macos "$tmp/module.c"
+cat > "$tmp/plain.c" <<'EOF'
+static int local(int n) { return n + 4; }
+int first(int n) { return local(n); }
+unsigned second(unsigned short n) { return n * 2; }
+long stack(int a, int b, int c, int d, int e, int f, int g, int h, long i) { return i - a; }
+int unused(void) { return 0; }
+EOF
+cat > "$tmp/caller.c" <<'EOF'
+int first(int);
+unsigned second(unsigned short);
+long stack(int, int, int, int, int, int, int, int, long);
+int main(void) { return first(-5) != -1 || second(13) != 26 || stack(3,2,3,4,5,6,7,8,11) != 8; }
+EOF
+for level in 0 3; do
+    for target in arm64-ios arm64-ios-simulator arm64-macos; do
+        "$cc" "-O$level" --export=first "--emit-macho=$target" --export=second --export=stack \
+            "$tmp/plain.c" -o "$tmp/plain.o"
+        test "$(xcrun nm -gUj "$tmp/plain.o" | LC_ALL=C sort)" = "$(printf '_first\n_second\n_stack')"
+    done
+    xcrun clang -arch arm64 "$tmp/caller.c" "$tmp/plain.o" -o "$tmp/caller"
+    "$tmp/caller"
+done
+echo 'inline int f(int n) { return n; }' > "$tmp/inl.c"
+reject 'inline-only' --export=f "$tmp/inl.c"
+echo 'extern int f(int); int g(int n) { return f(n); }' > "$tmp/decl.c"
+reject 'inline-only' --export=f "$tmp/inl.c" "$tmp/decl.c"
+reject 'inline-only' --export=f "$tmp/decl.c" "$tmp/inl.c"
+"$cc" --emit-macho=arm64-macos -fgnu89-inline --export=f "$tmp/inl.c" -o "$tmp/gnu.o"
+echo 'extern int f(int);' >> "$tmp/inl.c"
+"$cc" --emit-macho=arm64-macos --export=f "$tmp/inl.c" -o "$tmp/ext.o"
+echo 'extern inline int f(int n) { return n; }' > "$tmp/inl.c"
+reject 'inline-only' -fgnu89-inline --export=f "$tmp/inl.c"
+echo 'extern inline __attribute__((gnu_inline)) int f(int n) { return n; }' > "$tmp/inl.c"
+reject 'inline-only' --export=f "$tmp/inl.c"
+echo 'int f(int); int f(c) char c; {return c;}' > "$tmp/old.c"
+echo 'int (f)(c) char c; {return c;}' > "$tmp/paren.c"
+"$cc" -std=gnu17 -c "$tmp/paren.c" -o "$tmp/paren.o"
+for level in 0 3; do
+    reject 'fixed C prototype' -std=gnu17 "-O$level" --export=f "$tmp/old.c"
+    reject 'fixed C prototype' -std=gnu17 "-O$level" --export=f "$tmp/paren.c"
+    reject 'fixed C prototype' -std=gnu17 "-O$level" --export=f "$tmp/paren.o"
+done
+echo '__attribute__((weak)) int f(void) { return 1; }' > "$tmp/weak.c"
+reject 'weak linkage' --export=f "$tmp/weak.c"
+echo 'int f(void) __asm__("_g"); int f(void) { return 1; }' > "$tmp/label.c"
+reject 'asm labels' --export=f "$tmp/label.c"
+echo 'unsigned long strlen(const char *s) { return 1; }' > "$tmp/runtime.c"
+reject 'bundled runtime' --export=strlen "$tmp/runtime.c"
+reject 'no external C definition' --export=local "$tmp/plain.c"
+reject 'no external C definition' --export=missing "$tmp/plain.c"
+reject 'conflicting export_name' --export=callback "$tmp/module.c"
+echo 'int var(int n, ...) { return n; }' > "$tmp/var.c"
+reject 'fixed C prototype' --export=var "$tmp/var.c"
+echo 'int f(int x) { return x; }' > "$tmp/plain.cpp"
+reject 'C sources only' --macho-cxx --export=f "$tmp/plain.cpp"
+if "$cc" --export=main "$tmp/main.c" -o "$tmp/bad" > "$tmp/log" 2>&1; then exit 1; fi
+grep -q -- '--export requires --emit-macho' "$tmp/log"
 echo 'int f(void) { return 1; }' > "$tmp/bad.c"
 reject 'requires a definition with export_name' "$tmp/bad.c"
 echo '__attribute__((export_name("f"))) int f(void) { static volatile int v; return ++v; }' > "$tmp/bad.c"

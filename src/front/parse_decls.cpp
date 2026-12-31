@@ -4046,8 +4046,8 @@ Type* Parser::declarator(Type* base, u32* name, Vec<Var*>* params, bool direct_i
         bool empty_parens = !cxx() && is(Tok::RParen);
         if (is(Tok::KwVoid) && peek(1).kind == Tok::RParen) next();
         if (!cxx() && params && is(Tok::Ident) && (peek(1).kind == Tok::Comma || peek(1).kind == Tok::RParen)
-            && !is_type_start(0))
-            knr_definition(pos_ - 1);
+            && !is_type_start(0) && knr_definition(pos_ - 1) && parse_setup.macho_exports && name)
+            knr_fns_.insert(*name); // Also covers a parenthesized declarator such as int (f)(c).
         auto pack_elem_param = [&](Type* et, u32 name, usize i, u8 cv) {
             if (sfinae_ && et->kind == TypeKind::Void && !et->copy_in) sfinae_fail_ = true;
             if (et->kind == TypeKind::Array) et = ptr(et->base);

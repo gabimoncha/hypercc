@@ -235,6 +235,7 @@ struct Options {
     Vec<const char*> inputs;
     Vec<String> lib_dirs;
     Vec<String> exports;
+    Vec<String> macho_exports;
     Vec<String> android_libs;
     Vec<String> android_imports;
     Vec<Pair<usize, String>> libs;
@@ -553,6 +554,7 @@ String target_topic() {
                                        : "\tthe engine needs simd128 and (-O3) tail calls\n"));
     if constexpr (Ftl::target_os_macos)
         t += "--emit-macho=<target>\tnative C object for arm64-ios, arm64-ios-simulator or arm64-macos\n"
+             "--export=<name>\texport an external C definition in --emit-macho\n"
              "--macho-cxx\tallow C++ with extern \"C\" boundaries in --emit-macho\n"
              "--macho-closed\tclosed C++ module with private state\n"
              "--macho-exceptions\tprivate exceptions inside noexcept closed modules\n";
@@ -711,6 +713,7 @@ String help_lines(StringView text, bool c) {
                       c);
     if constexpr (Ftl::target_os_macos)
         out += help_lines("--emit-macho=<target>\tnative C object for arm64-ios, arm64-ios-simulator or arm64-macos\n"
+                          "--export=<name>\texport an external C definition in --emit-macho\n"
                           "--macho-cxx\tallow freestanding C++ with extern \"C\" boundaries in --emit-macho\n"
                           "--macho-closed\tclosed C++ module with private state\n"
                           "--macho-exceptions\tprivate exceptions inside noexcept closed modules\n", c);
@@ -1280,6 +1283,7 @@ Options parse_args(int argc, char** argv) {
             o.reactor = true;
             o.android_object = a == "--android-object";
         } else if (Ftl::target_android && a.starts_with("--export=")) o.exports.push_back(a.substr(9));
+        else if (Ftl::target_os_macos && a.starts_with("--export=")) o.macho_exports.push_back(a.substr(9));
         else if (Ftl::target_android && a.starts_with("--import=")) o.android_imports.push_back(a.substr(9));
         else if (Ftl::target_android && a.starts_with("--android-lib=")) {
             String path = a.substr(14);
@@ -1319,6 +1323,8 @@ Options parse_args(int argc, char** argv) {
     }
     if (o.macho_cxx && o.macho_object == Ftl::Backend::MachOPlatform::None)
         option_error("--macho-cxx requires --emit-macho");
+    if (!o.macho_exports.empty() && o.macho_object == Ftl::Backend::MachOPlatform::None)
+        option_error("--export requires --emit-macho");
     if (o.macho_object != Ftl::Backend::MachOPlatform::None) {
         if (o.compile_only || o.assembly || o.preprocess || o.syntax_only || o.emit_ir || o.deps_only
             || o.link.debug || o.pgo != Options::Pgo::None || !o.pgo_train.empty())
@@ -3402,6 +3408,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Plugin::whole_program = !object;
     bool native_object = opt.macho_object != Backend::MachOPlatform::None;
     parse_setup.macho_object = native_object;
+    if (cxx && !opt.macho_exports.empty())
+        fatal("--export with --emit-macho supports C sources only");
+    parse_setup.macho_exports = opt.macho_exports.empty() ? nullptr : &opt.macho_exports;
     parse_setup.macho_closed = opt.macho_closed;
     parse_setup.macho_exceptions = opt.macho_exceptions;
     parse_setup.android_cxx = opt.android_cxx;
