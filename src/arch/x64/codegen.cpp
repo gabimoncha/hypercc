@@ -122,7 +122,8 @@ struct Image {
     u64 fold_hash_ = 0;
     Function* fold_into(Function* f, const FuncCode& fc, const Vec<i32>& pooled) {
         fold_words_.resize(fold_from_);
-        if (link.debug || link.symbols || !f->fnptr_table.empty() || f->align > 16 || !fc.asm_calls.empty())
+        if (link.debug || link.symbols || f->elf_terminate || (fc.dbg && !fc.dbg->elf_cleanups.empty())
+            || !f->fnptr_table.empty() || f->align > 16 || !fc.asm_calls.empty())
             return nullptr;
         u64 h = 0;
         auto put = [&](u64 v) {
@@ -206,8 +207,16 @@ struct Image {
         }
         for (CallFix c : fc.calls) add_call(c.at + base, c.target, c.table);
         for (Reloc r : fc.asm_calls) r.at += u32(base), link.relocs.push_back(r);
-        if (link.debug) [[unlikely]] {
+        if (link.debug || link.unwind_tables) [[unlikely]] {
             FuncDebug d = fc.dbg ? std::move(*fc.dbg) : FuncDebug();
+            if (link.unwind_tables && !d.has_cfi) {
+                // Only the stackless handwritten kernels can use the CIE
+                // unchanged. Unknown assembly must never get guessed CFI.
+                if (!f->is_runtime || f->naked_asm || (f->name != "memcpy" && f->name != "memset"
+                    && f->name != "memmove" && f->name != "__ftl_fnptr_raw"))
+                    fatal("unsupported handwritten unwind frame in '{}'", f->name);
+                d.has_cfi = true;
+            }
             d.func = f;
             d.start = u32(base), d.entry = u32(base + fc.entry);
             d.end = u32(base + fc.a.code.size());
@@ -349,7 +358,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
     FuncGen(Function& f, const Module& m, FuncCode& out, const CodegenOptions& o)
         : FuncAlloc(f, o.optimize), mod_(m), out_(out), a_(out.a), avx_(own(f, o.isa & Avx, Avx)), avx2_(own(f, m.avx2, Avx2)),
           bmi_(own(f, o.isa & Bmi, Bmi)), bmi2_(own(f, o.isa & Bmi2, Bmi2)), lzcnt_(own(f, o.isa & Lzcnt, Lzcnt)), keep_fp_(o.frame_pointer),
-          dbg_(o.debug), pie_(o.pie), ssp_level_(o.stack_protector), ssp_fail_(o.stack_chk_fail) {
+          dbg_(o.debug || o.unwind_tables), pie_(o.pie), ssp_level_(o.stack_protector), ssp_fail_(o.stack_chk_fail) {
+        // Keep a stable CFA across outgoing stack arguments and stack probes.
+        // A protected leaf must also be aligned for the cold failure call.
+        if (o.unwind_tables || (native_elf_object() && native_canary(f, ssp_level_))) keep_fp_ = true;
         region_avoid_ = RegMask{1} << R11;
         spares([](auto&... c) { borrow_bundle(c...); });
     }
@@ -413,6 +425,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     bool ssp_ = false;
     i32 canary_off_ = 0;
     bool wants_canary() const {
+        if (native_elf_object()) return native_canary(f_, ssp_level_);
         if (!ssp_level_ || !ssp_fail_ || f_.name == "__ftl_ssp_init") return false;
 #if defined(FTL_OS_WINDOWS)
         if (f_.is_runtime
@@ -453,6 +466,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     mutable i8 allocas_escape_ = -1;
     i32 rsp_delta_ = 0;
     u32 frame_size_ = 0;
+    i32 exception_off_ = 0;
     static bool chain_op(const Inst* v) {
         switch (v->op) {
             case Op::Add: case Op::Sub: case Op::Mul: case Op::And: case Op::Or: case Op::Xor: case Op::Shl:
@@ -3001,6 +3015,25 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (rf_->preserved(r) && (used_mask_ >> r & 1)) saved_regs_.push_back(static_cast<Reg>(r));
         i32 n8 = i32(saved_regs_.size()) * 8;
         i32 off = n8;
+        if (parse_setup.itanium && parse_setup.native_cleanup) {
+            for (const Block* b : f_.blocks) {
+                bool pending = false;
+                for (const Inst* i : b->insts) {
+                    if (is_asm(i, AsmOp::ObjCException) && !asm_arg(i)) {
+                        if (!pending) fatal("unpaired ELF cleanup in '{}'", f_.name);
+                        pending = false;
+                    }
+                    if (i->op != Op::Call) continue;
+                    if (pending) fatal("missing ELF cleanup in '{}'", f_.name);
+                    if (!i->objc_actions) continue;
+                    if (!dbg_ || omit_fp_ || f_.elf_terminate || i->objc_actions != AppleEH::bit(AppleEH::Cleanup))
+                        fatal("unsupported ELF cleanup frame in '{}'", f_.name);
+                    if (!exception_off_) off += 8, exception_off_ = -off;
+                    pending = true;
+                }
+                if (pending) fatal("missing ELF cleanup in '{}'", f_.name);
+            }
+        }
         if (ssp_) off += 8, canary_off_ = -off;
         alloca_off_.assign(usize(f_.next_id), 0);
         struct Local {
@@ -3032,7 +3065,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
             } else {
                 stable_sort(locals, before);
             }
-            if (ssp_) std::stable_partition(locals.begin(), locals.end(), [](const Local& l) { return l.size > 8; });
+            if (ssp_) {
+                // Offsets descend from the guard. Prioritize actual arrays
+                // even when an aligned char[8] looks like a pointer slot.
+                std::stable_partition(locals.begin(), locals.end(), [](const Local& l) { return l.size >= 8; });
+                std::stable_partition(locals.begin(), locals.end(), [](const Local& l) { return l.a->stack_array; });
+            }
         }
         for (const Local& l : locals) {
             i64 al = max<i64>(l.a->align(), 1), bytes = shared && l.a->call_copy ? l.size : l.a->imm;
@@ -3963,6 +4001,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
             cursor = 0;
             for (CfiRow& r : out_.dbg->cfi) r.at = u32(map(r.at));
             cursor = 0;
+            for (auto& [pc, landing] : out_.dbg->elf_cleanups) pc = u32(map(pc)), landing = u32(map(landing));
+            cursor = 0;
         }
         for (SymReloc& r : out_.abs) {
             r.at = map(r.at);
@@ -4247,10 +4287,15 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     fatal("the syscall instruction is not available on Windows (in {})", codegen_fn);
                 a_.syscall();
                 return;
+            case AsmOp::ObjCException:
+                if (!exception_off_) fatal("lost ELF cleanup in '{}'", f_.name);
+                // Cleanup-only pads never dispatch on the type selector.
+                if (size) a_.mov_ri(RAX, 0, false);
+                else a_.mov_rm(RAX, Mem{RBP, NoReg, 1, exception_off_}, true);
+                return;
             case AsmOp::Isb:
             case AsmOp::Nop:
             case AsmOp::A64Word:
-            case AsmOp::ObjCException:
             case AsmOp::AtomicLoad16:
             case AsmOp::AtomicStore16:
             case AsmOp::ClearCache:
@@ -5388,7 +5433,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (ssp_) {
             a_.mov_rm(R11, frame_mem(canary_off_), true);
             a_.rm({0x33}, R11, tcb_canary, true, false, tcb_prefix);
-            out_.calls.push_back({a_.jcc(CNE), ssp_fail_});
+            if (native_elf_object()) {
+                a_.byte(0x74), a_.byte(7); // je past call rel32 and ud2
+                out_.calls.push_back({a_.call(), ssp_fail_});
+                a_.byte(0x0f), a_.byte(0x0b);
+            } else out_.calls.push_back({a_.jcc(CNE), ssp_fail_});
         }
         if (omit_fp_) {
             restore();
@@ -5402,6 +5451,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     static inline const ThinVec<Function*> no_table_;
     bool tail_call(const Inst* c) const {
+        if (f_.elf_terminate || c->objc_actions) return false; // The personality must see this frame.
         if ((!opt_ && !o0_tail(c)) || c->op != Op::Call || !c->callee || has_stack_args(c)) return false;
         if (native_elf_object() && (f_.android_abi.result || c->callee->android_abi.result)) return false;
         const Vec<Inst*>& in = c->block->insts;
@@ -5647,7 +5697,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     Vec<usize> emit_fast_exit() {
         Vec<usize> fix;
-        if (!opt_ || (omit_fp_ && saved_regs_.empty())) return fix;
+        // A return before the prologue would bypass -fstack-protector-all.
+        if (!opt_ || ssp_level_ == 3 || (omit_fp_ && saved_regs_.empty())) return fix;
         usize nb = f_.blocks.size();
         struct Step {
             Inst* i;
@@ -8264,6 +8315,23 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 } else {
                     out_.calls.push_back({a_.call(), i->callee});
                 }
+                if (i->objc_actions) {
+                    if (!exception_off_ || !table.empty()) fatal("unsupported ELF cleanup call in '{}'", f_.name);
+                    // Enter the ordinary post-call moves on both paths. The
+                    // unwinder supplies the exception in rax on the cold path.
+                    u32 pc = u32(a_.here());
+                    Mem slot{RBP, NoReg, 1, exception_off_};
+                    a_.mov_mi(slot, 0, 8);
+                    a_.byte(0xeb), a_.byte(0);
+                    usize landing = a_.here();
+                    out_.dbg->elf_cleanups.push_back({pc, u32(landing)});
+                    a_.mov_mr(slot, RAX, 8);
+                    a_.code[landing - 1] = u8(a_.here() - landing);
+                    // This is a control-flow join. Forwarding the landing
+                    // store into the next load would use the ordinary call's
+                    // return value as an exception on the successful path.
+                    a_.forget_last();
+                }
                 if (stack_bytes) a_.alu_ri(Alu::Add, RSP, stack_bytes, true);
                 if (native_elf_object() && i->callee) android_extend(RAX, i->callee->android_abi.result);
                 load_pinned_masks();
@@ -8795,7 +8863,7 @@ void Executable::begin(IR::Module& m) {
     s_->img.optimize = opts_.optimize && !m.optimize_size;
     if (!native_elf_object()) s_->img.link.tcb = add_tcb_global(m);
     s_->img.link.pie = opts_.pie;
-    if (opts_.stack_protector) opts_.stack_chk_fail = find_function(m, "__stack_chk_fail");
+    if (opts_.stack_protector && !native_elf_object()) opts_.stack_chk_fail = find_function(m, "__stack_chk_fail");
     if (func_code_cache) {
         Hasher h;
         for (i32 g : m.const_pool) h.field({reinterpret_cast<const char*>(m.globals[g].data.data()), m.globals[g].data.size()});
@@ -9242,7 +9310,7 @@ Hash128 code_key_t(const Function& f, const Module& m, const CodegenOptions& o, 
         for (const Inst* i : b->insts) {
             key_u64(h, u64(u8(i->op)) | u64(u8(i->ty)) << 8 | u64(u8(i->mem)) << 16
                            | u64(i->mem_signed) << 24 | u64(i->dead) << 25 | u64(i->nsw) << 26 | u64(i->fresh) << 27
-                           | u64(i->lifetime) << 28 | u64(i->boolean) << 29 | u64(i->tbaa) << 32
+                           | u64(i->lifetime) << 28 | u64(i->boolean) << 29 | u64(i->stack_array) << 30 | u64(i->tbaa) << 32
                            | u64(i->align_log) << 40 | std::min<u64>(i->ops.size(), 0xffff) << 48);
             if (i->ops.size() >= 0xffff) key_u64(h, i->ops.size());
             if constexpr (exact)
@@ -9684,7 +9752,7 @@ static void memo_done(const Function& f, MemoPending& p, const FuncCode& out, Ha
 
 static void code_of(Function& f, const Module& m, const CodegenOptions& opts, FuncCode& out, Hash128 pool) {
     FuncCodeCache* c = func_code_cache;
-    if (!c || opts.debug || (m.asm_fixes && m.asm_fixes->contains(&f)) || has_musttail(f))
+    if (!c || opts.debug || opts.unwind_tables || (m.asm_fixes && m.asm_fixes->contains(&f)) || has_musttail(f))
         return generate(&f, m, opts, out);
     CodeRefs refs;
     Hash128 h = code_key(f, m, opts, c->salt, refs);
@@ -9780,6 +9848,7 @@ void Executable::write(const char* path) {
     if (!native_elf_object()) emit_start(img, m, opts_.stack_protector != 0);
     img.link.debug = opts_.debug, img.link.input = opts_.input, img.link.cxx = opts_.cxx;
     img.link.symbols = opts_.symbols;
+    img.link.unwind_tables = opts_.unwind_tables;
     if (opts_.debug) {
         FuncDebug d;
         d.end = u32(img.a.code.size());
@@ -9806,6 +9875,11 @@ void Executable::write(const char* path) {
                       [&](Function* g) { img.add_call(img.a.call(), g); });
 #else
         img.add_call(img.a.jmp(), f);
+        if (img.link.unwind_tables) {
+            FuncDebug d;
+            d.start = u32(address->text_pos), d.end = u32(img.a.pos()), d.has_cfi = true;
+            img.link.funcs.push_back(std::move(d));
+        }
 #endif
     }
 #if defined(FTL_OS_WINDOWS)

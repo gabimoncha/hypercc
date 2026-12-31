@@ -280,7 +280,7 @@ void Parser::objc_implementation() {
         if (accept(Tok::Colon)) expect(Tok::Ident);
         if (is(Tok::Lt)) skip_angles();
         if (c->implemented) fatal(loc, "'{}' is already implemented", String(interner().name(name)));
-        if (is(Tok::LBrace)) objc_ivar_block(c);
+        if (is(Tok::LBrace)) objc_ivar_block(c, true);
     }
     UnorderedSet<u64> defined;
     UnorderedSet<u32> dynamic;

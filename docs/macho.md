@@ -1,6 +1,6 @@
 # Native arm64 Mach-O objects
 
-The experimental `--emit-macho` mode of the Apple silicon hypercc build compiles a freestanding C module to one Apple-linkable `MH_OBJECT`. The usual `-c` still produces a serialized compiler unit. Do not combine these modes.
+The experimental `--emit-macho` mode of the Apple silicon hypercc build produces one Apple-linkable `MH_OBJECT`. For C, omit `-c`, which normally produces a serialized compiler unit. [Native C++ objects](#native-c-objects) use `--abi=itanium -c`.
 
 ## Build the compiler
 
@@ -17,6 +17,22 @@ bash tests/macho.sh build/hypercc
 ```
 
 ## Export functions from unmodified C
+
+Use `--export-all-c` for one C file whose external functions and data must
+be visible to a Clang peer. This mode uses native callback addresses and
+supports variadic entry points with fixed arguments in registers and one
+spare integer register. Link the Darwin adapter once, as in
+[closed C modules](#closed-c-modules). The bundled runtime and loader
+limitations still apply. Omit `--export` and `export_name`. Weak function
+overrides, weak data imports, user TLS and custom sections are rejected.
+
+```sh
+build/hypercc --emit-macho=arm64-macos --export-all-c -O3 module.c -o module.o
+bash tests/export-all-c.sh arm64-macos build/hypercc
+bash tests/export-all-c.sh arm64-ios-simulator build/hypercc
+```
+
+### Freestanding named exports
 
 Use one `--export=name` per external C definition with a fixed prototype.
 For example, `hypercc --emit-macho=arm64-ios-simulator --export=checksum checksum.c -o checksum.o`
@@ -43,14 +59,29 @@ xcrun libtool -static -o libmodule.a module.o
 
 Link the archive into an arm64 Simulator target that defines `int host_adjust(int)`. In that target declare `extern int native_callback(int);` and take its address to register a callback. For a C++ caller, give both declarations C linkage. The linker resolves the address of the exported wrapper and the branches to the host. Internal function IDs are private to the compiler.
 
-Use `arm64-ios` for device objects, `arm64-ios-simulator` for Simulator objects (both minimum iOS 16) and `arm64-macos` for macOS (minimum 11). The compiler records the platform and minimum in `LC_BUILD_VERSION`. The SDK field is zero because the emitter does not consume Apple SDK headers. The final linker supplies the SDK version.
+Use `arm64-ios` for device objects, `arm64-ios-simulator` for Simulator objects (both minimum iOS 16) and `arm64-macos` for macOS (minimum 11). The compiler records the platform and minimum in `LC_BUILD_VERSION`. The object leaves the SDK field at zero. The final linker supplies the SDK version.
 
-## Limits
+## Native frames and stack protection
+
+Apple arm64 objects default to `-funwind-tables` and `-fstack-protector`.
+The compiler emits Darwin `__LD,__compact_unwind` records for framed
+functions and leaves. Regular protection covers surviving stack allocations
+of at least eight bytes. `-fstack-protector-strong` covers smaller allocations
+too. Protected functions use the platform's `__stack_chk_guard` and
+`__stack_chk_fail`. Use `-fno-stack-protector` to opt out.
+`-fstack-protector-all` and `-fasynchronous-unwind-tables` are unsupported.
+
+Frame tables support stack walks. The exception rules depend on the source
+language and ABI. Native C rejects `-fexceptions`. Run
+`bash tests/native-frames.sh build/hypercc apple` on Apple silicon to
+inspect objects and exercise stack walks and guard failures.
+
+## Freestanding C limits
 
 Declare all arguments of every imported function. Apple packs narrow stack arguments differently from the compiler's internal convention. Calls with a mismatched argument count are rejected. The compiler also rejects virtual dispatch and attempts to export runtime function addresses.
 
 - This mode changes the object writer and program roots. It retains the macOS frontend, built-in headers and predefined macros. Use explicit C declarations and link the platform libraries in the host.
-- Use scalar numbers and data pointers. Keep any arguments passed on the stack eight bytes wide. No aggregate or variadic ABI, function pointer parameters or results, callback casts, C++ runtime, TLS, constructors, debug information or exception unwinding.
+- Use scalar numbers and data pointers. Keep any arguments passed on the stack eight bytes wide. No aggregate or variadic ABI, function pointer parameters or results, callback casts, C++ runtime, TLS, constructors, debug information or exception cleanup.
 - Callbacks work from the host into a named export. The module cannot call a native function pointer through a struct field, pointer or other indirection. The compiler rejects reachable ID dispatchers before optimization, including calls that return void.
 - The module cannot access global storage, including the executable runtime's `errno`. Return an explicit error code from a named host import or have the host write the result through a data pointer.
 - Some iOS 16 devices lack Arm Large System Extensions (LSE). The device mode rejects atomic exchange, fetch-add, bitwise operations and compare-and-swap that require LSE. Plain atomic loads and stores remain available. This restriction does not apply to Apple silicon Simulator or macOS objects.
@@ -194,9 +225,25 @@ What works, in both directions with Clang++:
 - Single and multiple inheritance, virtual calls, thunks, covariant results, deleting destructors, `dynamic_cast` and `typeid`. The file with a class's key function owns its table.
 - Dynamic initialization, thread-safe local statics and destruction at exit through the C++ runtime. `new` and `delete` call the program's operators.
 
-Limits:
+### Native C++ exceptions
 
-- Exceptions are disabled, as with `-fno-exceptions`. The object has no unwind tables, so an exception from another file must not pass through it.
+By default, supported frames run local destructors and clean up partially
+constructed objects when a peer throws. An exception escaping `noexcept`
+terminates the process. Potentially throwing cleanups are rejected.
+
+Add `-fexceptions` for native throws and handlers. Supported throws include
+fundamental arithmetic values such as `int` and, with SDK libc++, direct
+constructions such as `std::logic_error("message")` and
+`std::bad_array_new_length()`. With SDK libc++ the supported handlers are
+`catch (std::exception&)`, `catch (const std::exception&)` and `catch (...)`.
+Arbitrary class throws, C++ rethrows and function try blocks are unsupported.
+
+`-fno-exceptions` disables native C++ cleanup in plain C++ even with unwind
+tables. Keep exceptions from crossing such calls. `-fexceptions` conflicts
+with `-fno-unwind-tables`.
+
+### Other native C++ limits
+
 - The compiler rejects virtual bases, pointers to members across files, pointers to member functions as runtime values, variadic calls through pointers, `thread_local`, SIMD vectors by value, and `::delete` of a polymorphic object.
 - Inline variables and static locals of inline functions are private to each object. The compiler rejects uses of mutable shared instances. Define shared state once in a separate implementation file.
 - Implicit template instantiations stay private. An undefined function template specialization cannot be named.
@@ -205,6 +252,8 @@ Limits:
 
 Run `bash tests/macho-itanium.sh HYPERCC` and
 `bash tests/macho-variadic.sh HYPERCC` for direct C++ peer coverage.
+`bash tests/itanium-boundaries.sh HYPERCC` checks exceptions, cleanup,
+`noexcept` termination and variadic calls with Clang peers.
 See [Objective-C objects](objc.md) for mixed-language files.
 
 The code is split by target. `src/front/itanium.cpp` holds names, tables and type information. `src/ir/itanium_abi.cpp` assigns arguments and results to registers. The Mach-O writer adds relocations.

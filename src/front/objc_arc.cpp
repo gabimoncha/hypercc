@@ -775,21 +775,28 @@ Stmt* Parser::objc_region(Expr* cleanup, SrcLoc loc) {
     Stmt* s = mk_stmt(StmtKind::ObjCTry, loc);
     s->expr = var_ref(new_temp(ptr(void_type), loc), loc);
     s->init = expr_stmt(cleanup, loc);
-    s->init->body = expr_stmt(objc_rt("_Unwind_Resume", void_type, {s->expr}, loc), loc);
+    Expr* resume = parse_setup.itanium
+        ? call(itanium_import("_Unwind_Resume", nullptr, void_type, {ptr(void_type)}), {s->expr}, loc)
+        : objc_rt("_Unwind_Resume", void_type, {s->expr}, loc);
+    s->init->body = expr_stmt(resume, loc);
     return s;
 }
 
 void Parser::objc_finish_cleanup(Stmt* block) {
     if (!objc_prologue_->empty())
         block->list().insert(block->list().begin(), objc_prologue_->begin(), objc_prologue_->end());
+    // ELF noexcept frames use a single catch-all at the object boundary.
+    if (parse_setup.itanium && (fn_->strict_noexcept || fn_->is_noexcept)) return;
+    if (objc_cleanup_fn_ && parse_setup.native_cleanup && fn_->is_noexcept) fn_->strict_noexcept = true;
     if (!objc_cleanup_fn_ || (!objc_needs_cleanup_ && !fn_->strict_noexcept) || fn_->rare.get().objc_unwind) return;
     Override no_check(no_exc_check_, true);
     SrcLoc loc = fn_->loc;
     Stmt* scope = objc_region(nullptr, loc);
     if (fn_->strict_noexcept) {
         // A catch-all forces phase two even with no handler in the caller.
-        Expr* begin = objc_rt("objc_begin_catch", ptr(void_type), {scope->expr}, loc);
-        scope->init->body = expr_stmt(comma(begin, objc_rt("objc_terminate", void_type, {}, loc)), loc);
+        Expr* begin = objc_rt(lex_options.objc ? "objc_begin_catch" : "__cxa_begin_catch", ptr(void_type), {scope->expr}, loc);
+        Expr* stop = objc_rt(lex_options.objc ? "objc_terminate" : "_ZSt9terminatev", void_type, {}, loc);
+        scope->init->body = expr_stmt(comma(begin, stop), loc);
     }
     fn_->rare.own().objc_unwind = scope;
 }
@@ -857,9 +864,10 @@ Stmt* Parser::objc_try(SrcLoc loc, bool cpp) {
         Expr* obj = cpp ? objc_rt("__cxa_begin_catch", ptr(void_type), {parent->expr}, loc)
                         : objc_rt("objc_begin_catch", ty ? ty : objc_id(), {parent->expr}, loc);
         if (cpp && name) {
-            // __cxa_begin_catch already adjusts to the requested base.
+            // __cxa_begin_catch adjusts to the requested base. Both
+            // reference forms share RTTI, but only one binds a const object.
             Var* v = add_local(name, ty, loc);
-            v->cv |= Var::obj_const;
+            if ((ty->pcv | ty->base->cv) & Type::cv_const) v->cv |= Var::obj_const;
             Stmt* decl = decl_stmt(v, loc);
             decl->expr = bin(ExprKind::Assign, ty, var_node(v, ty, loc), cast(obj, ptr(ty->base), true));
             b->list().push_back(decl);
@@ -892,10 +900,10 @@ Stmt* Parser::objc_try(SrcLoc loc, bool cpp) {
             DeclSpec ds = decl_spec();
             ty = declarator(ds, &name, nullptr);
             if (cpp) {
-                if (ty->kind != TypeKind::Ref || ty->rref || !(ds.is_const || (ty->pcv & Type::cv_const))
+                if (ty->kind != TypeKind::Ref || ty->rref
                     || ((ty->pcv | ty->base->cv) & Type::cv_volatile)
                     || Types::unqual(ty->base) != sdk_class("exception"))
-                    fatal(loc, "native C++ catch supports const std::exception& or ...");
+                    fatal(loc, "native C++ catch supports std::exception&, const std::exception& or ...");
                 selector = AppleEH::StdException;
             } else {
                 const ObjCType* o = objc_pointer(ty);

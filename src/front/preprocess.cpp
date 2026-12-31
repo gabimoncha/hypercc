@@ -2184,7 +2184,7 @@ struct Preprocessor {
                 "__ATOMIC_RELAXED", "__ATOMIC_CONSUME", "__ATOMIC_ACQUIRE", "__ATOMIC_RELEASE", "__ATOMIC_ACQ_REL",
                 "__ATOMIC_SEQ_CST", "__STDC_ENDIAN_LITTLE__", "__STDC_ENDIAN_BIG__", "__STDC_ENDIAN_NATIVE__", "__cpp_lib_string_udls"};
             for (const char* n : names) r.insert(interner().intern(n));
-            for (auto& [n, v] : cxx_feature_macros) r.insert(interner().intern(n));
+            for (const auto& f : cxx_feature_macros) r.insert(interner().intern(f.name));
             for (const char* text : {gnu_type_macros, gnu_compiler_macros, arch_macros, os_macros, gnu_float_macros,
                                      gnu_float_c(), gnu_double_c(false), gnu_ldbl_x87})
                 for (const char* p = text; *p;) {
@@ -2380,27 +2380,8 @@ struct Preprocessor {
             "__ATOMIC_RELEASE", "__ATOMIC_ACQ_REL", "__ATOMIC_SEQ_CST"};
         for (int i = 0; i < 6; ++i) int_macro(orders[i], i);
         if (lex_options.cxx) {
-            for (auto [n, v] : InitList<Pair<const char*, i64>>{{"__cpp_constexpr", 202211},
-                    {"__cpp_decltype", 200707}, {"__cpp_lambdas", 200907}, {"__cpp_rvalue_references", 200610},
-                    {"__cpp_variadic_templates", 200704}, {"__cpp_user_defined_literals", 200809},
-                    {"__cpp_alias_templates", 200704}, {"__cpp_delegating_constructors", 200604},
-                    {"__cpp_inheriting_constructors", 201511}, {"__cpp_raw_strings", 200710},
-                    {"__cpp_unicode_literals", 200710}, {"__cpp_initializer_lists", 200806},
-                    {"__cpp_static_assert", 201411}, {"__cpp_generic_lambdas", 201707},
-                    {"__cpp_variable_templates", 201304}, {"__cpp_return_type_deduction", 201304},
-                    {"__cpp_aggregate_bases", 201603}, {"__cpp_if_constexpr", 201606},
-                    {"__cpp_binary_literals", 201304}, {"__cpp_init_captures", 201803},
-                    {"__cpp_decltype_auto", 201304}, {"__cpp_aggregate_nsdmi", 201304},
-                    {"__cpp_structured_bindings", 201606}, {"__cpp_fold_expressions", 201603},
-                    {"__cpp_deduction_guides", 202207}, {"__cpp_inline_variables", 201606},
-                    {"__cpp_guaranteed_copy_elision", 201606}, {"__cpp_capture_star_this", 201603},
-                    {"__cpp_hex_float", 201603}, {"__cpp_nested_namespace_definitions", 201411},
-                    {"__cpp_size_t_suffix", 202011}, {"__cpp_digit_separators", 201309},
-                    {"__cpp_unicode_characters", 201411}})
-                int_macro(n, v, true);
-            int_macro("__cpp_lib_ranges", 202302, true);
             int_macro("__cpp_exceptions", 199711, true);
-            for (auto& [n, v] : cxx_feature_macros) int_macro(n, v, true);
+            for (const auto& f : cxx_feature_macros) int_macro(f.name, f.value, true);
             if (lex_options.contracts) int_macro("__cpp_contracts", 202502, true);
             if (lex_options.contracts && lex_options.cxx26) {
                 int_macro("__cpp_lib_contracts", 202502, true);
@@ -2446,7 +2427,6 @@ struct Preprocessor {
                 int_macro(n, 1);
             if (target_has_threads)
                 int_macro("__STDCPP_THREADS__", 1);
-            int_macro("__cplusplus", lex_options.cxx26 ? 202400 : 202302, true);
         } else {
             int_macro("__GNUC_STDC_INLINE__", 1);
             int_macro("__STDC__", 1);
@@ -2459,7 +2439,58 @@ struct Preprocessor {
     static u8 ldbl_kind() {
         return x87_long_double ? 1 : 2;
     }
+    // The embedded macro table is built once in C++23 mode. Apply the dialect
+    // after either loading that table or constructing it from source.
+    void cxx_dialect() {
+        int year = lex_options.cxx26 ? 2026 : lex_options.cxx_year;
+        int_macro("__cplusplus", year >= 2026 ? 202400 : year >= 2023 ? 202302 : year >= 2020 ? 202002
+            : year >= 2017 ? 201703 : year >= 2014 ? 201402 : year >= 2011 ? 201103 : 199711, true);
+        if (year >= 2023 && !lex_options.sdk_library) return;
+        auto hide = [&](const char* name) { macros.erase(interner().intern(name)); };
+        // The SDK's own headers supply their library feature-test macros.
+        for (const auto& f : cxx_feature_macros)
+            if (year < f.since || (lex_options.sdk_library && StringView(f.name).starts_with("__cpp_lib_"))) hide(f.name);
+        hide("__cpp_lib_tuple_like");
+        if (year >= 2023) return;
+        for (const char* n : {"__STDCPP_FLOAT16_T__", "__STDCPP_FLOAT32_T__", "__STDCPP_FLOAT64_T__",
+                "__STDCPP_FLOAT128_T__", "__STDCPP_BFLOAT16_T__"}) hide(n);
+        if (year < 2017) hide("__STDCPP_DEFAULT_NEW_ALIGNMENT__");
+        if (year < 2011) {
+            hide("__GXX_EXPERIMENTAL_CXX0X__");
+            hide("__STDCPP_THREADS__");
+            return;
+        }
+        int_macro("__cpp_constexpr", year >= 2020 ? 202002 : year >= 2017 ? 201603 : year >= 2014 ? 201304 : 200704, true);
+        int_macro("__cpp_range_based_for", year >= 2017 ? 201603 : 200907, true);
+        if (year < 2017) int_macro("__cpp_static_assert", 200410, true);
+        if (year < 2014) int_macro("__cpp_unicode_characters", 200704, true);
+        if (year >= 2014 && year < 2020) {
+            int_macro("__cpp_generic_lambdas", 201304, true);
+            int_macro("__cpp_init_captures", 201304, true);
+        }
+        if (year >= 2017) int_macro("__cpp_deduction_guides", year >= 2020 ? 201907 : 201703, true);
+        if (year == 2017) int_macro("__cpp_nontype_template_args", 201411, true);
+        if (lex_options.sdk_library) return;
+        if (year >= 2020) {
+            int_macro("__cpp_lib_ranges", 202110, true);
+            int_macro("__cpp_lib_constexpr_memory", 201811, true);
+            int_macro("__cpp_lib_format", 202110, true);
+            int_macro("__cpp_lib_shift", 201806, true);
+        }
+        if (year >= 2017) int_macro("__cpp_lib_optional", year >= 2020 ? 202106 : 201606, true);
+        if (year == 2017) {
+            int_macro("__cpp_lib_variant", 201606, true);
+            int_macro("__cpp_lib_string_view", 201606, true);
+            int_macro("__cpp_lib_array_constexpr", 201603, true);
+            int_macro("__cpp_lib_execution", 201603, true);
+            int_macro("__cpp_lib_shared_ptr_arrays", 201611, true);
+            int_macro("__cpp_lib_chrono", 201611, true);
+            int_macro("__cpp_lib_constexpr_char_traits", 201611, true);
+        }
+        if (year == 2014) int_macro("__cpp_lib_transparent_operators", 201210, true);
+    }
     void predefine_flags() {
+        if (lex_options.cxx) cxx_dialect();
         if (x87_long_double) int_macro("__FTL_X87_LONG_DOUBLE", 1);
         if (!lex_options.cxx && gnu89_inline) {
             macros.erase(interner().intern("__GNUC_STDC_INLINE__"));
@@ -2481,7 +2512,8 @@ struct Preprocessor {
             "iomanip", "ios", "iostream", "istream", "iterator", "locale", "memory", "ostream", "print", "queue",
             "random", "ranges", "regex", "spanstream", "sstream", "stack", "stacktrace", "stdexcept", "stop_token",
             "streambuf", "string", "syncstream", "system_error", "thread", "version"};
-        if (lex_options.cxx && any_of(string_users, included)) int_macro("__cpp_lib_string_udls", 201304, true);
+        if (lex_options.cxx && !lex_options.sdk_library && lex_options.cxx_year >= 2014 && any_of(string_users, included))
+            int_macro("__cpp_lib_string_udls", 201304, true);
         if (lex_options.cxx && (included("stdbool.h") || included("cstdbool")))
             int_macro("__bool_true_false_are_defined", 1);
         if (lex_options.cxx && (included("signal.h") || included("csignal")))
@@ -3017,6 +3049,12 @@ struct Preprocessor {
                                             || arg == "__remove_pointer" || gnu_type_trait_name(arg)));
         } else if (q == "__has_feature" || q == "__has_extension") {
             if (arg == "cxx_exceptions") return lex_options.cxx && macros.contains(interner().intern("__cpp_exceptions"));
+            if (lex_options.cxx && lex_options.cxx_year < 2014) {
+                if (lex_options.cxx_year < 2011) return arg == "cxx_rtti";
+                if (listed_word(" cxx_aggregate_nsdmi cxx_binary_literals cxx_contextual_conversions cxx_decltype_auto "
+                                "cxx_generic_lambdas cxx_init_captures cxx_relaxed_constexpr cxx_return_type_deduction "
+                                "cxx_variable_templates ", arg)) return 0;
+            }
             static const char* const cxx_features[] = {"cxx_access_control_sfinae", "cxx_alias_templates",
                 "cxx_alignas", "cxx_alignof", "cxx_attributes", "cxx_auto_type", "cxx_binary_literals",
                 "cxx_constexpr", "cxx_contextual_conversions", "cxx_decltype", "cxx_decltype_auto",
@@ -3035,7 +3073,9 @@ struct Preprocessor {
                                 : std::ranges::contains(c_features, StringView(arg));
         } else if (q == "__has_attribute") {
             // SDK headers need the attribute to define their availability macros.
-            r = known_gnu_attribute(attr_plain_name(arg)) || (lex_options.sdk_library && attr_plain_name(arg) == "availability");
+            StringView a = attr_plain_name(arg);
+            r = known_gnu_attribute(a) || (lex_options.sdk_library && a == "availability")
+                || (lex_options.apple_os && (a == "weak_import" || a == "availability"));
         }
         return r;
     }
@@ -3769,7 +3809,8 @@ struct Preprocessor {
                        && (in[i].sym == sym_gcc || interner().name(in[i].sym) == "clang")
                        && in[i + 1].kind == Tok::Ident && !in[i + 1].line_start
                        && (interner().name(in[i + 1].sym) == "diagnostic"
-                           || (in[i].sym == sym_gcc && is_target_pragma(interner().name(in[i + 1].sym))))) {
+                           || (in[i].sym == sym_gcc && (is_target_pragma(interner().name(in[i + 1].sym))
+                                                       || interner().name(in[i + 1].sym) == "visibility")))) {
                 Token at = in[i];
                 String text;
                 for (; !at_line_end(); ++i)

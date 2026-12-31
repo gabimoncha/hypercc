@@ -223,7 +223,12 @@ String signature(StringView file, StringView ident, u64 text_size, Vec<Array<u8,
 
 usize text_start(const LinkImage& img) { return (headers_size + img.code_align - 1) & ~usize(img.code_align - 1); }
 
-void write_macho_object(const char* path, LinkImage& img, const Module& m, MachOPlatform platform, bool closed) {
+static u32 guard_relocation(RelocKind kind) {
+    // ARM64_RELOC_GOT_LOAD_PAGE21 and ARM64_RELOC_GOT_LOAD_PAGEOFF12.
+    return kind == RelocKind::A64GuardPage ? 0x5d000000u : kind == RelocKind::A64GuardLoad ? 0x6c000000u : 0;
+}
+
+void write_macho_object(const char* path, LinkImage& img, const Module& m, MachOPlatform platform, u32 minimum, bool closed) {
     // Keep __text as one atom (no MH_SUBSECTIONS_VIA_SYMBOLS). Local B/BL
     // displacements then remain valid when ld moves the section as a unit.
     if (img.code_size >= (1u << 27)) fatal("--emit-macho text exceeds arm64 branch range");
@@ -262,7 +267,7 @@ void write_macho_object(const char* path, LinkImage& img, const Module& m, MachO
     };
     Vec<Pair<u32, u32>> fixups;
     for (const Reloc& r : img.relocs) {
-        if (r.kind == RelocKind::A64Call26) continue;
+        if (r.kind == RelocKind::A64Call26 || guard_relocation(r.kind)) continue;
         if (!closed) fatal("--emit-macho supports text only. Data, TLS and jump table relocations are unsupported");
         if (r.kind != RelocKind::A64AdrPage21 && r.kind != RelocKind::A64Lo12)
             fatal("--emit-macho unsupported data, TLS or jump table relocation");
@@ -289,6 +294,9 @@ void write_macho_object(const char* path, LinkImage& img, const Module& m, MachO
         String symbol;
     };
     Vec<Pointer> pointers;
+    StringSet weak_imports;
+    for (const auto& [f, binding] : m.host_imports)
+        if (f->weak_import) weak_imports.insert(binding.second);
     bool text_symbol = m.initializer;
     while (!pending.empty()) {
         i32 index = take_back(pending);
@@ -308,6 +316,7 @@ void write_macho_object(const char* path, LinkImage& img, const Module& m, MachO
             if (r.global_index >= 0 && (m.globals[r.global_index].link == Global::Import
                                         || m.globals[r.global_index].link == Global::Weak)) {
                 data.set(at, u64(r.addend));
+                if (m.globals[r.global_index].place.weak) weak_imports.insert(m.globals[r.global_index].symbol);
                 pointers.push_back({at, Pointer::Named, m.globals[r.global_index].symbol});
                 continue;
             }
@@ -352,7 +361,10 @@ void write_macho_object(const char* path, LinkImage& img, const Module& m, MachO
             fatal("--emit-macho symbol table too large");
         put_le(symbols, u32(strings.size()));
         // nlist_64: external definition in section 1 or undefined external.
-        put_le(symbols, pos >= 0 ? 0x0fu | section << 8 | (weak ? 0x800000u : 0) : 1u);
+        u32 type = m.hidden_symbols.contains(name) ? 0x1fu : 0x0fu;
+        // N_WEAK_REF is bit 6 of n_desc, following n_type and n_sect.
+        put_le(symbols, pos >= 0 ? type | section << 8 | (weak ? 0x800000u : 0)
+                                 : 1u | (weak_imports.contains(name) ? 0x400000u : 0));
         defined += pos >= 0;
         put_le(symbols, pos >= 0 ? u64(pos) : u64{0});
         strings += '_', strings += name, strings += '\0';
@@ -377,6 +389,10 @@ void write_macho_object(const char* path, LinkImage& img, const Module& m, MachO
     }
 
     for (const Reloc& r : img.relocs) {
+        if (u32 kind = guard_relocation(r.kind)) {
+            fixups.push_back({r.at, kind | (locals + symbol("__stack_chk_guard", -1))});
+            continue;
+        }
         if (r.kind != RelocKind::A64Call26) continue;
         if (r.func->text_pos >= 0) {
             i64 delta = r.func->text_pos - r.at;
@@ -397,18 +413,32 @@ void write_macho_object(const char* path, LinkImage& img, const Module& m, MachO
         auto [at, word] = take_back(fixups);
         put_le(relocs, at), put_le(relocs, word);
     }
-    u32 segment = 152 + 80 * (has_data + has_init), commands = segment + 24 + 24 + 80, text = 32 + commands;
+    // With a single text atom, use section-relative UNSIGNED relocations
+    // for the start of each compact range, including private functions.
+    String unwind, unwind_relocs;
+    for (const ObjCUnwind& f : img.objc_unwind) {
+        if (!f.sites.empty()) fatal("unexpected landing pad in plain Mach-O object");
+        put_le(unwind, u64(f.func->text_pos)), put_le(unwind, f.size), put_le(unwind, f.encoding);
+        put_le(unwind, u64{0}), put_le(unwind, u64{0});
+    }
+    for (usize n = unwind.size(); n; n -= 32)
+        put_le(unwind_relocs, u32(n - 32)), put_le(unwind_relocs, 0x06000001u);
+    bool has_unwind = !unwind.empty();
+    u32 segment = 152 + 80 * (has_data + has_init + has_unwind), commands = segment + 24 + 24 + 80, text = 32 + commands;
     u32 end = has_data ? data_at + u32(data.end()) : size, init_at = (end + 7) & ~7u;
     if (has_init) end = init_at + 8;
+    u32 unwind_at = (end + 7) & ~7u;
+    if (has_unwind) end = unwind_at + u32(unwind.size());
     u32 reloc = (text + end + 7) & ~7u;
-    u32 dr = reloc + u32(relocs.size()), ir = dr + u32(data_relocs.size()), sym = ir + 8 * has_init, str = sym + u32(symbols.size());
+    u32 dr = reloc + u32(relocs.size()), ir = dr + u32(data_relocs.size()), ur = ir + 8 * has_init;
+    u32 sym = ur + u32(unwind_relocs.size()), str = sym + u32(symbols.size());
     u32 count = locals + u32(indices.size()), exports = defined;
     String head;
     auto words = [&](InitList<u32> fields) { for (u32 v : fields) put_le(head, v); };
     words({0xfeedfacf, 0x0100000c, 0, 1, 4, commands, 0, 0}); // MH_OBJECT
     words({0x19, segment});
     put_name16(head, "");
-    words({0, 0, end, 0, text, 0, end, 0, 7, 7, 1u + has_data + has_init, 0});
+    words({0, 0, end, 0, text, 0, end, 0, 7, 7, 1u + has_data + has_init + has_unwind, 0});
     put_name16(head, "__text"), put_name16(head, "__TEXT");
     words({0, 0, size, 0, text, u32(std::countr_zero(img.code_align)),
            relocs.empty() ? 0u : reloc, u32(relocs.size() / 8), 0x80000400, 0, 0, 0});
@@ -423,7 +453,11 @@ void write_macho_object(const char* path, LinkImage& img, const Module& m, MachO
         put_le(data_relocs, 0u);
         put_le(data_relocs, 0x0e000000u | text_local);
     }
-    words({0x32, 24, u32(platform), platform == MachOPlatform::MacOS ? min_macos : 16u << 16, 0, 0});
+    if (has_unwind) {
+        put_name16(head, "__compact_unwind"), put_name16(head, "__LD");
+        words({unwind_at, 0, u32(unwind.size()), 0, text + unwind_at, 3, ur, u32(unwind.size() / 32), 0x02000000, 0, 0, 0});
+    }
+    words({0x32, 24, u32(platform), minimum, 0, 0});
     words({2, 24, sym, count, str, u32(strings.size())});
     words({0xb, 80, 0, locals, locals, exports, locals + exports, count - locals - exports,
            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
@@ -436,7 +470,8 @@ void write_macho_object(const char* path, LinkImage& img, const Module& m, MachO
         u64 at = u64(m.initializer->text_pos);
         std::memcpy(pad.data() + (init_at - size), &at, 8);
     }
-    write_output_file(path, {head, code, pad, relocs, data_relocs, symbols, strings}, false);
+    if (has_unwind) std::memcpy(pad.data() + unwind_at - size, unwind.data(), unwind.size());
+    write_output_file(path, {head, code, pad, relocs, data_relocs, unwind_relocs, symbols, strings}, false);
 }
 
 // Redirect code that addresses another image's data through a cell that the
@@ -574,7 +609,7 @@ void write_objc_object(const char* path, LinkImage& img, const Module& m, MachOP
         l = 1;
     };
     for (const Reloc& r : img.relocs)
-        if (r.kind != RelocKind::A64Call26) keep(r.is_string, r.index);
+        if (r.kind != RelocKind::A64Call26 && !guard_relocation(r.kind)) keep(r.is_string, r.index);
     for (usize k = 0; k < m.globals.size(); ++k)
         if (m.globals[k].place.exported || m.globals[k].place.keep) keep(false, i32(k));
     while (!work.empty())
@@ -643,7 +678,8 @@ void write_objc_object(const char* path, LinkImage& img, const Module& m, MachOP
     auto define = [&](const String& name, usize part, u64 at, const HostVar& how = {}) {
         check(name);
         // The linker keeps one copy of a weak definition.
-        i32 s = add(1, {"_" + name, u8(how.hidden ? 0x1f : 0xf), part, at, u16(how.weak ? 0xa0 : 0)});
+        bool hidden = how.hidden || m.hidden_symbols.contains(name);
+        i32 s = add(1, {"_" + name, u8(hidden ? 0x1f : 0xf), part, at, u16(how.weak ? 0xa0 : 0)});
         if (!defined.try_emplace(name, s).second) fatal("--emit-macho conflicting symbol '{}'", name);
         return s;
     };
@@ -654,6 +690,8 @@ void write_objc_object(const char* path, LinkImage& img, const Module& m, MachOP
     for (usize k = 0; k < m.globals.size(); ++k)
         if (globals[k].part != SIZE_MAX && m.globals[k].place.exported)
             globals[k].symbol = define(String(interner().name(m.globals[k].place.symbol)), globals[k].part, globals[k].at, m.globals[k].place);
+    for (const auto& [k, h] : m.c_data)
+        define(String(interner().name(h.symbol)), globals[k].part, globals[k].at, h);
     u32 serial = 0;
     auto of_global = [&](i32 k) {
         Place& p = globals[k];
@@ -685,6 +723,10 @@ void write_objc_object(const char* path, LinkImage& img, const Module& m, MachOP
     };
     Vec<Fix> fixes;
     for (const Reloc& r : img.relocs) {
+        if (u32 kind = guard_relocation(r.kind)) {
+            fixes.push_back({r.at, kind, import("__stack_chk_guard")});
+            continue;
+        }
         if (r.kind == RelocKind::A64Call26) {
             // Even local B/BL targets can move or be dead-stripped independently.
             fixes.push_back({r.at, 0x2d000000u, of_function(r.func)});
@@ -708,6 +750,12 @@ void write_objc_object(const char* path, LinkImage& img, const Module& m, MachOP
         i32 symbol;
     };
     Vec<Pointer> pointers;
+    if (m.initializer) {
+        auto& init = parts[usize(HostSection::Initializers)];
+        align_part(init, 8);
+        pointers.push_back({usize(HostSection::Initializers), u32(init.bytes.end()), of_function(m.initializer)});
+        init.bytes.data.resize(init.bytes.data.size() + 8);
+    }
     for (usize k = 0; k < m.globals.size(); ++k) {
         if (globals[k].part == SIZE_MAX) continue;
         const Global& g = m.globals[k];
@@ -735,7 +783,7 @@ void write_objc_object(const char* path, LinkImage& img, const Module& m, MachOP
         String table = objc_lsda(f, types);
         u64 start = e.bytes.put(table.data(), table.size());
         i32 lsda = add(0, {"GCC_except_table" + std::to_string(serial++), 0xe, Exceptions, start, 0});
-        pointers.push_back({Unwind, at + 16, import("__objc_personality_v0")});
+        pointers.push_back({Unwind, at + 16, import(m.cxx_personality ? "__gxx_personality_v0" : "__objc_personality_v0")});
         pointers.push_back({Unwind, at + 24, lsda});
         // ARM64_RELOC_POINTER_TO_GOT. A zero slot is the catch-all.
         auto type = [&](AppleEH::Selector selector, const char* symbol) {

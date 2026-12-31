@@ -198,9 +198,9 @@ struct alignas(64) Inst {
     bool int_addr : 1 = false;
     bool call_copy : 1 = false;
     bool musttail : 1 = false;
-    bool spare : 1 = false;
+    bool stack_array : 1 = false; // Preserve array identity for protected frame layout.
     bool fresh : 1 = false;
-    // Darwin LSDA action bits. A nonzero value makes this a protected call.
+    // Native LSDA action bits. A nonzero value makes this a protected call.
     u8 objc_actions : 5 = 0;
     bool lifetime = false;
     u8 tbaa = 0;
@@ -560,6 +560,7 @@ struct Function {
     bool weak_inline : 1 = false;
     bool weak_import : 1 = false;
     bool no_popcnt : 1 = false;
+    bool elf_terminate : 1 = false;
     bool exc_entry_clear = false;
     bool keeps_exc_flag = false;
     bool exc_always = false;
@@ -922,6 +923,7 @@ struct Module {
 #endif
     Function* initializer = nullptr;
     bool apple_itanium = false;
+    bool cxx_personality = false;
     bool lazy_guards = false;
     bool global_uses_ready = false;
     bool avx2 = false;
@@ -941,6 +943,8 @@ struct Module {
     u64 max_memory = 0;
     UnorderedMap<const Function*, Pair<String, String>> host_imports;
     Vec<Pair<Function*, String>> host_exports;
+    Vec<Pair<i32, HostVar>> c_data;
+    StringSet hidden_symbols;
 #if defined(HYPERCC_ELF_OBJECT)
     UnorderedMap<const Function*, u32> itanium_slots;
     // Address-taken private variadics, and the dispatchers that call them

@@ -147,7 +147,7 @@ Expr* Parser::func_address(Func* f, SrcLoc loc) {
         return cast(var_ref(native_slot(f), loc), ptr(vt));
     }
     i64 id = func_id(f, vt);
-    if (parse_setup.apple_itanium) {
+    if (native_apple_abi()) {
         if (f->cls && !f->is_static && !f->xobj)
             fatal(loc, "--abi=itanium does not support pointers to member functions yet");
         return cast(var_ref(code_slot(f), loc), ptr(vt));
@@ -882,6 +882,7 @@ Expr* Parser::closure_to_fn_ptr(Type* cls, Type* fty, SrcLoc loc) {
         t = internal_func(name, fty->base, ps);
         // A captureless lambda's conversion thunk has no external C++ name.
         if (lex_options.objc) objc_internal_.insert(t);
+        if (parse_setup.itanium) t->attrs |= FnAttr::Internal;
         t->loc = loc;
         t->ty->nx = fty->nx;
         t->hidden = sret ? 1 : 0;
@@ -1056,7 +1057,7 @@ void Parser::build_va_foreign() {
 }
 
 Expr* Parser::call_variadic_pointer(Expr* fp, Type* fty, const Vec<Expr*>& args, SrcLoc loc) {
-    if (!fn_ || unevaluated() || !(glibc_bridge || target_loads_libraries || parse_setup.android_c_runtime)) return nullptr;
+    if (!fn_ || unevaluated() || !(glibc_bridge || target_loads_libraries || parse_setup.android_c_runtime || parse_setup.export_all_c)) return nullptr;
     auto word = [](const Type* t) { return t->is_scalar() && t->kind != TypeKind::Ref && t->size <= 8; };
     if (fty->base->kind != TypeKind::Void && !word(fty->base)) return nullptr;
     usize fixed = fty->params.size(), ints = 0, floats = 0;
@@ -1100,6 +1101,7 @@ Expr* Parser::call_variadic_pointer(Expr* fp, Type* fty, const Vec<Expr*>& args,
     }
     Type* outside = func(fty->base, ThinVec<Type*>(as.begin(), as.end()), false);
     Expr* far = call_dispatcher(dispatcher_for(outside, false), var_ref(f, loc), std::move(away), loc);
+    if (parse_setup.export_all_c && target_os_macos) return comma(pre, far);
     Expr* near = call_dispatcher(dispatcher_for(fty, false), var_ref(f, loc), std::move(here), loc);
     Expr* test = nullptr;
     if (parse_setup.android_c_runtime) test = va_foreign_call(f, loc);
@@ -1107,7 +1109,24 @@ Expr* Parser::call_variadic_pointer(Expr* fp, Type* fty, const Vec<Expr*>& args,
     return comma(pre, cond_of({fty->base, test, far, near}, loc));
 }
 
+// A constant member (including an auto template argument) identifies a
+// declaration. Its private ID must never reach a native indirect branch.
+Expr* Parser::native_member_call(Expr* obj, Expr* pmf, const Vec<Expr*>& args, SrcLoc loc) {
+    while (pmf->kind == ExprKind::Cast) pmf = pmf->a;
+    Func* f = pmf->kind == ExprKind::Int && pmf->ival > 0 ? func_of_id(pmf->ival) : nullptr;
+    // member_fn_pointer records the vtable dispatcher for a virtual
+    // declaration. Keep that dispatcher so a peer's override still wins.
+    if (!f || !f->cls || f->is_static
+        || (obj->ty->base->sd != f->cls->sd && !is_base_of(f->cls, obj->ty->base, nullptr)))
+        fatal(loc, "--abi=itanium does not support dynamic calls through pointers to member functions");
+    Vec<Expr*> full{deref(upcast(obj, f->cls), loc)};
+    full.insert(full.end(), args.begin(), args.end());
+    return f->is_virtual ? virtual_call(f, full, loc) : call_func(f, full, loc);
+}
+
 Expr* Parser::call_through_pointer(Expr* fp, Type* fty, Vec<Expr*>& args, SrcLoc loc) {
+    if ((parse_setup.itanium || parse_setup.apple_itanium) && fp->ty->mem_of && !unevaluated() && !sfinae_ && !in_pattern_)
+        fatal(loc, "--abi=itanium does not support indirect dispatch through pointers to member functions");
     if (lex_options.objc && !unevaluated() && !sfinae_) {
         if (fp->ty->mem_of) fatal(loc, "a call through a pointer to member is not supported in an Objective-C object yet");
         if (args.size() < fty->params.size() || (args.size() > fty->params.size() && !fty->variadic && !fty->noproto))
@@ -1188,7 +1207,7 @@ Expr* Parser::call_through_pointer(Expr* fp, Type* fty, Vec<Expr*>& args, SrcLoc
     if (args.size() < fty->params.size() || (args.size() > fty->params.size() && !fty->variadic))
         fatal(loc, "too {} arguments to function of type '{}'", args.size() < fty->params.size() ? "few" : "many",
               Types::display(fty));
-    if (fty->variadic && !in_runtime() && !parse_setup.macho_closed)
+    if (fty->variadic && ((!in_runtime() && !parse_setup.macho_closed) || (parse_setup.export_all_c && target_os_macos)))
         if (Expr* r = call_variadic_pointer(fp, fty, args, loc)) return r;
     Expr* guard = nullptr;
     if (parse_setup.android_c_runtime && fty->variadic && fn_ && !in_runtime() && !unevaluated()) {
@@ -1926,7 +1945,7 @@ bool Parser::build_fn_dispatchers() {
     auto data_sigs = fp_to_data_ ? fp_cast_from_.find(String()) : fp_cast_from_.end();
     for (auto& [key, info] : fp_dispatchers_) {
         // A pointer holds a real address, called through a platform adapter.
-        if (parse_setup.apple_itanium && !info.wrapper) continue;
+        if (native_apple_abi() && !info.wrapper) continue;
         auto plain = [&] {
             Type t = *info.fty;
             if (info.wrapper) t.fn_const = false, t.mref = 0;

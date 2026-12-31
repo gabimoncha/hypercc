@@ -26,8 +26,11 @@ const char* itanium_class_error(const StructDef* sd) {
 void Parser::itanium_storage(Type* t, SrcLoc at, bool nested) {
     auto reject = [&](const char* why) { fatal(at, "--abi=itanium does not support {} ('{}')", why, Types::display(t)); };
     constexpr const char* layout = "an incompatible standard library layout";
-    for (; t->kind == TypeKind::Ref || t->kind == TypeKind::Array || (t->is_ptr() && !t->mem_of); t = t->base)
+    bool indirect_type = false;
+    for (; t->kind == TypeKind::Ref || t->kind == TypeKind::Array || (t->is_ptr() && !t->mem_of); t = t->base) {
         nested &= t->kind == TypeKind::Array;
+        indirect_type |= t->kind != TypeKind::Array;
+    }
     if (t->kind == TypeKind::Func) return itanium_signature(t, 0, at);
     if (t->mem_of && !t->nullp && nested) reject("a pointer to member");
     // Android has a 128-bit long double. The frontend uses other formats.
@@ -37,6 +40,11 @@ void Parser::itanium_storage(Type* t, SrcLoc at, bool nested) {
     constexpr bool ndk = target_ndk_sysv;
     if (ndk && t->is_string()) return;
     if (t->is_owning() || sd->fn_wrapper || sd->lib_derived()) reject(layout);
+    // A named user forward declaration has no storage to inspect when
+    // only a pointer or reference crosses the ABI. A later definition,
+    // deferred class body or library type must still pass every check.
+    if (indirect_type && !sd->complete && !sd->lazy && !sd->lazy_members && !sd->tmpl && !sd->spec_of
+        && itanium_forwards_.contains(sd)) return;
     if (sd->polymorphic)
         if (const char* why = itanium_class_error(sd)) reject(why);
     if (!itanium_shared_.insert(sd).second) return;
@@ -74,7 +82,7 @@ void Parser::itanium_storage(Type* t, SrcLoc at, bool nested) {
         for (; e->kind == TypeKind::Ref || e->kind == TypeKind::Array || (e->is_ptr() && !e->mem_of); e = e->base)
             indirect |= e->kind != TypeKind::Array;
         if (indirect && e->is_struct() && !e->is_owning() && (e->sd->tmpl ? !e->sd->tmpl->runtime : e->sd->user_class)) continue;
-        itanium_storage(e, at, !indirect);
+        itanium_storage(f.ty, at, !indirect);
     }
 }
 
@@ -278,6 +286,7 @@ void Parser::itanium_vtable(Type* cls) {
     StructDef* sd = cls->sd;
     Var* vtable = itanium_[sd].vtable;
     if ((vtable->elf_linkage = itanium_linkage(sd)) == ElfUndefined) return;
+    if (native_hidden(sd)) prog_.hidden_symbols.insert(String(interner().name(vtable->name)));
     vtable->relocs().push_back({8, -1, itanium_type_object(cls), 0});
     u32 at = 16;
     auto add = [&](Func* f) {
@@ -323,6 +332,10 @@ void Parser::itanium_type(Type* cls) {
     name->data().push_back(0);
     name->has_init = name->ro_image = true;
     name->elf_linkage = type->elf_linkage;
+    if (native_hidden(sd)) {
+        prog_.hidden_symbols.insert(String(interner().name(type->name)));
+        prog_.hidden_symbols.insert(String(interner().name(name->name)));
+    }
     bool base = !sd->bases.empty();
     type->relocs().push_back({0, -1, itanium_foreign(base ? "_ZTVN10__cxxabiv120__si_class_type_infoE"
                                                          : "_ZTVN10__cxxabiv117__class_type_infoE"), 16});
@@ -404,7 +417,9 @@ Expr* Parser::itanium_alloc(const char* op, const Vec<Expr*>& args, Expr* align,
     Vec<Type*> ps{is_new ? ulong_type : raw};
     Vec<Expr*> as{cast(args[0], ps[0])};
     if (align) symbol += "St11align_val_t", ps.push_back(ulong_type), as.push_back(cast(align, ulong_type));
-    return call(itanium_import(symbol, op, is_new ? raw : void_type, ps), as, loc);
+    Func* f = itanium_import(symbol, op, is_new ? raw : void_type, ps);
+    if (parse_setup.native_cleanup && is_new) f->is_noexcept = false;
+    return call(f, as, loc);
 }
 
 }

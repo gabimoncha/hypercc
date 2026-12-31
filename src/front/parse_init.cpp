@@ -714,7 +714,7 @@ void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
                 if (wg == w->var) {
                     // Use the address slot as a symbolic key. Both ConstEval and
                     // copy_image propagate normal relocations through const reads.
-                    if (native_elf_object() || lex_options.objc || parse_setup.apple_itanium) {
+                    if (native_elf_object() || lex_options.objc || native_apple_abi()) {
                         g->relocs().push_back({off, -1, wg});
                         return;
                     }
@@ -735,7 +735,7 @@ void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
 
 bool Parser::write_scalar(Var* g, Type* ty, Expr* e, u32 off) {
     u8* at = g->data().data() + off;
-    if (parse_setup.apple_itanium && e->kind == ExprKind::Int && e->ival && ty->mem_of && ty->kind == TypeKind::Ptr)
+    if ((parse_setup.apple_itanium || parse_setup.itanium) && ty->mem_of && ty->kind == TypeKind::Ptr)
         fatal(e->loc, "--abi=itanium does not support pointers to member functions as values");
     if (e->kind == ExprKind::Int && !ty->is_float()) return std::memcpy(at, &e->ival, ty->size), true;
     if (e->kind == ExprKind::Float) return write_float_const(at, ty->is_float() ? ty : e->ty, e->fval), true;

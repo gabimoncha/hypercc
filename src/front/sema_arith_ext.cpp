@@ -985,7 +985,7 @@ void Parser::check_closed_cast(Expr* e, Type* to) {
 }
 
 Expr* Parser::explicit_cast(Expr* e, Type* to) {
-    if (parse_setup.macho_closed && !parse_setup.apple_itanium) check_closed_cast(e, to);
+    if (parse_setup.macho_closed && !native_apple_abi()) check_closed_cast(e, to);
     if (sf_excess(e)) e->vec_elem = false;
     if (is_sf(to) && e->ty->is_enum) e = cast(e, promote(e->ty));
     if (!e->ty->is_class()) {

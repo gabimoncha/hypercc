@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Rysana, Inc.
 
 #include "front/parser_impl.h"
+#include "front/fortify.h"
 
 namespace Ftl {
 
@@ -81,6 +82,7 @@ Program Parser::run() {
             && !imported(f) && !(parse_setup.sdk_library && !inlined_c_function(interner().name(plain_name(f->name))))
             && (f->extern_c || (unit_langs_ ? f->c_linkage == 1 : !cxx())))
             if (Func* r = runtime_func(interner().name(plain_name(f->name))); r && r != f && r->c_runtime
+                && !(parse_setup.fortify_level && custom_fortify_decl(interner().name(r->name), same_type(f->ty, r->ty), lx_.includes))
                 && none_of(prog_.funcs, [&](const Func* d) {
                        return d->body && !d->runtime
                            && (d->name == f->name || (d->extern_c && plain_name(d->name) == plain_name(f->name)));
@@ -128,7 +130,7 @@ Program Parser::run() {
     if (profiling)
         for (const char* f : {"__ftl_prof_flush", "__ftl_prof_fork", "__ftl_prof_thread", "__ftl_prof_thread_exit"})
             prog_.roots.push_back(rt(f));
-    if (stack_protector)
+    if (stack_protector && !parse_setup.macho_object && !native_elf_object())
         for (const char* f : {"__ftl_ssp_init", "__stack_chk_fail"}) prog_.roots.push_back(rt(f));
     if (glibc_bridge) prog_.roots.push_back(rt("__ftl_glibc_bridge_start"));
     drain_lazy();
@@ -141,6 +143,12 @@ Program Parser::run() {
             drain_lazy();
         }
     if (parse_setup.apple_itanium) use_native_definitions();
+    if (parse_setup.export_all_c) {
+        for (Func* f : native_defs_)
+            if (!(f->attrs & FnAttr::Internal)) use(f);
+        for (const auto& alias : c_aliases_) use(alias.fn);
+        drain_lazy();
+    }
     define_decl_only_instances();
     program_end_ = true;
     f64 fv;
@@ -314,6 +322,7 @@ Program Parser::run() {
         fatal("{} do not support dynamic global initialization",
               parse_setup.itanium ? "Itanium objects" : "Android shared libraries");
     if (parse_setup.apple_itanium) finish_native();
+    if (parse_setup.export_all_c) finish_c_exports();
     // Resolve named C exports before the parser discards inline and K&R metadata.
     if (parse_setup.macho_exports && !parse_setup.apple_itanium) {
         for (const String& name : *parse_setup.macho_exports) {
@@ -345,6 +354,23 @@ Program Parser::run() {
         }
     }
     if (lex_options.objc) objc_finish();
+    // Resolve the platform spelling after C asm labels and Itanium mangling
+    // are known. A definition in this unit is never an optional import.
+    if (prog_.native) {
+        for (Func* f : native_weak_funcs_)
+            if (!f->body && !f->link && (f->referenced || f->address_used))
+                prog_.weak_imports.insert(interner().intern(prog_.native->name(f)));
+        if (!native_weak_vars_.empty())
+            for (const auto& [g, name, link] : prog_.native->variables)
+                if (link == 1 && native_weak_vars_.contains(g)) {
+                    HostVar& h = prog_.host_vars[g];
+                    h.symbol = interner().intern(name);
+                    h.imported = h.weak = true;
+                }
+    }
+    if (native_elf_object() || parse_setup.macho_object) finish_native_visibility();
+    if ((parse_setup.itanium || parse_setup.apple_itanium) && !prog_.weak_addrs.empty())
+        check_native_inline_addresses();
     if (parse_setup.macho_closed && !cxx()) {
         // Only a compiler-owned trampoline may cross into pthreads. The
         // start routine remains an ID, checked by the ordinary dispatcher.
@@ -466,7 +492,206 @@ Program Parser::run() {
     prog_.fn_ids = first_func_id + i64(func_by_id_.size()) - 1;
     prog_.first_fn_id = first_func_id;
     prog_.fn_by_id = func_by_id_;
+    // Closed objects validate user imports separately from compiler-owned
+    // runtime calls. Only synthetic declarations can occur in these maps.
+    if (parse_setup.macho_closed && !native_apple_abi()) {
+        auto defer = [&](const auto& imports) {
+            for (const auto& entry : imports) {
+                auto it = prog_.host_names.find(entry.second);
+                if (it == prog_.host_names.end() || !it->second[1]) continue;
+                u32 name = it->second[1];
+                StringView symbol = interner().name(name - 1);
+                if (!symbol.starts_with("__") || !symbol.ends_with("_chk")) continue;
+                StringView api = symbol.substr(2, symbol.size() - 6);
+                if (!fortify_api(api) && api != "sprintf" && api != "snprintf" && api != "vsprintf" && api != "vsnprintf")
+                    continue;
+                prog_.macho_fortify_imports.push_back({entry.second, name});
+                prog_.host_names.erase(it);
+            }
+        };
+        defer(itanium_imports_);
+        defer(native_imports_);
+    }
     return std::move(prog_);
+}
+
+bool Parser::native_hidden(const void* entity, const Type* owner, bool inlined) const {
+    if (auto it = native_visibility_.find(entity); it != native_visibility_.end())
+        return it->second == NativeVisibility::Hidden;
+    if (parse_setup.hide_inlines && inlined) return true;
+    for (const Type* c = owner; c && c->sd; c = c->sd->outer)
+        if (auto it = native_visibility_.find(c->sd); it != native_visibility_.end())
+            return it->second == NativeVisibility::Hidden;
+    return parse_setup.hidden_visibility;
+}
+
+void Parser::finish_native_visibility() {
+    if (parse_setup.export_all_c) {
+        // The visibility of a C alias can differ from its target. Definitions
+        // are classified by spelling in finish_c_exports. Only explicit
+        // visibility applies to imported declarations.
+        if (target_android)
+            for (const auto& [f, names] : prog_.host_names)
+                if (!f->body && names[1] && c_visibility_.contains(f->name)
+                    && c_visibility_.at(f->name) == NativeVisibility::Hidden)
+                    prog_.hidden_symbols.insert(String(interner().name(names[1] - 1)));
+        return;
+    }
+    auto function = [&](const Func* f, const String& symbol) {
+        if (native_hidden(f, f->cls, itanium_inline(f))) prog_.hidden_symbols.insert(symbol);
+    };
+    auto owner = [&](const Var* g) -> Type* {
+        auto it = native_statics_.find(g);
+        return it == native_statics_.end() ? nullptr : it->second.first;
+    };
+    if (prog_.native) {
+        for (const auto& e : prog_.native->exports) function(e.fn, e.symbol);
+        for (const auto& v : prog_.native->variables)
+            if (v.link > 1 && native_hidden(v.var, owner(v.var))) prog_.hidden_symbols.insert(v.symbol);
+    }
+    for (const auto& [f, names] : prog_.host_names) {
+        if (names[2]) function(f, String(interner().name(names[2] - 1)));
+        if (native_elf_object() && names[1] && native_visibility_.contains(f) && native_hidden(f))
+            prog_.hidden_symbols.insert(String(interner().name(names[1] - 1)));
+    }
+    for (const auto& [f, name] : prog_.itanium_aliases) function(f, name);
+    if (!parse_setup.itanium) return;
+    // ELF C++ normally keeps variables private. A visibility request on an
+    // external definition needs a real symbol and the same PIC slot as C.
+    for (Var* g : native_var_defs_) {
+        if (g->undefined || g->alias || prog_.host_vars.contains(g)) continue;
+        Type* cls = owner(g);
+        if (!parse_setup.hidden_visibility && !native_visibility_.contains(g)
+            && !(cls && native_visibility_.contains(cls->sd))) continue;
+        String s = native_variable(g);
+        if (s.empty()) fatal(g->loc, "cannot preserve visibility of this native C++ variable");
+        HostVar& h = prog_.host_vars[g];
+        h.symbol = interner().intern(s);
+        h.exported = true;
+        h.hidden = native_hidden(g, cls);
+        g->elf_linkage = ElfGlobal;
+        prog_.c_data.push_back({g, h});
+    }
+}
+
+// A peer may compare these addresses to its own coalesced definition.
+// Check the public boundary, leaving direct calls and local callbacks alone.
+void Parser::check_native_inline_addresses() const {
+    UnorderedMap<const Var*, const Func*> slots;
+    for (auto [f, slot] : prog_.weak_addrs) {
+        while (f->link) f = f->link;
+        if (!f->body || f->runtime || (f->attrs & FnAttr::Internal) || unnamed_namespace(f->ns)) continue;
+        if (f->cls && (f->cls->sd->local_class || f->cls->sd->is_closure || unnamed_namespace(f->cls->sd->ns))) continue;
+        if (itanium_inline(f) || f->inline_out_of_class || (f->cls && f->cls->sd->tmpl)) slots.emplace(slot, f);
+    }
+    if (slots.empty()) return;
+    auto check = [&](const Var* v, SrcLoc loc) {
+        if (auto it = slots.find(v); it != slots.end())
+            fatal(loc, "--abi=itanium cannot export the address of inline function '{}'", interner().name(it->second->name));
+    };
+    auto value = [&](auto& self, const Expr* e, SrcLoc loc) -> void {
+        while (e && (e->kind == ExprKind::Cast || e->kind == ExprKind::Comma || e->kind == ExprKind::Assign))
+            e = e->kind == ExprKind::Cast ? e->a : e->b;
+        if (!e) return;
+        if (e->kind == ExprKind::Var) check(e->var, loc);
+        if (e->kind == ExprKind::Cond) self(self, e->b, loc), self(self, e->c, loc);
+    };
+    auto returns = [&](auto& self, const Stmt* s) -> void {
+        if (!s) return;
+        if (s->kind == StmtKind::Return) value(value, s->expr, s->loc);
+        self(self, s->body);
+        self(self, s->else_stmt());
+        for (const Stmt* item : s->clist()) self(self, item);
+    };
+    auto inspect = [&](const Func* f) {
+        const Type* rt = f->ty->base;
+        if (rt->is_ptr() || rt->kind == TypeKind::Ref) returns(returns, f->body);
+    };
+    if (prog_.native)
+        for (const auto& e : prog_.native->exports) inspect(e.fn);
+    for (const auto& [f, names] : prog_.host_names)
+        if (names[2]) inspect(f);
+    for (const Var* v : native_var_defs_)
+        for (const auto& r : v->crelocs()) check(r.target, v->loc);
+}
+
+void Parser::finish_c_exports() {
+    // Work from source declarations. Walking every function with a body
+    // would publish the bundled runtime and compiler-generated helpers.
+    for (const auto& [key, label] : lx_.asm_labels) c_labels_[u32(key >> 32)] = label;
+    auto& labels = c_labels_;
+    for (auto& entry : labels) {
+        u32& label = entry.second;
+        StringView s = interner().name(label);
+        if (target_os_macos && s.starts_with("_")) label = interner().intern(s.substr(1));
+    }
+    if (target_os_macos) {
+        prog_.native = std::make_unique<NativeProgram>();
+        prog_.native->dtor_name = ~u32{0};
+        prog_.native->by_address = [](Type*) { return false; };
+        prog_.native->name = [labels](Func* f) {
+            return String(interner().name(labels.contains(f->name) ? labels.at(f->name) : f->name));
+        };
+    }
+    auto publish = [&](Func* f, u32 sym) {
+        while (f->link) f = f->link;
+        if (!f->body || (f->runtime && !f->user_def))
+            fatal(f->loc, "--export-all-c cannot export '{}' without a user definition", interner().name(sym));
+        if ((f->attrs & FnAttr::Weak) || pragma_weak(sym))
+            fatal(f->loc, "--export-all-c cannot preserve weak function overrides for '{}'", interner().name(sym));
+        bool hidden = c_visibility_.contains(sym) ? c_visibility_.at(sym) == NativeVisibility::Hidden : parse_setup.hidden_visibility;
+        if (labels.contains(sym)) sym = labels.at(sym);
+        String name(interner().name(sym));
+        if (hidden) prog_.hidden_symbols.insert(name);
+        if (prog_.native) prog_.native->exports.push_back({f, name});
+        else {
+            u32& primary = prog_.host_names[f][2];
+            if (primary) prog_.itanium_aliases.push_back({f, name});
+            else primary = sym + 1, prog_.roots.push_back(f);
+        }
+    };
+    for (const auto& [f, names] : prog_.host_names)
+        if (names[2]) fatal(f->loc, "--export-all-c cannot be combined with export_name");
+    UnorderedSet<Func*> seen;
+    for (Func* f : native_defs_) {
+        if ((f->attrs & FnAttr::Internal) || !seen.insert(f).second) continue;
+        bool gnu = gnu89_inline || (f->attrs & FnAttr::GnuInline);
+        if (gnu_inline_only_.contains(f) || (f->declared_inline && !gnu && !f->c_ext_unit())) continue;
+        publish(f, f->name);
+    }
+    for (const auto& a : c_aliases_) publish(a.fn, a.name);
+    if (target_android)
+        for (Func* f : prog_.funcs)
+            if (!f->runtime && !f->body && !f->lazy && !f->link && !f->dispatcher && !(f->attrs & FnAttr::Internal)
+                && (f->referenced || f->address_used) && !prog_.host_names.contains(f))
+                prog_.host_names[f][1] = (labels.contains(f->name) ? labels.at(f->name) : f->name) + 1;
+    UnorderedMap<u32, usize> data_names;
+    Vec<Pair<Var*, HostVar>> data;
+    for (auto [g, h] : prog_.c_data) {
+        while (g->alias) g = g->alias;
+        h.hidden = c_visibility_.contains(h.symbol) ? c_visibility_.at(h.symbol) == NativeVisibility::Hidden
+                                                    : !g->undefined && parse_setup.hidden_visibility;
+        if (labels.contains(h.symbol)) h.symbol = labels.at(h.symbol);
+        auto [it, fresh] = data_names.try_emplace(h.symbol, data.size());
+        if (!fresh) {
+            auto& prev = data[it->second];
+            if (prev.first != g) fatal(g->loc, "conflicting C definitions for '{}'", interner().name(h.symbol));
+            prev.second.weak |= h.weak;
+            continue;
+        }
+        if (g->tls) fatal(g->loc, "--export-all-c does not support TLS");
+        if (!g->undefined && !g->has_init && g->is_const && !g->ty->vol) g->ro_image = true;
+        if (g->weak_undef) fatal(g->loc, "--export-all-c does not support weak data imports");
+        h.imported = g->undefined;
+        h.exported = !h.imported;
+        data.push_back({g, h});
+    }
+    prog_.c_data = std::move(data);
+    for (const auto& [g, h] : prog_.c_data) {
+        if (!prog_.host_vars.try_emplace(g, h).second) continue;
+        if (prog_.native) prog_.native->variables.push_back({g, String(interner().name(h.symbol)), u8(h.imported ? 1 : h.weak ? 3 : 2)});
+        else g->elf_linkage = h.imported ? ElfUndefined : h.weak ? ElfWeak : ElfGlobal;
+    }
 }
 
 bool Parser::asm_impossible_now(Expr* e) const {
@@ -874,6 +1099,17 @@ static bool apple_optional_api(const LexResult& lx, usize i) {
     return false;
 }
 
+static NativeVisibility native_visibility_attr(const LexResult& lx, usize i) {
+    if (!native_elf_object() && !parse_setup.macho_object) return NativeVisibility::Inherit;
+    const auto& t = lx.tokens;
+    if (i + 3 < t.size() && t[i + 1].kind == Tok::LParen && t[i + 2].kind == Tok::StrLit && t[i + 3].kind == Tok::RParen) {
+        const String& s = lx.strings[t[i + 2].str];
+        if (s == "hidden") return NativeVisibility::Hidden;
+        if (s == "default") return NativeVisibility::Default;
+    }
+    fatal(t[i].loc(), "native objects support only default or hidden visibility");
+}
+
 static void strip_attributes(LexResult& lx, usize from, bool cxx) {
     Vec<Token>& t = lx.tokens;
     strip_recs = &lx.attrs;
@@ -1259,6 +1495,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 error(t[i + 2].loc(), "expected '__attribute__((name, ...))': two parentheses around the attribute list");
             bool packed = false, aligned = false, retained = false, unretained = false, boxable = false;
             bool weak_import = false;
+            NativeVisibility visibility = NativeVisibility::Inherit;
             bool consumes_self = false, consumed = false, inner_ptr = false;
             u8 method_family = 0;
             u16 fattrs = 0;
@@ -1322,8 +1559,10 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                     fattrs |= FnAttr::Const;
                 } else if (d == 2 && t[i].kind == Tok::Ident) {
                     StringView a = attr_plain_name(interner().name(t[i].sym));
-                    if (lex_options.objc) {
+                    if (a == "visibility") visibility = native_visibility_attr(lx, i);
+                    if (lex_options.objc || native_apple_abi())
                         weak_import |= a == "weak_import" || (a == "availability" && apple_optional_api(lx, i));
+                    if (lex_options.objc) {
                         boxable |= a == "objc_boxable";
                         retained |= a == "ns_returns_retained";
                         unretained |= a == "ns_returns_not_retained";
@@ -1378,6 +1617,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                                    .init_prio = init_prio, .alias = alias_of, .section = section, .format = format,
                                    .init_fn = {init_fn[0], init_fn[1]}, .nonnull = nonnull};
             rec.weak_import = weak_import;
+            rec.visibility = visibility;
             rec.isa = target_isa, rec.retained = retained, rec.unretained = unretained;
             rec.consumes_self = consumes_self, rec.consumed = consumed, rec.inner_ptr = inner_ptr, rec.method_family = method_family;
             auto after_width = [&]() -> usize {
@@ -1459,10 +1699,11 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
             } else if (!vsize.empty() && !rewrite_vector_typedef(t, from, w, i, at, vsize, cxx)) {
                 place_vector_size(t, from, w, i, at, vsize, cxx ? sym_gvec_mark : sym_vsize_mark);
             }
-            if (!class_head
+            if (visibility != NativeVisibility::Inherit || (!class_head
                 && (rec.fn || rec.isa || rec.align || rec.init_prio || rec.alias || rec.section || rec.format || rec.nonnull || retained || unretained
                     || consumes_self || consumed || inner_ptr || method_family
-                    || weak_import || init_fn[0] || init_fn[1] || host[0] || host[1] || host[2])) {
+                    || weak_import || init_fn[0] || init_fn[1] || host[0] || host[1] || host[2]))) {
+                rec.cls = class_head;
                 rec.at = u32(w);
                 lx.attrs.push_back(rec);
                 lx.sections |= rec.section != 0;
@@ -1635,12 +1876,17 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 u32 alias_of = 0, section = 0;
                 u32 host[3] = {};
                 u32 hint = 0;
+                NativeVisibility visibility = NativeVisibility::Inherit;
+                bool weak_import = false;
                 for (usize k = i + 2, d = 0; k < j; d += nesting(t[k++].kind)) {
                     if (d) continue;
                     if (t[k].kind == Tok::KwConst) fattrs |= FnAttr::Const;
                     if (t[k].kind != Tok::Ident) continue;
                     u32 sym = t[k].sym;
                     StringView a = interner().name(sym);
+                    if (a == "visibility") visibility = native_visibility_attr(lx, k);
+                    if (lex_options.objc || native_apple_abi())
+                        weak_import |= attr_plain_name(a) == "weak_import" || (a == "availability" && apple_optional_api(lx, k));
                     if (sym == sym_likely || sym == sym_unlikely) hint = sym;
                     lx.may_alias |= is_may_alias(sym);
                     if (sym == sym_ai || sym == sym_ai2) fattrs |= FnAttr::AlwaysInline;
@@ -1696,6 +1942,8 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                                        .cls = class_head, .init_prio = init_prio, .alias = alias_of,
                                        .section = section, .init_fn = {init_fn[0], init_fn[1]}};
                 rec.isa = target_isa;
+                rec.visibility = visibility;
+                rec.weak_import = weak_import;
                 if (class_head) rec.fn &= FnAttr::NoDiscard | FnAttr::Deprecated;
                 if (!msg.empty() && (rec.fn & (FnAttr::NoDiscard | FnAttr::Deprecated))) {
                     lx.attr_texts.push_back(msg);
@@ -1751,7 +1999,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                     gnu.suffix |= SufGnuAligned;
                     place_aligned(gnu, align_arg, false, i, rec.align);
                 }
-                if (rec.fn || rec.isa || rec.align || rec.init_prio || rec.alias || rec.section || init_fn[0] || init_fn[1]
+                if (visibility != NativeVisibility::Inherit || weak_import || rec.fn || rec.isa || rec.align || rec.init_prio || rec.alias || rec.section || init_fn[0] || init_fn[1]
                     || host[0] || host[1] || host[2]) {
                     rec.at = u32(w);
                     lx.attrs.push_back(rec);
@@ -2301,6 +2549,8 @@ void Parser::set_lang(bool cxx) {
 }
 
 Program parse(LexResult& lx, usize user_start, bool cxx) {
+    if (lx.visibility_pragma.line && (parse_setup.export_all_c || parse_setup.itanium || parse_setup.apple_itanium))
+        fatal(lx.visibility_pragma, "native objects do not support #pragma GCC visibility");
     Types::init();
     if (!lx.marks.covers(user_start, lx.tokens.size())) lx.marks.words = LexResult::WordsAll;
     strip_attributes(lx, user_start, cxx);

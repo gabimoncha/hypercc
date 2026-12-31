@@ -4,6 +4,7 @@
 #include "front/parser_impl.h"
 #include "ir/neon_vops.h"
 #include "ir/x86_vops.h"
+#include "front/fortify.h"
 
 namespace Ftl {
 namespace {
@@ -240,7 +241,61 @@ bool Parser::c_const_result(const Func* f) {
     return contains(syms, f->name);
 }
 
+// Bundled C headers lack the SDK's fortified macros or pass_object_size
+// overloads. Bind direct calls at the same point, before
+// array decay and vararg packing. Function pointers keep the ordinary ABI.
+Func* Parser::fortify_call(Func* f, Vec<Expr*>& args, SrcLoc loc) {
+    StringView n = interner().name(f->name);
+    bool explicit_check = n.starts_with("__") && n.ends_with("_chk");
+    // Darwin's secure/_string.h is C-only. Objective-C uses the real
+    // macros, which already supply the explicit size argument.
+    if (target_os_macos && !explicit_check && (cxx() || lex_options.objc)) return f;
+    const FortifyApi* api = fortify_api(explicit_check ? n.substr(2, n.size() - 6) : n);
+    if ((!api && explicit_check) || (target_android && fortify_unsupported_android(n)))
+        fatal(loc, "unsupported {} _FORTIFY_SOURCE call to '{}'", target_android ? "Android" : "Apple", n);
+    bool open = target_android && fortify_open(n);
+    if (!api && !open && !(target_android && n == "umask")) return f;
+    if (f->ty->noproto) fatal(loc, "incompatible _FORTIFY_SOURCE declaration for '{}'", n);
+    const auto& ps = f->ty->params;
+    if (open && args.size() == ps.size() + 1) return f; // mode supplied
+    if (args.size() != ps.size()) fatal(loc, "invalid _FORTIFY_SOURCE arguments for '{}'", n);
+    Vec<Type*> params(ps.begin(), ps.end());
+    String symbol = "__" + String(n) + "_chk";
+    if (open) {
+        constexpr i64 create = 0100, tmpfile = 020000000 | (target_is_x64 ? 0200000 : 040000);
+        i64 flags;
+        if (constant_int(args.back(), &flags) && ((flags & create) || (flags & tmpfile) == tmpfile))
+            fatal(loc, "Android _FORTIFY_SOURCE: '{}' called with O_CREAT or O_TMPFILE, but missing mode", n);
+        symbol = n.starts_with("openat") ? "__openat_2" : "__open_2";
+    } else if (explicit_check) symbol = String(n);
+    else if (api) {
+        auto bound = [&](usize k) { return object_size(args[k], api->member && parse_setup.fortify_level == 2); };
+        auto append = [&](i64 size) {
+            params.push_back(ulong_type);
+            args.push_back(int_lit(size, ulong_type, loc));
+        };
+        append(bound(api->buffer));
+        if (target_android && (n == "strncpy" || n == "stpncpy"))
+            if (i64 src = bound(1); src >= 0) symbol += "2", append(src);
+    }
+    if (!explicit_check) fortified_names_.insert(f->name);
+    return itanium_import(symbol, nullptr, f->ty->base, params);
+}
+
 Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
+    Func* original = f;
+    if (parse_setup.fortify_level && f->c_runtime && !f->link && !f->user_def && !f->cls && !f->ns
+        && !in_runtime() && !unevaluated() && !in_pattern_) {
+        if (parse_setup.macho_object && !cxx() && !lex_options.objc) {
+            StringView n = interner().name(f->name);
+            if (n == "bzero" || n == "bcopy") fortified_names_.insert(f->name);
+            if (n == "bzero" && args.size() == 2)
+                return cast(rt_call("memset", {args[0], int_lit(0, int_type, loc), args[1]}, loc), void_type);
+            if (n == "bcopy" && args.size() == 3)
+                return cast(rt_call("memmove", {args[1], args[0], args[2]}, loc), void_type);
+        }
+        f = fortify_call(f, args, loc);
+    }
     use(f);
     Expr* e = mk(ExprKind::Call, f->ty->base, loc);
     e->fn = f;
@@ -267,7 +322,7 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
         && !int_ptr(args[0]->ty))
         e->ty = ptr(Types::qual(wchar_type, e->ty->pcv));
     if (f->runtime && cxx() && !args.empty() && e->ty->is_ptr() && !(e->ty->pcv & Type::cv_const) && !in_runtime()
-        && c_const_result(f) && (decayed_type(args[0])->pcv & Type::cv_const))
+        && c_const_result(original) && (decayed_type(args[0])->pcv & Type::cv_const))
         e->ty = ptr(Types::qual(e->ty->base, e->ty->pcv | Type::cv_const));
     if constexpr (target_has_neon) {
         if (f->runtime && !f->ns && !in_runtime() && !in_pattern_ && args.size() == ps.size()) {
@@ -318,7 +373,8 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
         args[i] = i < ps.size() ? convert_arg(args[i], ps[i]) : promote_vararg(args[i]);
     }
     if (packs_varargs(f) && !unevaluated()) {
-        if (target_ndk_sysv && parse_setup.itanium && !f->runtime && !f->body && !f->dispatcher && !f->lazy) {
+        if ((target_ndk_sysv || parse_setup.sysv_variadic_entries) && parse_setup.itanium
+            && !f->runtime && !f->body && !f->dispatcher && !f->lazy) {
             // A SysV call carries the promoted arguments in ordinary ABI slots.
             Vec<Type*> params(ps.begin(), ps.end());
             for (usize i = ps.size(); i < args.size(); ++i) {
@@ -332,10 +388,14 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
             itanium_variadics_.push_back({g, f});
             e->fn = g;
         } else {
+            if (target_is_x64 && parse_setup.itanium && !f->runtime)
+                for (usize i = ps.size(); i < args.size(); ++i)
+                    if (!args[i]->ty->is_scalar() || args[i]->ty->size > 8 || args[i]->ty->mem_of)
+                        fatal(loc, "--abi=itanium requires scalar variadic arguments");
             args = pack_varargs(std::move(args), ps.size(), loc);
             // A native callee takes the slots themselves, so lowering needs to
             // know how many there are.
-            if (parse_setup.apple_itanium) e->ival = vararg_slots_;
+            if (native_apple_abi()) e->ival = vararg_slots_;
         }
     }
     // A call parsed before the first ARC temporary may run after it.

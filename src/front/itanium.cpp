@@ -639,6 +639,17 @@ void Parser::finish_native() {
         n.variables.push_back({g, s, u8(import ? 1 : 2)});
         if (import) g->undefined = false;
     }
+    // Both Objective-C++ and plain C++ with native handlers use the
+    // sectioned Mach-O writer, including for RTTI and weak data.
+    if (lex_options.objc || parse_setup.native_cleanup)
+        for (const auto& [g, name, link] : n.variables) {
+            if (prog_.host_vars.contains(g)) continue;
+            HostVar& h = prog_.host_vars[g];
+            h.symbol = interner().intern(name);
+            h.imported = link == 1;
+            h.exported = !h.imported;
+            h.weak = link == 3;
+        }
 }
 
 String Parser::native_variable(Var* g) {
@@ -948,6 +959,8 @@ Var* Parser::typeinfo_of(Type* cls) {
     if (key && !local) {
         native_var_names_[g] = symbol, native_strong_.insert(g);
         native_var_names_[name] = ItaniumMangler(*this).special("TS", cls), native_strong_.insert(name);
+        if (auto it = native_visibility_.find(cls->sd); it != native_visibility_.end())
+            native_visibility_[g] = native_visibility_[name] = it->second;
     }
     StructDef* sd = cls->sd;
     usize n = sd->bases.size();
@@ -1007,7 +1020,10 @@ bool Parser::finish_vtables() {
             native_var_names_[v] = symbol;
             continue;
         }
-        if (key && !local) native_var_names_[v] = symbol, native_strong_.insert(v);
+        if (key && !local) {
+            native_var_names_[v] = symbol, native_strong_.insert(v);
+            if (auto it = native_visibility_.find(cls->sd); it != native_visibility_.end()) native_visibility_[v] = it->second;
+        }
         Vec<Pair<Type*, u32>> views;
         table_views(cls, 0, false, views);
         Vec<u8> data;
@@ -1116,6 +1132,48 @@ Type* Parser::sdk_class(StringView name) {
             if (const Entry* e = lookup_in(ns, sym, false); e && e->kind == EntryKind::Type)
                 if (Type* t = static_cast<Type*>(e->p); t->is_class() && t->sd->complete) return t;
     return nullptr;
+}
+
+// Construct a libc++ exception directly in the runtime's allocation. If
+// evaluation of the message or the constructor throws, release that storage
+// before unwinding the surrounding scope. Once __cxa_throw runs, the runtime
+// owns the object and calls the complete destructor after the last handler.
+Expr* Parser::native_sdk_throw(Type* t, Expr* e, SrcLoc loc) {
+    static constexpr StringView supported[] = {
+        "logic_error", "domain_error", "invalid_argument", "length_error", "out_of_range",
+        "runtime_error", "range_error", "overflow_error", "underflow_error",
+        "bad_alloc", "bad_array_new_length", "bad_variant_access"
+    };
+    if (!objc_native_cleanup() || !t->sd->vbases.empty() || !t->size || t->align > 16
+        || e->kind != ExprKind::Comma || e->b->kind != ExprKind::Var || !e->b->var->prvalue)
+        return nullptr;
+    StringView name = interner().name(t->sd->name);
+    if (!std::ranges::contains(supported, name) || sdk_class(name) != t) return nullptr;
+    Func* dtor = full_dtor(t);
+    if (!dtor) return nullptr;
+    Type* raw = ptr(void_type);
+    Var* storage = new_temp(raw, loc);
+    Expr* obj = deref(cast(var_ref(storage, loc), ptr(t)), loc);
+    Expr* init = elide_into(obj, e);
+    if (!init) return nullptr;
+    Expr* alloc;
+    {
+        Override no_check(no_exc_check_, true);
+        Func* acquire = native_import_function("__cxa_allocate_exception", raw, {ulong_type});
+        Func* release = native_import_function("__cxa_free_exception", void_type, {raw});
+        alloc = assign(var_ref(storage, loc), call(acquire, {int_lit(t->size, ulong_type, loc)}, loc));
+        Vec<Expr*> calls;
+        calls_in(e, calls);
+        for (Expr* c : calls) {
+            c->b = comma(call(release, {var_ref(storage, loc)}, loc), c->b);
+            objc_needs_cleanup_ = true;
+        }
+    }
+    Expr* info = cast(addr_of(var_ref(typeinfo_of(t), loc)), raw);
+    Expr* destroy = cast(var_ref(code_slot(dtor), loc), raw);
+    Func* raise = native_import_function("__cxa_throw", void_type, {raw, raw, raw});
+    raise->is_noexcept = false;
+    return comma(comma(alloc, init), call(raise, {var_ref(storage, loc), info, destroy}, loc));
 }
 
 Var* Parser::typeinfo_of_any(Type* t) {

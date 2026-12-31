@@ -70,7 +70,7 @@
         Override<bool> needed;
         ObjCCleanupScope(Parser& p, bool enabled)
             : prologue(p.objc_prologue_, &pre),
-              function(p.objc_cleanup_fn_, enabled && lex_options.objc && p.cxx() ? p.fn_ : nullptr),
+              function(p.objc_cleanup_fn_, enabled && (lex_options.objc || parse_setup.native_cleanup) && p.cxx() ? p.fn_ : nullptr),
               needed(p.objc_needs_cleanup_, false) {}
     };
     void objc_finish_cleanup(Stmt* block);
@@ -170,7 +170,7 @@
     ObjCProperty* objc_property_decl();
     void objc_add_property(ObjCClass* c, ObjCProperty* p);
     Vec<Type*> objc_type_params();
-    void objc_ivar_block(ObjCClass* c);
+    void objc_ivar_block(ObjCClass* c, bool hidden);
     void objc_members(ObjCClass* c, u32 category = 0);
     void objc_interface(usize from);
     void objc_protocol_decl();

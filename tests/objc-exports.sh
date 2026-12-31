@@ -5,6 +5,38 @@ set -euo pipefail
 hc=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT; cd "$work"
 sdk=$(xcrun --sdk macosx --show-sdk-path)
+sim=$(xcrun --sdk iphonesimulator --show-sdk-path)
+cat > ivars.m <<'EOF'
+#import <objc/objc.h>
+__attribute__((objc_root_class))
+@interface IvarProbe {
+    int interfaceDefault;
+    @private int interfacePrivate;
+    @public int interfacePublic;
+    @package int interfacePackage;
+    @protected int interfaceProtected;
+}
+@property(nonatomic) int value;
+@end
+@interface IvarProbe () {
+    int extensionDefault;
+    @public int extensionPublic;
+    @protected int extensionProtected;
+}
+@end
+@implementation IvarProbe {
+    int _contentView, _wrapperView;
+    @protected int implementationProtected;
+    @private int implementationPrivate;
+    @public int implementationPublic;
+}
+@end
+EOF
+cp ivars.m ivars.mm
+ivar_visibility() {
+    # nm -g alone includes both external and private external offsets.
+    xcrun nm -gmU "$1" | awk '/_OBJC_IVAR_\$_IvarProbe\./ {print $NF, /private external/ ? "private" : "external"}' | LC_ALL=C sort
+}
 cat > one.m <<'C'
 #import <Foundation/Foundation.h>
 #include <time.h>
@@ -30,6 +62,15 @@ int main(void) {
 }
 C
 for opt in 0 3; do
+    for src in ivars.m ivars.mm; do
+        xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.4-simulator -fobjc-arc -O"$opt" -c "$src" -o clang.o
+        FTLC_VERIFY_IR=1 "$hc" --cache=off --emit-macho=arm64-ios-simulator -mios-simulator-version-min=16.4 \
+            -isysroot "$sim" -fobjc-arc -O"$opt" "$src" -o hyper.o
+        ivar_visibility clang.o > clang.ivars
+        ivar_visibility hyper.o > hyper.ivars
+        test "$(wc -l < clang.ivars)" -eq 14
+        diff -u clang.ivars hyper.ivars
+    done
     for f in one two; do
         FTLC_VERIFY_IR=1 "$hc" --cache=off --emit-macho=arm64-macos -isysroot "$sdk" -O$opt $f.m -o $f.o
         nm -gjU $f.o | sort | tr '\n' ' ' > $f.exports

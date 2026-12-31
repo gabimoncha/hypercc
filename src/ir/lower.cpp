@@ -17,6 +17,18 @@
 namespace Ftl::IR {
 namespace {
 
+// Only arrays stored in the slot matter. A pointer or reference to a
+// record containing an array is itself a scalar slot.
+bool has_stack_array(const Type* t) {
+    if (t->kind == TypeKind::Array) return true;
+    if (!t->is_struct() || !t->sd) return false;
+    for (const BaseSpec& b : t->sd->bases)
+        if (has_stack_array(b.ty)) return true;
+    for (const Field& f : t->sd->fields)
+        if (f.ty && f.ty != t && has_stack_array(f.ty)) return true;
+    return false;
+}
+
 bool has_mutable(const Type* t) {
     while (t->kind == TypeKind::Array) t = t->base;
     if (!t->is_struct() || !t->sd) return false;
@@ -267,6 +279,7 @@ bool reg_ret_pieces(Type* t, SmallVec<Function::RetPiece, 2>& out, u32 limit) {
 
 struct LoweredRefs {
     Vec<u32> nodes;
+    Vec<Pair<u32, SrcLoc>> protected_calls;
     Vec<i32> strings;
     Vec<i32> globals;
     Vec<const Var*> undefined;
@@ -302,6 +315,53 @@ struct LowerShared {
     Vec<i32> slot{};
     Vec<VariadicCall> variadic{};
 };
+
+// Propagate potential throws from native imports and indirect calls before
+// inlining. A noexcept boundary catches everything and stops propagation.
+// Reject any live cleanup for which lowering could not install a landing pad.
+static void check_native_exceptions(const LowerShared& sh, const Vec<u8>& seen) {
+    // Apple already emits noexcept handlers during lowering. There is
+    // nothing to check unless a cleanup contains a potentially throwing call.
+    if (parse_setup.apple_itanium && none_of(sh.node, [](const auto& n) {
+            return n.refs && !n.refs->protected_calls.empty();
+        })) return;
+    Vec<Vec<u32>> callers(sh.node.size());
+    Vec<u8> throws(sh.node.size());
+    Vec<u32> work;
+    for (u32 i = 0; i < sh.node.size(); ++i) {
+        if (!seen[i]) continue;
+        const auto& n = sh.node[i];
+        if (!n.refs) {
+            if (n.f->dispatcher || n.f->dispatch_of() || !n.f->is_noexcept || n.f->nx_defer)
+                throws[i] = 1, work.push_back(i);
+        } else {
+            for (u32 target : n.refs->nodes) callers[target].push_back(i);
+        }
+    }
+    while (!work.empty()) {
+        u32 target = take_back(work);
+        const auto& n = sh.node[target];
+        if (n.refs && !n.f->runtime && (n.f->strict_noexcept || n.f->is_noexcept)) {
+            if (parse_setup.itanium) {
+                n.irf->elf_terminate = true;
+                n.irf->attrs |= FnAttr::NoInline;
+                n.irf->always_inline = false;
+            }
+            continue;
+        }
+        for (u32 caller : callers[target])
+            if (!throws[caller]) throws[caller] = 1, work.push_back(caller);
+    }
+    for (u32 i = 0; i < sh.node.size(); ++i) {
+        if (!seen[i] || !throws[i]) continue;
+        const auto& n = sh.node[i];
+        if (!n.refs || n.irf->elf_terminate) continue;
+        for (const auto& [target, loc] : n.refs->protected_calls)
+            if (throws[target] && !sh.node[target].irf->elf_terminate)
+                fatal(loc, "--abi=itanium cannot safely unwind a potentially throwing C++ cleanup '{}' in '{}'",
+                      sh.node[target].irf->name, n.irf->name);
+    }
+}
 
 static Vec<Pair<Var*, u32>> section_bounds(Program& prog) {
     UnorderedMap<StringView, u32> named;
@@ -368,7 +428,7 @@ static void place_sections(LowerShared& sh, const Vec<Pair<Var*, u32>>& bounds) 
 class Lowerer {
     static bool native_callback(const Func* f) {
         if (parse_setup.itanium && f->dispatch_of()) return true;
-        return ((native_elf_object() && !parse_setup.android_cxx) || parse_setup.apple_itanium) && f->dispatcher && !f->wrapper_dispatch
+        return ((native_elf_object() && !parse_setup.android_cxx) || native_apple_abi()) && f->dispatcher && !f->wrapper_dispatch
             && interner().name(f->name).starts_with("__ftl_fnptr_call<");
     }
 
@@ -410,10 +470,10 @@ class Lowerer {
             gl.tls = g->tls;
             gl.lazy_guard = g->lazy_guard;
             gl.linkage = g->elf_linkage;
+            gl.readonly = g->ro_image && !g->tls && !g->lazy_guard && !has_mutable(g->ty);
             if (!prog.host_vars.empty())
                 if (auto h = prog.host_vars.find(g); h != prog.host_vars.end())
-                    gl.place = h->second, gl.host = !h->second.exported || !g->ro_image, gl.zero = false;
-            gl.readonly = g->ro_image && !g->tls && !g->lazy_guard && !has_mutable(g->ty);
+                    gl.place = h->second, gl.host = !h->second.exported || !gl.readonly, gl.zero = false;
             mod.lazy_guards |= g->lazy_guard;
             for (auto& r : g->crelocs()) {
                 if (r.target && r.target->weak_undef) [[unlikely]] {
@@ -428,18 +488,27 @@ class Lowerer {
             }
         }
         if (!prog.section_vars.empty()) place_sections(sh, bounds);
-        if (prog.native) {
+        mod.hidden_symbols = std::move(prog.hidden_symbols);
+        for (const auto& [g, h] : prog.c_data)
+            if (h.exported && h.symbol != mod.globals[g->id].place.symbol) mod.c_data.push_back({g->id, h});
+        if (prog.native || !prog.c_data.empty()) {
             sh.slot.assign(mod.globals.size(), -1);
-            for (const auto& [v, symbol, link] : prog.native->variables) {
+            auto slot = [&](const Var* v, const String& symbol, u8 link) {
                 i32 id = v->id;
-                if (id < 0 || sh.slot[id] >= 0) continue;
+                if (id < 0 || sh.slot[id] >= 0) return;
                 mod.globals[id].link = Global::Link(link), mod.globals[id].symbol = symbol;
                 sh.slot[id] = i32(mod.globals.size());
                 Global& s = mod.globals.emplace_back();
                 s.name = "__ftl_slot." + symbol;
                 s.data.assign(8, 0), s.size = 8, s.zero = false, s.readonly = true;
                 s.relocs.push_back({0, -1, id, 0});
-            }
+            };
+            if (prog.native)
+                for (const auto& [v, symbol, link] : prog.native->variables) slot(v, symbol, link);
+            else
+                // PIC code reaches a public ELF object through a local pointer.
+                // Only the pointer needs a dynamic relocation against its name.
+                for (const auto& [g, h] : prog.c_data) slot(g, String(interner().name(h.symbol)), Global::Private);
         }
         LoweredRefs top;
         u64 bodies = 0;
@@ -586,6 +655,7 @@ class Lowerer {
             user = sh.node[nd].f;
             reach(*sh.node[nd].refs);
         }
+        if (parse_setup.native_cleanup) check_native_exceptions(sh, seen);
         for (const auto& [f, th] : prog.native_thunks)
             if (f->lower_node) {
                 Function* irf = LowerShared::node_of(f).irf;
@@ -906,6 +976,7 @@ class Lowerer {
     bool saw_goto_ = false;
     bool names_addr_ = false;
     bool in_loop_cond_ = false;
+    bool native_cleaning_ = false;
     u32 alloca_count_ = 0;
     Block* cur_ = nullptr;
     Block* entry_ = nullptr;
@@ -1362,6 +1433,7 @@ class Lowerer {
         for (Var* v : src->locals)
             if (!v->alias && !v->in_return_slot && !v->at_ptr) {
                 slots_[v->id] = new_alloca(v->ty->size, max<u32>(v->ty->align, v->align));
+                slots_[v->id]->stack_array = stack_protector && has_stack_array(v->ty);
                 if (v->is_temp == Var::call_copy) [[unlikely]] slots_[v->id]->call_copy = true;
             }
         Vec<Inst*> args;
@@ -2181,8 +2253,8 @@ class Lowerer {
         br(frame->landing);
     }
 
-    // Both successors are ordinary CFG edges. The backend materializes the
-    // unwinder's x0/x1 at the call site before restoring caller-saved values.
+    // Both successors are ordinary CFG edges. The backend saves the native
+    // unwinder's registers at the call site before restoring caller-saved values.
     void objc_invoke(Inst* call, Expr* cleanup) {
         ObjCFrame* frame = objc_frame_;
         // These stateless intrinsics may turn into loads, stores or tests
@@ -2206,7 +2278,9 @@ class Lowerer {
         Inst* selector = emit(Op::Syscall, Ty::I32);
         selector->imm = asm_imm(AsmOp::ObjCException, 1);
         objc_frame_ = nullptr;
+        native_cleaning_ = true;
         if (cleanup && cleanup->kind != ExprKind::Int) value(cleanup);
+        native_cleaning_ = false;
         objc_frame_ = frame;
         objc_dispatch(frame, exception, selector);
         set_block(normal);
@@ -2242,7 +2316,9 @@ class Lowerer {
             set_block(next);
         }
         objc_frame_ = nullptr;
+        native_cleaning_ = true;
         stmt(s->init);
+        native_cleaning_ = false;
         if (frame.outer) objc_dispatch(frame.outer, value(s->expr), selector);
         else {
             stmt(s->init->body);
@@ -3317,7 +3393,7 @@ class Lowerer {
         if (stack_low()) stack_overflow(src_ ? src_->loc : e->loc);
         switch (e->kind) {
             case ExprKind::Int: {
-                if (prog_.native && e->ival && e->ty->mem_of && e->ty->kind == TypeKind::Ptr && e->ty->base->kind == TypeKind::Func)
+                if ((prog_.native || parse_setup.itanium) && e->ty->mem_of && e->ty->kind == TypeKind::Ptr && e->ty->base->kind == TypeKind::Func)
                     fatal(e->loc, "--abi=itanium does not support pointers to member functions as values");
                 Ty t = value_ty(e->ty);
                 if constexpr (target_ptr_size == 4)
@@ -3524,6 +3600,11 @@ class Lowerer {
                 return e->kind == ExprKind::PreInc ? nv : old;
             }
             case ExprKind::Call: {
+                if (prog_.unsupported_native_throw && e->fn == prog_.unsupported_native_throw) {
+                    if (src_->runtime)
+                        fatal(src_->loc, "--abi=itanium cannot lower bundled C++ exception handling in '{}'", f_->name);
+                    fatal(e->loc, "--abi=itanium requires a fundamental arithmetic or supported SDK exception prvalue and cannot rethrow in '{}'", f_->name);
+                }
                 // Native Apple objects cannot share the executable runtime's
                 // fallback locks with other compilers or translation units.
                 if (target_os_macos && lex_options.objc && e->fn->runtime && !e->fn->user_def
@@ -3571,7 +3652,18 @@ class Lowerer {
                     return iconst(0, e->fn->ty->base->kind == TypeKind::Void ? Ty::I64 : abi_ty(e->fn->ty->base));
                 }
                 bool terminate = e->fn == prog_.throw_point && !handlers();
-                Function* callee = native_variadic(e->fn) ? variadic_adapter(e->fn, e->ival) : func_of(terminate ? prog_.uncaught : e->fn);
+                bool adapter = native_variadic(e->fn);
+                Function* callee = adapter ? variadic_adapter(e->fn, e->ival) : func_of(terminate ? prog_.uncaught : e->fn);
+                // A second exception from a user cleanup needs a terminate
+                // handler. Reject it unless the call graph proves safety.
+                if (parse_setup.native_cleanup && !objc_frame_
+                    && ((parse_setup.itanium && e->b && e->b->kind != ExprKind::Int)
+                        || (native_cleaning_ && !e->fn->runtime && (!e->fn->is_noexcept || e->fn->nx_defer)))) {
+                    // A variadic import has an ABI adapter instead of a call
+                    // graph node. Its body cannot be inspected here.
+                    if (adapter) fatal(e->loc, "--abi=itanium cannot unwind a variadic C++ cleanup");
+                    refs_.protected_calls.push_back({refs_.nodes.back(), e->loc});
+                }
                 f_->calls_vec_alloc |= callee->vec_alloc;
                 Inst* c = mark_narrow(f_->new_inst(Op::Call, callee->ret_ty), e->fn->ty->base);
                 if (e->bit_offset == Expr::musttail_call) [[unlikely]] mark_musttail(*f_, c, e->loc);

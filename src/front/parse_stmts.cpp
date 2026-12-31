@@ -2041,6 +2041,8 @@ Stmt* Parser::local_decl() {
             if (!asm_blobs_.empty()) retype_asm_data(g, ty);
             if (objc_ready_ && !in_runtime() && attrs_in(ds.from, pos_).weak_import)
                 prog_.weak_imports.insert(objc_symbol(g->name));
+            if (native_apple_abi() && !in_runtime() && attrs_in(ds.from, pos_).weak_import)
+                native_weak_vars_.insert(g);
             if (!cxx() && g->ty->kind == TypeKind::Array && g->ty->count < 0 && ty->kind == TypeKind::Array
                 && ty->count >= 0)
                 g->ty = ty, g->data().resize(max<usize>(g->cdata().size(), ty->size));
@@ -4372,9 +4374,11 @@ Stmt* Parser::statement_inner() {
             return cxx() ? not_constant(s, loc) : s;
         }
     }
-    if (stmt_word && lex_options.objc && parse_setup.apple_itanium && parse_setup.sdk_library
-        && !in_runtime() && is_ident(S_try) && peek(1).kind == Tok::LBrace)
-        return objc_try(loc, true);
+    if (stmt_word && !in_runtime() && is_ident(S_try) && peek(1).kind == Tok::LBrace) {
+        if (parse_setup.apple_itanium && (parse_setup.native_exceptions || (lex_options.objc && parse_setup.sdk_library)))
+            return objc_try(loc, true);
+        if (parse_setup.native_exceptions) fatal(loc, "--abi=itanium does not support native ELF catch handlers");
+    }
     if (stmt_word && exc_active_ && (has_exc_ || !in_runtime()) && is_ident(S_try) && peek(1).kind == Tok::LBrace) {
         next();
         return try_stmt(loc);
@@ -4387,6 +4391,7 @@ Stmt* Parser::statement_inner() {
             skip_parens();
             skip_braces();
         }
+        if (parse_setup.native_exceptions) return expr_stmt(unsupported_native_exception(loc), loc);
         return body;
     }
     if (is(Tok::KwUsing) && peek(1).kind == Tok::KwEnum) {

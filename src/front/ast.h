@@ -833,6 +833,9 @@ struct NativeThunk {
 
 struct Program {
     UnorderedMap<const Var*, HostVar> host_vars;
+    // A C alias may give one object several public names.
+    Vec<Pair<Var*, HostVar>> c_data;
+    StringSet hidden_symbols;
     // Key by linker name so direct calls and address slots agree.
     UnorderedSet<u32> weak_imports;
     UnorderedMap<const Func*, NativeThunk> native_thunks;
@@ -885,6 +888,7 @@ struct Program {
     Func* main = nullptr;
     Vec<Func*> roots;
     UnorderedMap<const Func*, Array<u32, 3>> host_names;
+    Vec<Pair<const Func*, u32>> macho_fortify_imports;
     Vec<Pair<const Func*, String>> itanium_aliases;
     UnorderedMap<const Func*, u32> itanium_slots;
     struct ItaniumInit {
@@ -909,6 +913,7 @@ struct Program {
     u32 str_layout = 0;
     u32 vec_grow[2] = {};
     Func* throw_point = nullptr;
+    Func* unsupported_native_throw = nullptr;
     Func *alloca_mark = nullptr, *alloca_release = nullptr;
     Func* uncaught = nullptr;
     Func* memset = nullptr;

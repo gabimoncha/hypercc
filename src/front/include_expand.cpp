@@ -168,7 +168,9 @@ String file_id(const String& path, usize* size = nullptr, int at = -1, const cha
 }
 bool file_exists(const String& path) { return !file_id(path).empty(); }
 
-Vec<String> framework_dirs;
+Vec<String> objc_framework_dirs, sdk_framework_dirs;
+Vec<u8> framework_slots;
+bool framework_slot(usize k) { return k < framework_slots.size() && framework_slots[k]; }
 struct IncludeFiles {
     Vec<String> dirs;
     usize quote_dirs = 0;
@@ -224,29 +226,43 @@ struct IncludeFiles {
         if (!angle && from < 0)
             if (String path = dir + n; exists(path)) return path;
         bool skip = dirs.size() > 1 && !Ftl::Track::on();
-        for (usize k = max(usize(max(from, 0)), angle ? quote_dirs : 0); k < dirs.size(); ++k)
+        for (usize k = max(usize(max(from, 0)), angle ? quote_dirs : 0); k < dirs.size(); ++k) {
+            if (framework_slot(k)) {
+                if (String path = framework_header(dirs[k], n); !path.empty()) {
+                    if (at) *at = int(k);
+                    return path;
+                }
+                continue;
+            }
             if (String path = dirs[k] + "/" + n; !(skip && absent(k, n)) && !id_of(path, k, n.c_str()).empty()) {
                 if (at) *at = int(k);
                 return path;
             }
-        if (from < 0 && Ftl::lex_options.objc)
-            if (String path = framework_header(n, dir); !path.empty()) {
-                if (at) *at = int(dirs.size());
-                return path;
-            }
+        }
+        if (from < 0 && (Ftl::lex_options.objc || !sdk_framework_dirs.empty() || !framework_slots.empty())) {
+            for (const String& f : objc_framework_dirs)
+                if (String path = framework_header(f, n); !path.empty()) return path;
+            for (const String& f : sdk_framework_dirs)
+                if (String path = framework_header(f, n); !path.empty()) {
+                    if (at) *at = int(dirs.size());
+                    return path;
+                }
+            // A subframework inherits the including umbrella's dependency class.
+            for (usize h = dir.rfind(".framework/"); h != String::npos && h; h = dir.rfind(".framework/", h - 1))
+                if (String path = framework_header(dir.substr(0, h) + ".framework/Frameworks", n); !path.empty())
+                    return path;
+        }
         return "";
     }
-    // <X/Y.h> names X.framework/Headers/Y.h in a framework directory or
-    // inside the umbrella framework that holds the including header.
-    String framework_header(const String& n, const String& dir) {
+    // <X/Y.h> names X.framework/Headers/Y.h, then PrivateHeaders/Y.h.
+    String framework_header(const String& root, const String& n) {
         usize slash = n.find('/');
-        if (slash == String::npos || slash == 0) return "";
-        String inside = n.substr(0, slash) + ".framework/Headers/" + n.substr(slash + 1);
-        for (const String& f : framework_dirs)
-            if (String path = f + "/" + inside; exists(path)) return path;
-        for (usize h = dir.rfind(".framework/"); h != String::npos && h; h = dir.rfind(".framework/", h - 1))
-            if (String path = dir.substr(0, h) + ".framework/Frameworks/" + inside; exists(path)) return path;
-        return "";
+        if (slash == String::npos || slash == 0 || slash + 1 == n.size()) return "";
+        String base = root + "/" + n.substr(0, slash) + ".framework/";
+        String tail = n.substr(slash + 1);
+        if (String path = base + "Headers/" + tail; exists(path)) return path;
+        String path = base + "PrivateHeaders/" + tail;
+        return exists(path) ? path : "";
     }
     struct Probe {
         String path;
@@ -260,7 +276,7 @@ struct IncludeFiles {
         chains.push_back(u32(probes.size()));
         if (!angle && from < 0) probes.push_back({dir + String(name), 0, String::npos});
         for (usize k = max(usize(max(from, 0)), angle ? quote_dirs : 0); k < dirs.size(); ++k)
-            probes.push_back({dirs[k] + "/" + String(name), k, dirs[k].size() + 1});
+            if (!framework_slot(k)) probes.push_back({dirs[k] + "/" + String(name), k, dirs[k].size() + 1});
     }
     void prefetch(Vec<Probe>& probes, const Vec<u32>& chains) {
         StringSet claimed;

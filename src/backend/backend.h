@@ -18,6 +18,7 @@ struct CodegenOptions {
     bool pie = false;
     bool macho_closed = false;
     bool objc = false;
+    bool unwind_tables = false;
     u32 macho_min = 0;
     MachOPlatform macho_object = MachOPlatform::None;
     u64 isa = 0;
@@ -30,6 +31,17 @@ struct CodegenOptions {
 };
 
 struct ExecutableState;
+
+// IR has sizes and alignments, but no array element type. Include aligned
+// buffers and aggregates conservatively. Strong also covers small addressable
+// locals. Slots eliminated by scalar replacement need no guard.
+inline bool native_canary(const IR::Function& f, int level) {
+    if (level == 3) return true;
+    if (level)
+        for (const IR::Inst* i : IR::insts_of(f))
+            if (!i->dead && i->op == IR::Op::Alloca && (level >= 2 || i->imm >= 8)) return true;
+    return false;
+}
 
 struct FuncCodeCache {
     String salt;
@@ -106,6 +118,7 @@ enum class RelocKind : u8 {
     TableAbs32,  TpOff32,       A64Call26,   A64MovAbs32,  A64MovTpOff32,  A64AdrPage21,
     A64Lo12,     FuncTable64,   TableRel32,  ImageMark,    ImageOff32,
     A64TpSub12,  A64Adr21,      A64Literal19,
+    A64GuardPage, A64GuardLoad,
 };
 enum class ImageMark : u8 { Base, Relr, RelrEnd, Rela, RelaEnd, Relro, RelroEnd };
 struct Reloc {
@@ -130,6 +143,9 @@ struct FuncDebug {
     bool outermost = false;
     Vec<Pair<u32, u32>> lines;
     Vec<CfiRow> cfi;
+    // Function-relative offsets of a protected call's return PC and its
+    // cleanup landing pad, in instruction order.
+    Vec<Pair<u32, u32>> elf_cleanups;
     Vec<Pair<u8, i16>> saves;
     Vec<i32> var_off;
 };
@@ -163,6 +179,7 @@ struct LinkImage {
     i32 tcb = -1;
     bool debug = false;
     bool symbols = false;
+    bool unwind_tables = false;
     bool cxx = true;
     bool pie = false;
     const char* input = nullptr;
@@ -215,7 +232,7 @@ struct StartFixups {
 StartFixups start_fixups(const LinkImage& img, const IR::Module& m);
 usize text_start(const LinkImage& img);
 void write_executable(const char* path, LinkImage& img, IR::Module& m);
-void write_macho_object(const char* path, LinkImage& img, const IR::Module& m, MachOPlatform platform, bool closed);
+void write_macho_object(const char* path, LinkImage& img, const IR::Module& m, MachOPlatform platform, u32 minimum, bool closed);
 void write_objc_object(const char* path, LinkImage& img, const IR::Module& m, MachOPlatform platform, u32 minimum);
 
 String object_file(const String& payload);

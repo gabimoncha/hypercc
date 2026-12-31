@@ -174,7 +174,7 @@ struct SymbolData {
     Vec<i32> work;
     // Other objects refer to these even when this one does not.
     for (usize g = 0; g < m.globals.size(); ++g)
-        if (m.globals[g].linkage == ElfGlobal) glob_live[g] = 1, work.push_back(i32(g));
+        if (m.globals[g].linkage == ElfGlobal || m.globals[g].place.exported) glob_live[g] = 1, work.push_back(i32(g));
     for (auto& r : img.relocs) {
         if (r.kind != RelocKind::Abs32 && r.kind != RelocKind::Rel32 && r.kind != RelocKind::TpOff32
             && r.kind != RelocKind::A64MovAbs32 && r.kind != RelocKind::ImageOff32

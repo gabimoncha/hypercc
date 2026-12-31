@@ -10,6 +10,12 @@ hypercc --emit-macho=arm64-ios-simulator -isysroot "$sdk" -fobjc-arc -O3 View.m 
 
 Use `arm64-macos`, `arm64-ios-simulator` or `arm64-ios`. `-F` adds a framework
 directory. An object exports its external C definitions and classes.
+Reserve `--export-all-c` for plain C input.
+Objective-C and Objective-C++ keep Darwin compact unwind records even
+with `-fno-unwind-tables`. They use the same [stack protection defaults
+and flags](macho.md#native-frames-and-stack-protection) as other Apple
+arm64 objects.
+
 With the bundled library, Objective-C++ supports direct Itanium calls with up to eight arguments
 including the receiver. Parameters can be numbers, enums or plain pointers to
 named Objective-C classes. Results can be numbers, enums, object pointers or void.
@@ -46,13 +52,16 @@ the parameter. A method can move it into a C++ instance variable. A block
 can also capture an SDK `std::function<void()>` directly.
 
 An ordinary C++ `try` block in this mode can catch exceptions from a Clang
-peer with `catch (const std::exception&)` and `catch (...)`. These handlers
-can surround an Objective-C `@try`. Typed Objective-C handlers leave C++
-exceptions for the enclosing scope. A catch-all can catch either.
+peer with `catch (std::exception&)`, `catch (const std::exception&)` and
+`catch (...)`. These handlers can surround an Objective-C `@try`.
+Typed Objective-C handlers leave C++ exceptions for the enclosing scope.
+A catch-all can catch either.
 Use `std::rethrow_if_nested` to inspect a nested exception from the peer.
-Direct C++ throws and rethrows, other C++ catch types and function try
-blocks remain unsupported. The SDK headers still use their exceptions-disabled
-configuration, so calling an empty `std::function` terminates.
+By default the SDK headers use their exceptions-disabled configuration,
+so calling an empty `std::function` terminates. Add `-fexceptions` to enable
+the [native C++ throw subset](macho.md#native-c-exceptions), including direct
+throws of `int` and selected SDK libc++ exceptions. C++ rethrows, other
+C++ catch types and function try blocks remain unsupported.
 
 Passing a C++ record with
 strong ARC fields by value across this boundary is unsupported. A message
@@ -65,6 +74,8 @@ escaping blocks, C++ symbols and virtual destruction against a Clang peer
 on Apple silicon macOS.
 `bash tests/objc-mixed-exceptions.sh HYPERCC` checks mixed handlers, ARC
 and stack cleanup against a Clang peer at both optimization levels.
+`bash tests/itanium-boundaries.sh HYPERCC` also tests explicit
+`-fexceptions` with C++ and Objective-C++ peers.
 
 ## Objective-C language and runtime
 

@@ -19,10 +19,34 @@ QEMU_AARCH64=/path/to/qemu-aarch64 bash tests/itanium.sh build/hypercc-a64-andro
 
 Use non-template free functions, methods, constructors and destructors. Pass
 scalar values, pointers and references. Integers of 32 or 64 bits and
-pointers may spill to the stack. Keep exceptions on one side of every call,
-including callbacks. Native objects have no unwind information, so an
-exception that reaches one terminates the process. That includes a failed
-allocation and `typeid` of a null pointer.
+pointers may spill to the stack. On Android arm64 keep exceptions on one
+side of every call, including callbacks, allocation failures and `typeid`
+of a null pointer. The native unwind support below requires x86-64 ELF.
+
+### Native x86-64 frames and exceptions
+
+`--abi=itanium -c` emits synchronous `.eh_frame` records by default on
+x86-64. A peer exception can unwind through supported frames. The compiler
+emits cleanup for local objects, partial construction and failed local
+static initialization. An exception escaping `noexcept` calls the host's
+terminate handler. Potentially throwing cleanups are rejected.
+
+Add `-fexceptions` to throw supported fundamental arithmetic values such as
+`int`. Catch them in the platform C++ peer. Native ELF catch handlers,
+rethrows and arbitrary class throws are unsupported. With `-fno-exceptions`,
+request `-funwind-tables` explicitly for stack walks. That combination
+omits C++ exception cleanup. Do not let exceptions cross those calls.
+`-fexceptions` conflicts with `-fno-unwind-tables`.
+
+For Android x86-64 C objects, pass `-funwind-tables` explicitly. Native C
+rejects `-fexceptions`. Both C and C++ accept `-fstack-protector`,
+`-fstack-protector-strong` and `-fno-stack-protector`. Regular protection
+covers surviving local allocations of at least eight bytes. Strong covers
+smaller allocations too. The guard comes from thread-local storage and
+Bionic supplies `__stack_chk_fail`. Native ELF support for
+`-fstack-protector-all` is limited to Android x86-64 relocatable objects.
+Android arm64 rejects requests for stack protection or unwind tables.
+Native objects reject `-fasynchronous-unwind-tables`.
 
 ### Classes, ownership and type information
 
@@ -73,12 +97,15 @@ side and is not checked.
 
 The environment, `errno`, `exit`, `atexit` and `rand` belong to the host.
 Shared state always synchronizes. Paths that print through hypercc's own
-stdio and local statics with a dynamic initializer are rejected.
+stdio are rejected. Keep dynamically initialized local statics out of
+interfaces that lack native cleanup support.
 
-Variables stay private. Mutable inline variables, inline static members and
-statics in inline functions or templates are rejected when used, since each
-side would update its own copy. External data, aggregates by value, variadic
-functions, user TLS and unwinding are outside this experimental subset.
+Variables normally stay private. Explicit visibility on external definitions
+or `-fvisibility=hidden` can expose native data symbols. Mutable inline
+variables, inline static members and statics in inline functions or
+templates are rejected when used, since each
+side would update its own copy. Avoid user TLS and general aggregate or
+variadic interfaces outside the supported cases below.
 
 ### Additional x86-64 Android layout support
 
@@ -88,9 +115,16 @@ This opts into libc++ layout for strings, packed boolean vectors and
 shared ownership. The default configuration stays unchanged. This mode
 also handles a subset of small trivial records passed by value, including
 mixed floating and integer fields, and direct outgoing variadic calls.
-Use `-fno-exceptions` on the hypercc side. Keep exceptions within one
-compiler and avoid passing objects through erased pointers, where type and
+With `-fexceptions`, direct throws of selected NDK libc++ exceptions such
+as `std::logic_error`, `std::length_error` and `std::bad_alloc` use the host
+runtime. Avoid passing objects through erased pointers, where type and
 layout checks cannot protect the caller.
+
+For native x86-64 variadic C++ definitions use `--require-sysv-va-list`
+with `--abi=itanium -c`. Keep fixed arguments in registers and leave one
+integer register free. Test both direct calls and callbacks against the
+platform compiler. Constant member-function template arguments are
+supported. Runtime member-function pointers remain unsupported.
 
 Run these checks on x86-64 Linux. The Yoga test takes an optional second
 argument pointing at the ReactCommon/yoga directory. Otherwise it downloads
@@ -99,6 +133,8 @@ the pinned React Native sources.
 ```bash
 bash tests/libcxx-abi.sh build/hypercc-x64-android
 bash tests/itanium-yoga.sh build/hypercc-x64-android
+bash tests/itanium-boundaries.sh build/hypercc-x64-android
+bash tests/native-frames.sh build/hypercc-x64-android android
 ```
 
 ## Android shared libraries
@@ -196,8 +232,23 @@ Use `--android-c-runtime --android-object` for C modules needing the host
 heap, Bionic errno, file I/O and private runtime TLS. Link with the NDK
 Clang driver to supply compiler-rt. The Linux frontend still supplies
 its own headers, types and constants. This is a tested subset of the
-LP64 interfaces. User TLS, instrumentation and process startup remain
-unsupported.
+LP64 interfaces. User TLS, debug information, sanitizers and process startup
+remain unsupported.
+
+Add `--export-all-c` to export the external functions and data defined by
+one C source, including native callback addresses. Leave out `--export`
+and `export_name`. The driver accepts default and hidden visibility and
+rejects weak function overrides, weak data imports and custom sections.
+On x86-64, user variadic entries accept native integer and floating-point
+arguments under the SysV ABI. Keep fixed arguments in registers and leave
+one integer register free. The private runtime restrictions below still
+apply to bundled wrappers.
+
+```bash
+build/hypercc-x64-android --android-object --android-c-runtime --export-all-c \
+  -fstack-protector-strong -funwind-tables -O3 module.c -o module.o
+bash tests/export-all-c.sh android-x64 build/hypercc-x64-android
+```
 
 Pass null attributes to `pthread_create`. The bundled `pthread_attr_t`
 has a different layout from Bionic's. The wrapper returns `EINVAL` for
@@ -223,8 +274,9 @@ loader callbacks while extension loading still fails. Use
 dynamic extensions.
 
 The bundled open, fcntl and mremap wrappers use the Linux kernel ABI.
-Fixed callbacks use native addresses. Variadic functions use a private packed
-argument list, but their addresses are native entries. Native code can call
+Fixed callbacks use native addresses. In the default named-export mode,
+variadic functions use a private packed argument list, but their addresses
+are native entries. Native code can call
 one from an erased table, or replace it with a fixed or variadic function of
 its own. The arguments must be integers or pointers when native code calls in.
 An entry traps if its function reads any other type with `va_arg` or passes its

@@ -301,6 +301,19 @@ static void finish_tokens(
                     }
                 }
                 StringView p = out.strings[toks[r + 2].str];
+                // Native mode is selected after preprocessing. Retain the
+                // location for both #pragma and macro-expanded _Pragma.
+                StringView directive = p;
+                auto trim = [&] {
+                    while (!directive.empty() && (directive.front() == ' ' || directive.front() == '\t')) directive.remove_prefix(1);
+                };
+                trim();
+                if (directive.starts_with("GCC ") || directive.starts_with("GCC\t")) {
+                    directive.remove_prefix(3);
+                    trim();
+                    if (directive.starts_with("visibility") && !out.visibility_pragma.line)
+                        out.visibility_pragma = toks[r].loc();
+                }
                 if (check_bad && (p.starts_with("GCC diagnostic") || p.starts_with("clang diagnostic")))
                     diag_pragma(toks[r].loc(), p, read_rank(r));
                 if (p.starts_with("GCC ")) p.remove_prefix(4);
@@ -335,7 +348,7 @@ static void finish_tokens(
         }
         // A version such as 10.13.4 is a token of availability attributes and
         // @available only. Every other parser rejects it.
-        if (StringView v(out.strings[at.str]); lex_options.objc && v.find_first_not_of("0123456789._") == StringView::npos
+        if (StringView v(out.strings[at.str]); (lex_options.objc || lex_options.apple_os) && v.find_first_not_of("0123456789._") == StringView::npos
                 && (std::ranges::count(v, '.') == 2 || v.find('_') != StringView::npos)) {
             put(at);
             continue;
@@ -915,7 +928,8 @@ void lex(StringView src, LexResult& out, bool lazy_bodies,
     if (!out.plugin_uses.empty()) prepend_support(out, raw);
     TokenSpan in =
         store.empty() ? TokenSpan(raw) : TokenSpan(reinterpret_cast<const Token*>(store.data()), store.size());
-    bool has_directives = !out.includes.empty() || lex_options.unit_langs;
+    // -E -dM needs the preprocessor's final macro table even for an empty file.
+    bool has_directives = out.preprocessed || !out.includes.empty() || lex_options.unit_langs;
     static const u32 sym_line = static_name("__LINE__");
     for (usize k = 0; k < in.size() && !has_directives; ++k) {
         const Token& t = in[k];

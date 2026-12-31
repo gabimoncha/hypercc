@@ -100,7 +100,9 @@ struct FuncCode {
     Vec<CallFix> calls;
     Vec<Pair<u32, u32>> code_words;
     RegMask clobbers = 0;
+    Function* stack_fail = nullptr;
     bool objc = false;
+    bool compact = false;
     bool tables = false;
     usize pool = SIZE_MAX;
 };
@@ -691,7 +693,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     bool needs_record() const { return !bare_ && (needs_fp_ || lr_temp_ || align_ > 16); }
     bool stack_params() { return frame_facts(), stack_params_ != 0; }
     bool frame_can_move() { return frame_facts(), has_call_ && wrappable(); }
-    bool wrappable() const { return opt_ && !out_.objc && !stack_params_ && !needs_fp_ && !lr_temp_ && !f_.calls_setjmp; }
+    bool wrappable() const { return opt_ && !out_.compact && !stack_params_ && !needs_fp_ && !lr_temp_ && !f_.calls_setjmp; }
     bool reads_frame(const Inst* i) const {
         return any_of(i->ops, [&](const Inst* o) {
             return o->op == Op::Alloca || (o != i && reads_operands(skip_[o->id]) && reads_frame(o));
@@ -2219,7 +2221,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         build_intervals(compute_live_out());
     }
 
-    i32 exception_off_ = 0;
+    i32 exception_off_ = 0, canary_off_ = 0;
     void layout_frame() {
         u64 out_area = 0;
         frame_facts();
@@ -2245,8 +2247,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
         if (pending) fatal("missing Objective-C landing pad in '{}'", codegen_fn);
         record_ = !bare_ && (has_call_ || needs_record());
-        bool compact = record_ && out_.objc;
-        if (compact) out_.unwind.encoding = 0x04000000; // UNWIND_ARM64_MODE_FRAME
+        // A single compact entry describes the whole function. Only a
+        // genuinely stackless leaf can use the zero-size frameless mode.
+        constexpr RegMask callee_saved = (0x3ffull << 19) | (0xffull << (V + 8));
+        if (out_.compact && (out_.stack_fail || n_spills_ || (used_mask_ & callee_saved)))
+            record_ = true;
+        bool compact = record_ && out_.compact;
         if (bare_ && (has_call_ || lr_temp_)) used_mask_ |= RegMask{1} << LR;
         for (bool fp : {false, true}) {
             if (compact) {
@@ -2269,28 +2275,57 @@ class FuncGen : public FuncAlloc<FuncGen> {
         std::ranges::stable_partition(saved_, [](const SavedPair& p) { return p.b != no_pair; });
         for (usize k = 0; k < saved_.size(); ++k) saved_[k].at = compact ? -i32(16 * (k + 1)) : i32(16 * k);
         u64 saved = 16 * saved_.size();
-        out_area = (out_area + 15) & ~u64{15};
+        // The aligned SP anchors both the outgoing arguments and locals.
+        // Preserve the local area's alignment across stack arguments.
+        u64 area_align = compact ? align_ : 16;
+        out_area = (out_area + area_align - 1) & ~(area_align - 1);
         u64 rec = record_ ? 16 : 0;
         u64 base = compact || align_ > 16 ? out_area : out_area + rec + saved, off = 0;
-        for (Inst* i : insts_of(f_)) {
-            if (i->dead || i->op != Op::Alloca) continue;
+        auto place = [&](Inst* i) {
             u64 al = max<u64>(i->align(), 8);
             off = (off + al - 1) & ~(al - 1);
             alloca_off_[i->id] = i64(base + off);
             off += max<u64>(u64(i->imm), 1);
+        };
+        auto spills = [&] {
+            off = (off + slot_ - 1) & ~u64(slot_ - 1);
+            spill_off_ = i64(base + off);
+            off += u64(slot_ * n_spills_);
+        };
+        // Offsets grow up from SP. Keep spills, scalar locals and private
+        // temporaries below arrays, with the guard above the last array.
+        Vec<Inst*> buffers;
+        if (out_.stack_fail) spills();
+        for (Inst* i : insts_of(f_)) {
+            if (i->dead || i->op != Op::Alloca) continue;
+            if (out_.stack_fail && (i->stack_array || i->imm > 8)) buffers.push_back(i);
+            else place(i);
         }
-        off = (off + slot_ - 1) & ~u64(slot_ - 1);
-        spill_off_ = i64(base + off);
-        u64 locals = (off + u64(slot_ * n_spills_) + 15) & ~u64{15};
+        if (out_.stack_fail) {
+            std::stable_partition(buffers.begin(), buffers.end(), [](const Inst* i) { return !i->stack_array; });
+            for (Inst* i : buffers) place(i);
+            off = ((off + 7) & ~u64{7}) + 8; // aligned guard immediately after locals
+        } else spills();
+        u64 locals = (off + 15) & ~u64{15};
+        // A frameless entry has 12 bits of stack size in 16-byte units.
+        // No saves or record precede the locals in this case, so switching
+        // to an FP-relative record leaves every SP-relative offset intact.
+        if (out_.compact && !record_ && locals > 0xfff0) record_ = compact = true;
         if (locals >= u64{1} << 31) fatal("stack frame of '{}' exceeds 2 GiB", codegen_fn);
         upper_ = rec + saved + (align_ > 16 ? 0 : locals);
         lower_ = out_area + (align_ > 16 ? locals + align_ : 0);
         if (compact) {
+            out_.unwind.encoding |= 0x04000000; // UNWIND_ARM64_MODE_FRAME
             upper_ = 16;
             lower_ = out_area + locals + saved + (align_ > 16 ? align_ : 0);
             if (exception_off_) lower_ += 16, exception_off_ -= i32(saved);
         }
         frame_ = record_ || locals > 0 || saved > 0 || out_area > 0;
+        if (out_.stack_fail) canary_off_ = -i32(saved + locals - off) - (exception_off_ ? 16 : 0) - 8;
+        if (out_.compact && !record_) {
+            if (saved || upper_ + lower_ > 0xfff0) fatal("unrepresentable compact leaf frame in '{}'", codegen_fn);
+            out_.unwind.encoding = 0x02000000 | (u32(upper_ + lower_) << 8);
+        }
     }
     void sp_down(u64 n) {
         if (u64 pages = n >> 12; n > 4096) {
@@ -2325,6 +2360,14 @@ class FuncGen : public FuncAlloc<FuncGen> {
         return !lower_ && !saved_.empty() && upper_ <= (saved_[0].b != no_pair ? 504 : 255);
     }
     bool saves_near_sp() const { return lower_ + 16 * saved_.size() <= 504; }
+    void load_guard() {
+        // adrp / ldr through Darwin's GOT, then dereference the guard.
+        out_.data.push_back({u32(a_.pos()), 0, 0, false, RelocKind::A64GuardPage});
+        a_.ins(0x90000000u | S1);
+        out_.data.push_back({u32(a_.pos()), 0, 0, false, RelocKind::A64GuardLoad});
+        a_.ins(ldst_uimm(3, 1, false, S1, S1, 0));
+        a_.ins(ldst_uimm(3, 1, false, S1, S1, 0));
+    }
     void prologue() {
         if (!frame_) return;
         if (!record_) {
@@ -2349,9 +2392,13 @@ class FuncGen : public FuncAlloc<FuncGen> {
             a_.ins(ldstp(false, false, 3, FP, LR, SP, -16));
         }
         a_.ins(mov_sp(FP, SP));
-        if (!out_.objc) save_regs(false, FP, 16);
+        if (!out_.compact) save_regs(false, FP, 16);
         sp_down(lower_);
-        if (out_.objc) save_regs(false, FP, 0);
+        if (out_.compact) save_regs(false, FP, 0);
+        if (out_.stack_fail) {
+            load_guard();
+            a_.ins(ldst_unscaled(3, 0, false, S1, FP, canary_off_));
+        }
         if (align_ > 16) {
             a_.ins(mov_sp(S1, SP));
             a_.ins(logic_imm(Logic::And, 1, S1, S1, u32(bitmask_imm(~(u64{align_} - 1), 1))));
@@ -2374,9 +2421,18 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 add_off(SP, SP, upper_);
             }
         } else if (framed_) {
-            if (out_.objc) save_regs(true, FP, 0);
+            if (out_.stack_fail) {
+                load_guard();
+                a_.ins(ldst_unscaled(3, 1, false, S2, FP, canary_off_));
+                a_.ins(cmp_reg(1, S1, S2));
+                a_.ins(b_cond(EQ, 12));
+                out_.calls.push_back({u32(a_.pos()), out_.stack_fail});
+                a_.ins(bl(0));
+                a_.ins(brk0());
+            }
+            if (out_.compact) save_regs(true, FP, 0);
             if (lower_) a_.ins(mov_sp(SP, FP));
-            if (!out_.objc) save_regs(true, FP, 16);
+            if (!out_.compact) save_regs(true, FP, 16);
             if (upper_ <= 504) {
                 a_.ins(ldstp(true, false, 1, FP, LR, SP, i32(upper_)));
             } else {
@@ -5366,6 +5422,7 @@ void emit_memset(A64Asm& a) {
 
 // Moves values between the Apple arm64 register banks and memory.
 void emit_native_thunk(const Module::Thunk& t, FuncCode& out) {
+    out.unwind.encoding = 0x02000000;
     A64Asm& a = out.a;
     const NativeThunk& h = t.how;
     const u32 reg = h.reg, frame = 80, home = 16, buffer = 24;
@@ -5590,7 +5647,15 @@ void generate(Function* f, const Module& m, FuncCode& out, bool optimized, bool 
     codegen_fn = f->name.c_str();
     if (auto at = text_after.find(f); at != text_after.end()) code_after = at->second;
     else code_after = adr_reach;
-    if (emit_handwritten(f, m, out)) return;
+    if (emit_handwritten(f, m, out)) {
+        if (out.compact) {
+            if (f->name != "memcpy" && f->name != "memmove" && f->name != "memset" && f->name != "__ftl_fnptr_raw")
+                fatal("unsupported handwritten compact frame in '{}'", codegen_fn);
+            out.unwind.encoding = 0x02000000;
+        }
+        return;
+    }
+    if (out.compact && f->naked_asm) fatal("unsupported naked compact frame in '{}'", codegen_fn);
     if (f->naked_asm)
         for (const Inst* i : insts_of(*f))
             if (is_asm(i, AsmOp::NakedBlob)) {
@@ -5829,6 +5894,8 @@ static RegMask clobbers(const IR::Function& f, const FuncCode& c) {
 void Executable::take(IR::Function& f) {
     auto* code = new FuncCode;
     code->objc = opts_.objc;
+    if (native_canary(f, opts_.stack_protector)) code->stack_fail = opts_.stack_chk_fail;
+    code->compact = opts_.unwind_tables || code->stack_fail;
     f.code = code;
     generate(&f, *m_, *code, opts_.optimize, target_os_macos || opts_.debug || opts_.frame_pointer);
     code->clobbers = bottom_up ? clobbers(f, *code) : all_clobbers;
@@ -5912,7 +5979,8 @@ void Executable::write(const char* path) {
                 if (u32 n = split_loops(fc.a.code, start + to); n < least) least = n, base = to;
         while (text.size() * 4 < base) text.push_back(nop());
         m.funcs[k]->text_pos = i64(base);
-        if (opts_.objc && fc.unwind.encoding) {
+        if (opts_.unwind_tables) {
+            if (!fc.unwind.encoding) fatal("missing compact unwind for '{}'", m.funcs[k]->name);
             fc.unwind.func = m.funcs[k];
             fc.unwind.size = u32(fc.a.pos());
             link.objc_unwind.push_back(std::move(fc.unwind));
@@ -5924,6 +5992,7 @@ void Executable::write(const char* path) {
     }
     for (const auto& [address, f] : m.callbacks) {
         address->text_pos = i64(text.size() * 4);
+        if (opts_.unwind_tables) link.objc_unwind.push_back({address, 12, 0x02000000, {}});
         for (u32 w : {0x10000040u, 0xD65F03C0u}) text.push_back(w);
         link.relocs.push_back({u32(text.size() * 4), RelocKind::A64Call26, false, -1, 0, f});
         text.push_back(b(0));
@@ -5962,7 +6031,7 @@ void Executable::write(const char* path) {
 #if defined(FTL_OS_MACOS)
     if (opts_.objc) return write_objc_object(path, link, m, opts_.macho_object, opts_.macho_min);
     if (opts_.macho_object != MachOPlatform::None)
-        return write_macho_object(path, link, m, opts_.macho_object, opts_.macho_closed);
+        return write_macho_object(path, link, m, opts_.macho_object, opts_.macho_min, opts_.macho_closed);
 #endif
     write_executable(path, link, m);
 }

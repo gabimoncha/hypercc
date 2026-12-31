@@ -131,7 +131,8 @@ void android_runtime(Module& m, bool defer_flag) {
     auto* error = parse_setup.android_c_runtime ? address_function("__errno") : nullptr;
     // Classify before optimization, while each list still lives in its variable.
     for (const Function* f : m.packed_targets)
-        if (!m.typed_variadics.contains(f) && integer_variadic(*f)) m.integer_variadics.insert(f);
+        if ((!parse_setup.export_all_c || f->is_runtime) && !m.typed_variadics.contains(f) && integer_variadic(*f))
+            m.integer_variadics.insert(f);
     Vec<i32> descriptors(m.globals.size(), -1);
     for (auto* f : m.funcs) {
         if (parse_setup.android_c_runtime && f->is_runtime && thread_records.contains(f->name))
@@ -195,9 +196,10 @@ void android_runtime(Module& m, bool defer_flag) {
 // integer registers directly below the caller's stack arguments, so that both
 // form one packed list. Module calls skip it, to the branch at packed_entry.
 constexpr usize packed_entry = 64;
-void variadic_entry(String& text, const Function& f, bool integers) {
+void variadic_entry(String& text, const Function& f, bool integers, LinkImage& img) {
     text.resize((text.size() + 15) & ~usize{15}, target_is_x64 ? '\xcc' : '\0');
     usize start = text.size();
+    FuncDebug frame;
     u32 gp = 0, fp = 0;
     for (Ty t : f.params) ++(t == Ty::F32 || t == Ty::F64 ? fp : gp);
     --gp; // the list itself
@@ -225,6 +227,13 @@ void variadic_entry(String& text, const Function& f, bool integers) {
         x64({regs[gp] >= 8 ? 0x49 : 0x48, 0x89, 0xe0 | (regs[gp] & 7)}); // mov %rsp, reg
         if (saved % 2 == 0) x64({0x50});                                 // align
         x64({0x41, 0x53});                                               // push %r11
+        // Only the call can unwind. The caller's return address moved
+        // below the packed arguments and alignment word, to (%rsp).
+        if (img.unwind_tables) {
+            i32 depth = 8 * (saved + (saved % 2 == 0) + 1);
+            frame.saves.push_back({16, i16(-depth)}); // DWARF RIP
+            frame.cfi.push_back({u32(text.size()), depth, 7, 1}); // CFA = rsp + depth
+        }
         near(0xe8);
         x64({0x41, 0x5b});                                               // pop %r11
         x64({0x48, 0x83, 0xc4, 8 * (saved + (saved % 2 == 0))});         // add, %rsp
@@ -243,8 +252,83 @@ void variadic_entry(String& text, const Function& f, bool integers) {
     }
     if (text.size() - start > packed_entry) fatal("internal: Android variadic entry is too large");
     text.resize(start + packed_entry, target_is_x64 ? '\xcc' : '\0');
+    if (img.unwind_tables && integers) frame.cfi.push_back({u32(text.size()), 8, 7, 0});
     if (target_is_x64) near(0xe9);
     else branch(0x14000000);
+    if (img.unwind_tables) {
+        frame.start = u32(start), frame.end = u32(text.size()), frame.has_cfi = true;
+        img.funcs.push_back(std::move(frame));
+    }
+}
+
+// The native entry saves both register banks and builds the platform va_list.
+// Private callers still jump to +packed_entry with a pointer to eight-byte
+// slots. The low bit on the hidden argument distinguishes the two forms.
+static i64 native_variadic_entry(String& text, const Function& f, LinkImage& img) {
+    u32 gp = 0, fp = 0;
+    for (Ty t : f.params) ++(t == Ty::F32 || t == Ty::F64 ? fp : gp);
+    if (!gp || --gp >= target_int_arg_regs || fp > target_fp_arg_regs)
+        fatal("native variadic entry needs a free integer register and no fixed stack arguments for '{}'", f.name);
+    text.resize((text.size() + 15) & ~usize{15}, target_is_x64 ? '\xcc' : '\0');
+    usize start = text.size();
+    auto word = [&](u32 value) { text.append(reinterpret_cast<const char*>(&value), 4); };
+    if (target_is_x64) {
+        auto bytes = [&](std::initializer_list<int> data) { for (int b : data) text += char(b); };
+        auto branch = [&](int op) {
+            bytes({op});
+            word(u32(f.text_pos - i64(text.size()) - 4));
+        };
+        bytes({0xeb, int(packed_entry + 5 - 2)}); // skip the private jump
+        text.resize(start + packed_entry, '\xcc');
+        branch(0xe9);
+        // SysV: offsets at 0 and 4, overflow and register areas at 8 and
+        // 16. The register area starts at 32 and holds 6 GP + 8 XMM slots.
+        constexpr int frame = 216;
+        constexpr int regs[] = {7, 6, 2, 1, 8, 9};
+        FuncDebug d;
+        d.start = u32(start);
+        bytes({0x48, 0x81, 0xec}), word(frame); // sub rsp, frame
+        d.cfi.push_back({u32(text.size()), frame + 8, 7, 0});
+        for (u32 k = gp; k < 6; ++k)
+            bytes({regs[k] >= 8 ? 0x4c : 0x48, 0x89, 0x44 | ((regs[k] & 7) << 3), 0x24, 32 + 8 * int(k)});
+        for (u32 k = fp; k < 8; ++k) {
+            bytes({0x66, 0x0f, 0x7f, 0x84 | (int(k) << 3), 0x24}); // movdqa [rsp+disp32], xmm
+            word(80 + 16 * k);
+        }
+        bytes({0xc7, 0x04, 0x24}), word(8 * gp);
+        bytes({0xc7, 0x44, 0x24, 4}), word(48 + 16 * fp);
+        bytes({0x48, 0x8d, 0x84, 0x24}), word(frame + 8); // lea rax, caller's stack arguments
+        bytes({0x48, 0x89, 0x44, 0x24, 8, 0x48, 0x8d, 0x44, 0x24, 32, 0x48, 0x89, 0x44, 0x24, 16});
+        bytes({regs[gp] >= 8 ? 0x4c : 0x48, 0x8d, 0x44 | ((regs[gp] & 7) << 3), 0x24, 1});
+        branch(0xe8);
+        bytes({0x48, 0x81, 0xc4}), word(frame);
+        d.cfi.push_back({u32(text.size()), 8, 7, 0});
+        bytes({0xc3});
+        if (img.unwind_tables) {
+            d.has_cfi = true, d.end = u32(text.size());
+            img.funcs.push_back(std::move(d));
+        }
+    } else {
+        // AAPCS64: stack, gr_top, vr_top and two signed offsets. Keep x30
+        // at +32, x0..x7 at +48, q0..q7 at +112, caller's stack at +240.
+        auto branch = [&](u32 op) { word(op | (u32((f.text_pos - i64(text.size())) / 4) & 0x3ffffff)); };
+        word(0x14000000 | u32(packed_entry / 4 + 1));
+        text.resize(start + packed_entry, 0);
+        branch(0x14000000);
+        word(0xd10003ff | 240 << 10);
+        word(0xf90013fe);
+        for (u32 k = gp; k < 8; ++k) word(0xf90003e0 | (6 + k) << 10 | k);
+        for (u32 k = fp; k < 8; ++k) word(0x3d8003e0 | (7 + k) << 10 | k);
+        word(0x910003e9 | 240 << 10); // add x9, sp, #240
+        word(0xf90003e9), word(0xf9000be9);
+        word(0x910003e9 | 112 << 10), word(0xf90007e9);
+        word(0x12800009 | ((8 - gp) * 8 - 1) << 5), word(0xb9001be9);
+        word(fp == 8 ? 0x52800009 : 0x12800009 | ((8 - fp) * 16 - 1) << 5), word(0xb9001fe9);
+        word(0x910007e0 | gp); // add x[gp], sp, #1
+        branch(0x94000000);
+        word(0xf94013fe), word(0x910003ff | 240 << 10), word(0xd65f03c0);
+    }
+    return i64(start);
 }
 
 // The dispatcher receives the function pointer as the last integer argument.
@@ -304,7 +388,8 @@ void callback_branch(String& text, const Function& f, bool packed) {
 }
 
 struct AndroidObject {
-    enum { Null, Text, Ro, Relro, Data, TextRel, RelroRel, DataRel, Symbols, Names, Stack, Count };
+    enum { Null, Text, Ro, Relro, Data, TextRel, RelroRel, DataRel, Symbols, Names, Stack, Frames, FrameRel, Exceptions, Count };
+    u32 exception_symbol = 0;
     String bytes[Count];
     Elf64_Shdr sh[Count] = {};
     struct Ref { u32 symbol; i64 offset; };
@@ -320,13 +405,13 @@ struct AndroidObject {
         sh[i].sh_flags = flags;
         sh[i].sh_addralign = align;
     }
-    u32 symbol(u32 n, u8 info, u16 index, u64 value, u64 size = 0) {
-        Elf64_Sym s{n, info, 0, index, value, size};
+    u32 symbol(u32 n, u8 info, u16 index, u64 value, u64 size = 0, bool hidden = false) {
+        Elf64_Sym s{n, info, u8(hidden ? 2 : 0), index, value, size}; // STV_HIDDEN or STV_DEFAULT
         u32 id = u32(bytes[Symbols].size() / sizeof s);
         bytes[Symbols].append(reinterpret_cast<const char*>(&s), sizeof s);
         return id;
     }
-    explicit AndroidObject(u32 align) {
+    explicit AndroidObject(u32 align, bool handlers) {
         name("");
         section(Text, ".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, align);
         section(Ro, ".rodata", SHT_PROGBITS, SHF_ALLOC, 1);
@@ -349,10 +434,97 @@ struct AndroidObject {
         // Keep section symbol IDs equal to section indices.
         for (u16 i : {Text, Ro, Relro, Data}) symbol(0, STT_SECTION, i, 0);
         sh[Symbols].sh_info = Data + 1;
+        if (handlers) {
+            section(Exceptions, ".gcc_except_table", SHT_PROGBITS, SHF_ALLOC, 4);
+            exception_symbol = symbol(0, STT_SECTION, Exceptions, 0);
+            ++sh[Symbols].sh_info;
+        }
     }
     void relocate(int section, u64 at, Ref to, u32 type, i64 delta = 0) {
         Elf64_Rela r{at, ELF64_R_INFO(to.symbol, type), to.offset + delta};
         bytes[section].append(reinterpret_cast<const char*>(&r), sizeof r);
+    }
+    void frames(const LinkImage& img, UnorderedMap<String, u32>& imports) {
+        section(Frames, ".eh_frame", SHT_PROGBITS, SHF_ALLOC, 8);
+        section(FrameRel, ".rela.eh_frame", SHT_RELA, SHF_INFO_LINK, 8);
+        sh[FrameRel].sh_link = Symbols;
+        sh[FrameRel].sh_info = Frames;
+        sh[FrameRel].sh_entsize = sizeof(Elf64_Rela);
+        Vec<Pair<u32, u32>> fixups;
+        ExceptionFrames eh;
+        bytes[Frames] = frame_section(img, 0, &fixups, &eh);
+        Vec<Pair<u32, Ref>> refs;
+        for (auto [at, pc] : fixups) refs.push_back({at, {Text, pc}});
+        if (!eh.tables.empty()) {
+            if (!target_is_x64 || !exception_symbol) fatal("unsupported ELF exception handler");
+            auto external = [&](const char* n) {
+                u32& id = imports[n];
+                if (!id) id = symbol(name(n), ELF64_ST_INFO(STB_GLOBAL, STT_FUNC), SHN_UNDEF, 0);
+                return Ref{id, 0};
+            };
+            // The CIE's indirect personality pointer must remain position
+            // independent in shared libraries. Only the data cell is dynamic.
+            String& cells = bytes[Relro];
+            cells.resize((cells.size() + 7) & ~usize{7}, 0);
+            refs.push_back({eh.personality, {Relro, i64(cells.size())}});
+            relocate(RelroRel, cells.size(), external("__gxx_personality_v0"), R_X86_64_64);
+            put_le<u64>(cells, 0);
+            // SysV lands with the unwind object in rax and the stack aligned
+            // for a call. Begin the catch so a terminate handler can inspect
+            // the active exception. No code ever returns to this frame.
+            String& code = bytes[Text];
+            u32 landing = u32(code.size());
+            if (any_of(eh.tables, [](const auto& t) { return t.second->elf_cleanups.empty(); })) {
+                code.append("\x48\x89\xc7", 3); // mov rdi, rax
+                for (const char* n : {"__cxa_begin_catch", "_ZSt9terminatev"}) {
+                    code += char(0xe8);
+                    relocate(TextRel, code.size(), external(n), R_X86_64_PLT32, -4);
+                    put_le<u32>(code, 0);
+                }
+                code.append("\x0f\x0b", 2);
+            }
+            String& table = bytes[Exceptions];
+            for (const auto& [at, frame] : eh.tables) {
+                refs.push_back({at, {exception_symbol, i64(table.size())}});
+                if (!frame->elf_cleanups.empty()) {
+                    // The personality searches for return PC minus one. Cover
+                    // every gap with an explicit no-action range, including
+                    // calls before guard acquisition and _Unwind_Resume.
+                    String sites;
+                    u32 start = 0, size = frame->end - frame->start;
+                    auto range = [&](u32 end, u32 pad) {
+                        if (end == start) return;
+                        put_uleb(sites, start);
+                        put_uleb(sites, end - start);
+                        put_uleb(sites, pad);
+                        put_uleb(sites, 0); // cleanup only
+                        start = end;
+                    };
+                    for (auto [pc, pad] : frame->elf_cleanups) {
+                        if (pc <= start || pc > size || !pad || pad >= size)
+                            fatal("invalid ELF cleanup call site");
+                        range(pc - 1, 0);
+                        range(pc, pad);
+                    }
+                    range(size, 0);
+                    table.append("\xff\xff\x01", 3); // no LPStart or types, uleb128 sites
+                    put_uleb(table, sites.size());
+                    table += sites;
+                    continue;
+                }
+                // LPStart defaults to the FDE start. TType is 21 bytes from
+                // the end of its offset. One udata4 call-site record spans
+                // the function and selects the sole catch-all action.
+                table.append("\xff\x9b\x15\x03\x0d", 5);
+                put_le<u32>(table, 0);
+                put_le<u32>(table, frame->end - frame->start);
+                put_le<u32>(table, landing - frame->start);
+                table.append("\x01\x01\x00", 3);
+                put_le<u32>(table, 0);
+            }
+        }
+        sort(refs, [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (auto [at, to] : refs) relocate(FrameRel, at, to, R_X86_64_PC32);
     }
     void write(const char* path) {
         Elf64_Ehdr h{};
@@ -364,11 +536,11 @@ struct AndroidObject {
         h.e_machine = arch_info.elf_machine;
         h.e_ehsize = sizeof h;
         h.e_shentsize = sizeof(Elf64_Shdr);
-        h.e_shnum = Count;
+        h.e_shnum = bytes[Frames].empty() ? Frames : exception_symbol ? Count : Exceptions;
         h.e_shstrndx = Names;
         String out(sizeof h, 0);
         auto pad = [&](u64 a) { out.resize((out.size() + a - 1) & ~(a - 1)); };
-        for (int i = 1; i < Count; ++i) {
+        for (int i = 1; i < h.e_shnum; ++i) {
             pad(sh[i].sh_addralign);
             sh[i].sh_offset = out.size();
             sh[i].sh_size = bytes[i].size();
@@ -376,7 +548,7 @@ struct AndroidObject {
         }
         pad(8);
         h.e_shoff = out.size();
-        out.append(reinterpret_cast<const char*>(sh), sizeof sh);
+        out.append(reinterpret_cast<const char*>(sh), sizeof(Elf64_Shdr) * h.e_shnum);
         std::memcpy(out.data(), &h, sizeof h);
         write_output_file(path, {out}, false);
     }
@@ -386,23 +558,39 @@ struct AndroidObject {
 
 static void write_android_object(const char* path, LinkImage& img, IR::Module& m) {
     using O = AndroidObject;
-    O o(img.code_align);
+    bool handlers = any_of(img.funcs, [](const FuncDebug& d) {
+        return (d.func && d.func->elf_terminate) || !d.elf_cleanups.empty();
+    });
+    if (handlers && !img.unwind_tables) fatal("ELF exception handlers require unwind tables");
+    O o(img.code_align, handlers);
     o.bytes[O::Text].assign(reinterpret_cast<const char*>(img.code), img.code_size);
-    if (!parse_setup.itanium && m.host_exports.empty()) fatal("Android requires at least one --export=<function>");
+    if (!parse_setup.itanium && !parse_setup.export_all_c && m.host_exports.empty()) fatal("Android requires at least one --export=<function>");
     StringSet names;
     UnorderedMap<const Function*, O::Ref> targets;
+    UnorderedMap<const Function*, O::Ref> entries;
+    auto native_entry = [&](const Function* f) {
+        auto [it, fresh] = entries.try_emplace(f);
+        if (fresh) it->second = {O::Text, native_variadic_entry(o.bytes[O::Text], *f, img)};
+        return it->second;
+    };
     for (auto& [f, name] : m.host_exports) {
         if (f->text_pos < 0 || name.empty() || !names.insert(name).second)
             fatal("invalid ELF export '{}'", name);
         bool weak = parse_setup.itanium && (f->declared_inline || f->in_class);
-        u32 id = o.symbol(o.name(name), ELF64_ST_INFO(weak ? STB_WEAK : STB_GLOBAL, STT_FUNC), O::Text, f->text_pos);
-        if (parse_setup.itanium) targets.try_emplace(f, O::Ref{id, 0});
+        bool variadic = (parse_setup.export_all_c || parse_setup.sysv_variadic_entries) && m.packed_targets.contains(f);
+        i64 at = variadic ? native_entry(f).offset : f->text_pos;
+        u32 id = o.symbol(o.name(name), ELF64_ST_INFO(weak ? STB_WEAK : STB_GLOBAL, STT_FUNC), O::Text, at,
+                          0, m.hidden_symbols.contains(name));
+        // The public entry expects SysV registers. A call from this object
+        // already has the packed tail and must go straight to the body.
+        if (parse_setup.itanium && !variadic) targets.try_emplace(f, O::Ref{id, 0});
     }
     UnorderedMap<String, u32> imports;
     auto function = [&](const Function* f) -> O::Ref {
         auto [it, fresh] = targets.try_emplace(f);
         if (!fresh) return it->second;
         if (f->text_pos >= 0) return it->second = {O::Text, f->text_pos};
+        usize start = o.bytes[O::Text].size();
         if (auto slot = m.itanium_slots.find(f); slot != m.itanium_slots.end()) {
             // The object is the first integer argument. Load its vtable pointer
             // and tail jump, preserving all argument and result registers.
@@ -425,18 +613,25 @@ static void write_android_object(const char* path, LinkImage& img, IR::Module& m
             auto imp = m.host_imports.find(f);
             if (imp == m.host_imports.end()) fatal("unresolved Android function '{}'", f->name);
             auto& id = imports[imp->second.second];
-            if (!id) id = o.symbol(o.name(imp->second.second), ELF64_ST_INFO(STB_GLOBAL, STT_FUNC), SHN_UNDEF, 0);
+            if (!id) id = o.symbol(o.name(imp->second.second), ELF64_ST_INFO(STB_GLOBAL, STT_FUNC), SHN_UNDEF, 0,
+                                   0, m.hidden_symbols.contains(imp->second.second));
             it->second = {id, 0};
+        }
+        // Virtual and callback dispatchers only tail-jump.
+        if (img.unwind_tables && o.bytes[O::Text].size() != start) {
+            FuncDebug d;
+            d.start = u32(start), d.end = u32(o.bytes[O::Text].size()), d.has_cfi = true;
+            img.funcs.push_back(std::move(d));
         }
         return it->second;
     };
-    UnorderedMap<const Function*, O::Ref> entries;
     auto address = [&](const Function* f) -> O::Ref {
         if (!m.packed_targets.contains(f) || f->text_pos < 0) return function(f);
+        if ((parse_setup.export_all_c || parse_setup.sysv_variadic_entries) && !f->is_runtime) return native_entry(f);
         auto [it, fresh] = entries.try_emplace(f);
         if (fresh) {
             String& text = o.bytes[O::Text];
-            variadic_entry(text, *f, m.integer_variadics.contains(f));
+            variadic_entry(text, *f, m.integer_variadics.contains(f), img);
             it->second = {O::Text, i64(text.size() - packed_entry - (target_is_x64 ? 5 : 4))};
         }
         return it->second;
@@ -454,8 +649,9 @@ static void write_android_object(const char* path, LinkImage& img, IR::Module& m
     for (usize i = 0; i < live.size(); ++i) if (live[i]) {
         auto& g = m.globals[i];
         if (g.tls) fatal("native ELF TLS is unsupported: '{}'", g.name);
+        const String& symbol = g.symbol.empty() ? g.name : g.symbol;
         if (g.linkage == ElfUndefined) {
-            vars[i] = {o.symbol(o.name(g.name), ELF64_ST_INFO(STB_GLOBAL, STT_NOTYPE), SHN_UNDEF, 0), 0};
+            vars[i] = {o.symbol(o.name(symbol), ELF64_ST_INFO(STB_GLOBAL, STT_NOTYPE), SHN_UNDEF, 0, 0, g.place.hidden), 0};
             continue;
         }
         u32 part = !g.readonly ? O::Data : g.relocs.empty() ? O::Ro : O::Relro;
@@ -464,11 +660,19 @@ static void write_android_object(const char* path, LinkImage& img, IR::Module& m
         o.sh[part].sh_addralign = max<u64>(o.sh[part].sh_addralign, align);
         b.resize((b.size() + align - 1) & ~(align - 1));
         vars[i] = places[i] = {part, i64(b.size())};
+        if (g.linkage && parse_setup.export_all_c && (symbol.empty() || !names.insert(symbol).second))
+            fatal("invalid ELF export '{}'", symbol);
         if (g.linkage)
-            vars[i] = {o.symbol(o.name(g.name), ELF64_ST_INFO(g.linkage == ElfWeak ? STB_WEAK : STB_GLOBAL, STT_OBJECT),
-                                u16(part), b.size(), g.size), 0};
+            vars[i] = {o.symbol(o.name(symbol), ELF64_ST_INFO(g.linkage == ElfWeak ? STB_WEAK : STB_GLOBAL, STT_OBJECT),
+                                u16(part), b.size(), g.size, g.place.hidden || m.hidden_symbols.contains(symbol)), 0};
         if (!g.zero && !g.data.empty()) b.append(reinterpret_cast<const char*>(g.data.data()), g.data.size());
         b.resize(usize(places[i].offset) + g.size);
+    }
+    for (const auto& [i, h] : m.c_data) {
+        String symbol(interner().name(h.symbol));
+        if (symbol.empty() || !names.insert(symbol).second) fatal("invalid ELF export '{}'", symbol);
+        o.symbol(o.name(symbol), ELF64_ST_INFO(h.weak ? STB_WEAK : STB_GLOBAL, STT_OBJECT),
+                 u16(places[i].symbol), places[i].offset, m.globals[i].size, h.hidden);
     }
     for (usize i = 0; i < live.size(); ++i) if (live[i]) {
         for (auto& r : m.globals[i].relocs) {
@@ -515,6 +719,7 @@ static void write_android_object(const char* path, LinkImage& img, IR::Module& m
             default: fatal("unsupported Android relocation {}", int(r.kind));
         }
     }
+    if (img.unwind_tables) o.frames(img, imports);
     o.write(path);
 }
 

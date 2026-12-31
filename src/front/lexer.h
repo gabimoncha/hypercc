@@ -204,6 +204,8 @@ inline usize bracket_open(const Token* t, usize k, usize lo = 0) {
     return open_scan(t, k, lo);
 }
 
+enum class NativeVisibility : u16 { Inherit, Default, Hidden };
+
 struct LexResult {
     Vec<Token> tokens;
     Vec<String> strings;
@@ -218,6 +220,7 @@ struct LexResult {
         u16 fn = 0;
         bool cls = false;
         bool weak_import = false;
+        NativeVisibility visibility = NativeVisibility::Inherit;
         // ns_returns_retained, ns_returns_not_retained, ns_consumes_self, ns_consumed, objc_returns_inner_pointer.
         bool retained = false, unretained = false;
         bool consumes_self = false, consumed = false, inner_ptr = false;
@@ -238,6 +241,7 @@ struct LexResult {
     UnorderedSet<u32> objc_boxable;
     Vec<String> attr_texts;
     Vec<Pair<u32, String>> pragma_targets;
+    SrcLoc visibility_pragma{};
     struct HostAttr {
         u32 at = 0;
         u32 names[3] = {};
@@ -364,6 +368,7 @@ struct LexOptions {
     bool strict_std = false;
     bool optimize = false;
     bool optimize_size = false;
+    int cxx_year = 2023; // Standalone source units share the default C++ macro table.
     bool cxx26 = false;
     bool hardened = false;
     bool spellings = false;

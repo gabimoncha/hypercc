@@ -531,6 +531,10 @@ DeclSpec Parser::decl_spec() {
         const Token& t = peek(k);
         if (!cxx() || t.kind != Tok::Ident || name_class(t.sym) & NameSpec || peek(k + 1).kind == Tok::ColonColon)
             return false;
+        // The general declaration path substitutes the platform array
+        // typedef. Do not recover the bundled char* through this fast path.
+        if (target_is_x64 && parse_setup.itanium && (interner().name(t.sym) == "va_list"
+            || interner().name(t.sym) == "__builtin_va_list")) return false;
         bool tid = peek(k + 1).kind == Tok::Lt;
         const Entry* e = lookup_here(t.sym);
         if (!e || (tid ? e->kind != EntryKind::Template || !static_cast<TemplateDef*>(e->p)->is_class
@@ -972,6 +976,13 @@ DeclSpec Parser::decl_spec_impl(Type* base, bool is_const) {
                 }
                 if (e && e->kind == EntryKind::Type) {
                     base = static_cast<Type*>(e->p);
+                    if (((target_is_x64 && parse_setup.itanium) || (target_android && parse_setup.export_all_c)) && !in_runtime()
+                        && (n == "va_list" || n == "__builtin_va_list") && base->kind == TypeKind::Ptr && base->base == char_type) {
+                        Type* tag = typedef_named(interner().intern("__va_list_tag"));
+                        if (!tag || !tag->is_struct() || tag->size != (target_is_x64 ? 24 : 32))
+                            fatal(t.loc(), "invalid native va_list layout");
+                        base = array(tag, 1);
+                    }
                     if (!cxx() && e->value == Entry::c_const_typedef) ds.is_const = ds.const_kw = true;
                     next();
                     if (TemplateDef* it = base->is_struct() ? base->sd->tmpl ? base->sd->tmpl : base->sd->spec_of
@@ -1650,6 +1661,8 @@ Type* Parser::struct_spec() {
         sd->name = name;
         sd->ns = cur_ns_;
         sd->outer = nest ? nested_outer_ : nullptr;
+        if (parse_setup.itanium && !anon && !fn_ && !nest && !in_runtime() && !is(Tok::LBrace) && !is(Tok::Colon))
+            itanium_forwards_.insert(sd);
         if (cxx() && fn_ && depth() > 0 && !anon) {
             sd->local_id = ++local_classes_, sd->local_fn = fn_;
             if (u32 n = local_names_[{fn_, name}]++) local_disc_[sd] = n;
@@ -1678,11 +1691,15 @@ Type* Parser::struct_spec() {
         if ((!anon || td_anon) && file_tag && in_main) tu_tag(key, slot, loc);
     }
     Type* st = slot;
+    if (namespace_visibility_ != NativeVisibility::Inherit && !fn_ && !st->sd->outer && !anon
+        && (is(Tok::LBrace) || is(Tok::Colon) || fwd_decl))
+        native_visibility_.try_emplace(st->sd, namespace_visibility_);
     if (view_filter_ && cxx() && !anon && class_body_depth_ > 0 && !st->sd->outer && !fn_ && !in_runtime())
         tu_view_decls_[st].push_back({static_cast<u32>(tu_count_), read_of_line(loc.line)});
     if (!anon && !lx_.attrs.empty()) {
         auto it = std::ranges::lower_bound(lx_.attrs, name_pos, {}, &LexResult::AttrRec::at);
         if (it != lx_.attrs.end() && it->at == name_pos && it->cls) {
+            if (it->visibility != NativeVisibility::Inherit) native_visibility_[st->sd] = it->visibility;
             st->sd->deprecated |= (it->fn & FnAttr::Deprecated) != 0;
             st->sd->nodiscard |= (it->fn & FnAttr::NoDiscard) != 0;
             if (it->msg) class_msg_[st->sd] = &lx_.attr_texts[it->msg - 1];
@@ -6063,6 +6080,10 @@ void Parser::top_level() {
     }
     if (cxx() && ((is(Tok::KwTemplate) && peek(1).kind != Tok::Lt) || (is(Tok::KwExtern) && peek(1).kind == Tok::KwTemplate))) {
         usize k = is(Tok::KwExtern) ? 2 : 1, n = k + 1;
+        // An extern declaration promises a definition in a peer. A definition
+        // here would have to publish weak, coalescible symbols for that peer.
+        if (k == 1 && !in_runtime() && (parse_setup.apple_itanium || parse_setup.itanium))
+            fatal(peek().loc(), "--abi=itanium does not support explicit instantiation definitions");
         if (peek(n).kind == Tok::ColonColon) ++n;
         while (peek(n).kind == Tok::Ident && peek(n + 1).kind == Tok::ColonColon && peek(n + 2).kind == Tok::Ident) n += 2;
         if ((peek(k).kind == Tok::KwClass || peek(k).kind == Tok::KwStruct) && peek(n).kind == Tok::Ident
@@ -6083,7 +6104,6 @@ void Parser::top_level() {
                 bool sv = exchange(explicit_inst_, true);
                 Type* t = type_name();
                 explicit_inst_ = sv;
-                if (parse_setup.apple_itanium && t->is_struct()) native_extern_templates_.erase(t->sd);
                 complete_lazy(t);
                 if (t->is_struct() && t->sd && t->sd->tmpl)
                     for (auto& [sym, g] : t->sd->statics) g->referenced = true;
@@ -6319,6 +6339,7 @@ void Parser::top_level() {
         return;
     }
     if (is(Tok::KwNamespace) || (is(Tok::KwInline) && peek(1).kind == Tok::KwNamespace)) {
+        usize ns_start = pos_;
         bool inl = accept(Tok::KwInline);
         next();
         u32 saved = cur_ns_;
@@ -6395,6 +6416,9 @@ void Parser::top_level() {
             if (!accept(Tok::ColonColon)) break;
             inl = accept(Tok::KwInline);
         }
+        // The attribute applies to this namespace body, not later reopenings.
+        NativeVisibility vis = attrs_in(ns_start, pos_).visibility;
+        Override scope_visibility(namespace_visibility_, vis == NativeVisibility::Inherit ? namespace_visibility_ : vis);
         expect(Tok::LBrace);
         in_user_std_ = in_user_std_ || in_user_std;
         while (!accept(Tok::RBrace)) {
@@ -6674,7 +6698,7 @@ void Parser::top_level() {
             LexResult::AttrRec attrs = in_runtime() || lx_.attrs.empty() ? LexResult::AttrRec{} : attrs_in(ds.from, pos_);
             usize code = global_init_ ? global_init_->body->list().size() : 0;
             note_section(g, ds.from, pos_);
-            if (parse_setup.apple_itanium && !in_runtime() && !cls->sd->tmpl && !ds.is_inline && !ds.is_constexpr && !native_inline_vars_.contains(g))
+            if ((parse_setup.apple_itanium || parse_setup.itanium) && !in_runtime() && !cls->sd->tmpl && !ds.is_inline && !ds.is_constexpr && !native_inline_vars_.contains(g))
                 native_var_defs_.push_back(g);
             static_member_definition(g, dloc);
             if (attrs.init_prio && global_init_)
@@ -6854,6 +6878,14 @@ void Parser::top_level() {
                 }
                 Override host_import(decl_host_import_, imported);
                 f = declare_func(decl_name, ty, dloc, params);
+                if (namespace_visibility_ != NativeVisibility::Inherit && !f->cls)
+                    native_visibility_.try_emplace(f, namespace_visibility_);
+                if (parse_setup.export_all_c && !in_runtime() && !decl_internal_) {
+                    if (a.visibility != NativeVisibility::Inherit) c_visibility_[decl_name] = a.visibility;
+                    if ((a.fn & FnAttr::Weak) || pragma_weak(decl_name))
+                        fatal(dloc, "--export-all-c cannot preserve weak function overrides for '{}'", interner().name(decl_name));
+                    if (a.alias) c_aliases_.push_back({f, decl_name});
+                }
                 if (objc_ready_ && a.weak_import && !decl_internal_ && (!cxx() || user_extern_c_))
                     prog_.weak_imports.insert(objc_symbol(f));
             }
@@ -6908,7 +6940,7 @@ void Parser::top_level() {
             }
             bool fn_try = cxx() && is_ident(S_try) && peek(1).kind == Tok::LBrace;
             if (is(Tok::LBrace) || is(Tok::LazyBody) || fn_try) {
-                if (parse_setup.apple_itanium && !in_runtime()) native_defs_.push_back(f);
+                if ((parse_setup.apple_itanium || parse_setup.export_all_c) && !in_runtime()) native_defs_.push_back(f);
                 if (!cxx() && !in_runtime()) [[unlikely]] {
                     bool gnu_only =
                         ds.is_inline && ds.is_extern && (gnu89_inline || (f->attrs & FnAttr::GnuInline));
@@ -7009,8 +7041,21 @@ void Parser::top_level() {
                                          : ds.is_const && !((spec_cv_ | ty->cv) & Type::cv_volatile))
                         && !declared_extern()));
             const bool internal = decl_internal_;
+            // declare_special consumes variable labels while binding the name.
+            if (parse_setup.export_all_c && !internal && !in_runtime())
+                if (u32 label = asm_label(name, dloc)) c_labels_[name] = label;
             global_var(name, ty, ds, dloc);
             decl_internal_ = false;
+            if (parse_setup.export_all_c && !internal && !in_runtime()) {
+                if (Var* g = global_named(name); g && (!g->own_name || g->name != name)) {
+                    HostVar h;
+                    h.symbol = name;
+                    auto attrs = attrs_in(ds.from, pos_);
+                    if (attrs.visibility != NativeVisibility::Inherit) c_visibility_[name] = attrs.visibility;
+                    h.weak = (attrs.fn & FnAttr::Weak) || pragma_weak(name);
+                    prog_.c_data.push_back({g, h});
+                }
+            }
             if (objc_ready_ && !internal && !in_runtime())
                 if (Var* g = global_named(name)) objc_external_vars_.push_back({g, cxx() && cur_ns_ && !user_extern_c_});
             if (const Entry* e = lookup(name); gcv && cxx() && e && e->kind == EntryKind::Var)
@@ -7244,12 +7289,15 @@ bool Parser::tu_unit_defines_same(u32 name, usize pos) {
 
 bool Parser::weak_definition() const { return var_attrs_ && (var_attrs_->fn & FnAttr::Weak); }
 void Parser::add_section(Var* g, u32 s) {
-    if (!s || g->tls) return;
+    if (!s) return;
     StringView n = interner().name(s - 1);
     if (lex_options.objc && n == "__TEXT,__oslogstring,cstring_literals") {
         prog_.host_vars[g].section = HostSection::OSLogString;
         return;
     }
+    if (native_elf_object() || parse_setup.macho_object)
+        fatal(g->loc, "native objects do not support explicit data sections ('{}')", n);
+    if (g->tls) return;
     for (StringView startup : {".init_array", ".fini_array", ".preinit_array", ".ctors", ".dtors"})
         if (n.starts_with(startup)) fatal_unsupported(g->loc, Unsupported::startup_sections);
     prog_.section_vars.push_back({g, s - 1});
@@ -7597,8 +7645,9 @@ bool Parser::constant_init(Expr* e) {
         case ExprKind::Float:
         case ExprKind::Str: return true;
         case ExprKind::Cast:
-            // Function address slots become ELF relocations in write_const.
-            if (parse_setup.itanium && e->ty->is_ptr()) {
+            // Both native ABIs relocate function slots in write_const.
+            // Keep them visible to the exported-address check as well.
+            if ((parse_setup.itanium || parse_setup.apple_itanium) && e->ty->is_ptr()) {
                 Expr* w = e;
                 while (w->kind == ExprKind::Cast && w->ty->is_ptr()) w = w->a;
                 if (w->kind == ExprKind::Var)
@@ -7877,7 +7926,7 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         g->data().assign(ty->size, 0);
         declare(name, EntryKind::Var, g, 0, loc);
         prog_.globals.push_back(g);
-        if (parse_setup.apple_itanium && cur_ns_ && !user_extern_c_) native_var_ns_[g] = cur_ns_;
+        if ((parse_setup.apple_itanium || parse_setup.itanium) && cur_ns_ && !user_extern_c_) native_var_ns_[g] = cur_ns_;
         return g;
     };
     struct DynamicInit {
@@ -7921,7 +7970,7 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
                               : is(Tok::Assign))) {
         const Entry* prev = own ? nullptr : lookup(name);
         if (!(prev && prev->kind == EntryKind::Var && prev->depth == 0 && (!cxx() || prev->ns == cur_ns_)
-              && !(lex_options.objc && prev->rt && !in_runtime())))
+              && !((lex_options.objc || parse_setup.export_all_c) && prev->rt && !in_runtime())))
             own = false, declare_global();
     }
     usize cfrom = pos_;
@@ -7964,8 +8013,8 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
     if (cxx() && !ds.is_typedef) check_abstract(ty, name, loc);
     const Entry* prev = own ? nullptr : lookup(name);
     if (prev && prev->rt && !in_runtime() && prev->kind == EntryKind::Var
-        // An Objective-C object shares the platform's variables, not the bundled library's.
-        && (lex_options.objc || !same_type(Types::unqual(static_cast<Var*>(prev->p)->ty), Types::unqual(ty))))
+        // A public declaration must not publish the bundled runtime's storage.
+        && (lex_options.objc || parse_setup.export_all_c || !same_type(Types::unqual(static_cast<Var*>(prev->p)->ty), Types::unqual(ty))))
         prev = nullptr;
     Var* g;
     bool fresh = false;
@@ -8001,7 +8050,12 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         fresh = true;
         if (tu_main_lines_ && (!ds.is_extern || init || paren) && !ds.is_inline && !decl_internal_) tu_var_definition(g, loc, !init && !paren);
     }
-    if (parse_setup.apple_itanium && !in_runtime() && (!ds.is_extern || init || paren) && !ds.is_inline && !decl_internal_
+    if (namespace_visibility_ != NativeVisibility::Inherit && !decl_internal_)
+        native_visibility_.try_emplace(g, namespace_visibility_);
+    if (native_apple_abi() && var_attrs_ && var_attrs_->weak_import) native_weak_vars_.insert(g);
+    if (var_attrs_ && var_attrs_->visibility != NativeVisibility::Inherit && !parse_setup.export_all_c)
+        native_visibility_[g] = var_attrs_->visibility;
+    if ((parse_setup.apple_itanium || parse_setup.itanium) && !in_runtime() && (!ds.is_extern || init || paren) && !ds.is_inline && !decl_internal_
         && !ds.is_static && (!decl_const(ty, ds) || ds.is_extern || !fresh))
         native_var_defs_.push_back(g);
     if (g->header_static && g->has_init && (init || paren)) clear_initializer(g);
@@ -8080,7 +8134,13 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         if (!ds.is_constexpr) {
             bool had = g->has_init;
             constinit_dynamic(g, c, loc);
-            if (constant_initialization(g, c)) return;
+            if (constant_initialization(g, c)) {
+                // A reference to a constexpr value can take this path even
+                // for a simple aggregate. Its folded bytes are just as
+                // static as a literal list. Keep relocation storage writable.
+                g->ro_image = g->crelocs().empty() && const_object(ty, ds);
+                return;
+            }
             if (!had && g->has_init) {
                 global_init_->body->list().push_back(expr_stmt(register_static_dtor(g, c, loc), loc));
                 return;
@@ -8107,7 +8167,11 @@ void Parser::global_var_init(u32 name, Type* ty, DeclSpec& ds, SrcLoc loc) {
         Type* et = ty->elem();
         if (based_arr && !ds.is_constexpr && !full_dtor(et)) {
             Override sv(ce_no_ptr_int_, true);
-            if (const_eval_into(g, c, g->data())) return void(g->has_init = true);
+            if (const_eval_into(g, c, g->data())) {
+                g->has_init = true;
+                g->ro_image = g->crelocs().empty() && const_object(ty, ds);
+                return;
+            }
         }
         if (ds.is_constexpr && const_eval_into(g, c, g->data())) {
             g->has_init = true;
@@ -9395,6 +9459,8 @@ Expr* Parser::new_unwind_release(Type* t, Expr* mem, Expr* size, const char* op,
                                  bool nothrow, bool sized_first) {
     mem = cast(mem, ptr(void_type));
     auto fallback = [&] {
+        if (parse_setup.itanium && !nothrow)
+            return itanium_alloc(op, {mem}, t->align > 16 ? int_lit(t->align, ulong_type, loc) : nullptr, loc);
         if (parse_setup.apple_itanium && !in_runtime() && !nothrow && t->align <= 16)
             return native_alloc_call(false, op[15] == '[', {mem}, loc);
         return rt_call("free", {mem}, loc);
@@ -9409,7 +9475,7 @@ Expr* Parser::new_unwind_release(Type* t, Expr* mem, Expr* size, const char* op,
     }
     Vec<Func*> cands;
     dealloc_cands(t, global, op, cands);
-    if (cands.empty() && op[15] == '[' && !parse_setup.apple_itanium)
+    if (cands.empty() && op[15] == '[' && !parse_setup.apple_itanium && !parse_setup.itanium)
         sized_first = false, dealloc_cands(t, true, "operator delete", cands);
     if (nothrow) {
         for (Func* f : cands) {
@@ -9436,7 +9502,11 @@ Expr* Parser::new_unwind_release(Type* t, Expr* mem, Expr* size, const char* op,
         if (n == 2 && !sized && same_type(f->ty->params.back(), ulong_type)) sized = f;
         sized_first &= !f->cls;
     }
-    if (unsized && !(sized_first && sized)) return call_func(unsized, {mem}, loc);
+    // Darwin libc++ declares both overloads in C++14 and newer. A failed
+    // global new still selects the unsized delete under Apple Clang's
+    // default ABI, independent of which SDK declarations are visible.
+    if (unsized && (parse_setup.apple_itanium || !(sized_first && sized)))
+        return call_func(unsized, {mem}, loc);
     return sized ? call_func(sized, {mem, cast(size, ulong_type)}, loc) : nullptr;
 }
 

@@ -530,8 +530,9 @@ struct Parser::ObjCParams {
     ObjCParams& operator=(const ObjCParams&) = delete;
 };
 
-void Parser::objc_ivar_block(ObjCClass* c) {
-    bool hidden = false;
+// The primary interface starts at @protected. Each extension and
+// implementation starts at @private, independently of the preceding block.
+void Parser::objc_ivar_block(ObjCClass* c, bool hidden) {
     expect(Tok::LBrace);
     while (!accept(Tok::RBrace)) {
         if (is(Tok::Eof)) fatal(c->loc, "unterminated instance variable list");
@@ -619,7 +620,7 @@ void Parser::objc_interface(usize from) {
         if (is(Tok::LBrace)) {
             if (category) fatal(peek().loc(), "a category cannot add instance variables");
             if (c->implemented) fatal(peek().loc(), "instance variables declared after the implementation");
-            objc_ivar_block(c);
+            objc_ivar_block(c, true);
         }
         if (!generic) params = c->type_params;
         else
@@ -652,7 +653,7 @@ void Parser::objc_interface(usize from) {
         }
     }
     if (is(Tok::Lt)) c->protocols = objc_protocol_list();
-    if (is(Tok::LBrace)) objc_ivar_block(c);
+    if (is(Tok::LBrace)) objc_ivar_block(c, false);
     objc_members(c);
 }
 
@@ -1690,15 +1691,6 @@ void Parser::objc_finish() {
     objc_finish_metadata();
     drain_lazy();
     if (prog_.native) {
-        // The Itanium pass binds functions and adapts method and block entries.
-        // Give the Objective-C writer the same variable linkage as the C++ writer.
-        for (const auto& [g, name, link] : prog_.native->variables) {
-            if (prog_.host_vars.contains(g)) continue;
-            HostVar& h = prog_.host_vars[g];
-            h.symbol = interner().intern(name);
-            h.imported = link == 1;
-            h.exported = !h.imported;
-        }
         for (Func* f : prog_.funcs)
             if (!f->body && (f->referenced || f->address_used) && objc_weak_cxx_.contains(f))
                 prog_.weak_imports.insert(interner().intern(native_symbol(f)));

@@ -6,6 +6,7 @@
 #include "ir/alias.h"
 #include "ir/cfg.h"
 #include "ir/util.h"
+#include "front/fortify.h"
 
 namespace Ftl::IR {
 
@@ -599,6 +600,28 @@ bool lower_mem_builtins(Function& f) {
     return any;
 }
 
+// Promotion and inlining can expose the allocation behind an alias. Only
+// refine UNKNOWN_SIZE. A frontend subobject bound can be strictly smaller.
+static bool refine_fortify_bound(const Module& m, Function& f, Block* b, usize& k, Inst* i) {
+    const String& n = i->callee->name;
+    bool both = n.ends_with("_chk2");
+    if (i->ops.size() < 2 || !n.starts_with("__") || !(n.ends_with("_chk") || both)) return false;
+    usize bound = i->ops.size() - (both ? 2 : 1);
+    if (!i->ops[bound]->is_const(-1)) return false;
+    const FortifyApi* api = fortify_api(StringView(n).substr(2, n.size() - (both ? 7 : 6)));
+    if (!api || api->buffer >= bound) return false;
+    auto [base, off] = base_offset(i->ops[api->buffer]);
+    i64 size = -1;
+    if (base->op == Op::Alloca) size = base->imm;
+    if (base->op == Op::GlobalAddr && base->imm >= 0 && !m.globals[base->imm].host) size = m.globals[base->imm].size;
+    if (base->op == Op::StrAddr && base->imm >= 0) size = i64(m.strings[base->imm].size()) + 1;
+    if (base->op == Op::Call && base->callee && base->callee->is_runtime && base->callee->name == "malloc"
+        && base->ops.size() == 1 && base->ops[0]->is_const()) size = base->ops[0]->imm;
+    if (size < 0 || off < 0) return false;
+    i->ops[bound] = IRBuilder(f).at(b, k).constant(Ty::I64, off < size ? size - off : 0);
+    return true;
+}
+
 bool lower_builtin_calls(const Module& m, Function& f) {
     bool any = false;
     Vec<Inst*> memcmps, strcmps, tested;
@@ -616,6 +639,10 @@ bool lower_builtin_calls(const Module& m, Function& f) {
             // Protected calls and their exception reads form a pair.
             if (i->objc_actions || !i->callee || !i->callee->is_runtime) continue;
             const String& n = i->callee->name;
+            if ((target_android || target_os_macos) && i->callee->undefined && refine_fortify_bound(m, f, b, k, i)) {
+                any = true;
+                continue;
+            }
             if (i->ops.size() == 3 && n == "memcmp") {
                 memcmps.push_back(i);
                 continue;

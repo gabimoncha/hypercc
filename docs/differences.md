@@ -33,7 +33,10 @@ does not support gives one error (the few noted below throw at run time instead)
 
 - C is C23 with GNU extensions (`gnu23`) by default. C++ is C++23 (`__cplusplus` is `202302`); `-std=c++26`
   (`202400`) adds contracts and pack indexing (experimental).
-- Every `-std=c++` value below `c++26` compiles C++23: no `std::auto_ptr`, `register` or `throw(...)`.
+- Native Apple and ELF objects and explicit preprocessing (`-E`) use the requested `-std=c++` or `-std=gnu++`
+  version for `__cplusplus` and feature-test macros. The parser still accepts C++23 extensions.
+- Standalone builds use C++23 for earlier modes. Serialized source units built with different earlier
+  standards can link together. Legacy `std::auto_ptr`, `register` and `throw(...)` remain unsupported.
 - C89 forms (implicit `int`, undeclared functions) are errors with every `-std`; GCC 14 accepts them with
   `-std=gnu89`.
 - Modules: only `import std;` and `import std.compat;`.

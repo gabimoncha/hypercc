@@ -30,8 +30,30 @@ native=("$cc" -j 1 --abi=itanium -c)
 symbols() {
     nm -g "$1" | awk '$2 == "T" {print "T", $3} $1 == "U" && $2 ~ /^_ZNK?6bridge/ {print "U", $2}' | sort
 }
+cat > "$tmp/values.cpp" <<'EOF'
+#include <limits>
+struct Value { float number; int unit; };
+struct Counter { float number; mutable int count; };
+struct Named { const char *name; float number; };
+constexpr float missing = std::numeric_limits<float>::quiet_NaN();
+extern const Value zero, absent, automatic;
+extern const Counter counter;
+extern const Named relocated;
+const Value zero = {0, 1};
+const Value absent = {missing, 0};
+const Value automatic = {missing, 3};
+const Counter counter = {missing, 1};
+const Named relocated = {"name", missing};
+Value writable = {missing, 2};
+EOF
 for level in 0 3; do
     flags=(-std=c++23 -O"$level")
+    # Folded aggregate initializers must retain const storage. Relocations
+    # still need writable slots and mutable members can change after loading.
+    "${native[@]}" "${flags[@]}" -fvisibility=hidden "$tmp/values.cpp" -o "$tmp/values.o"
+    nm -g "$tmp/values.o" | awk '$3 ~ /^(zero|absent|automatic|counter|relocated|writable)$/ {print $2, $3}' \
+        | sort > "$tmp/values"
+    diff -u <(printf '%s\n' 'D counter' 'D relocated' 'D writable' 'R absent' 'R automatic' 'R zero') "$tmp/values"
     # No external toolchain on PATH during native object emission.
     PATH="$tmp" FTLC_VERIFY_IR=1 "$cc" -j 1 --abi=itanium -c "${flags[@]}" tests/itanium.cpp -o "$tmp/native.o"
     readelf -hWSr "$tmp/native.o" > "$tmp/elf"
@@ -125,6 +147,7 @@ reject 'struct S { int n; }; int f(S, ...) { return 1; }' 'fixed scalar'
 reject 'int f(int, ...) { return 0; }' 'fixed scalar'
 reject 'int f(int,int,int,int,int,int,int,int,short) { return 0; }' 'register arguments'
 reject 'int next(); int n = next(); int f() { return n; }' 'dynamic global'
+reject 'struct S { float x; }; float next(); extern const S s = {next()};' 'dynamic global'
 reject 'thread_local int n; int f() { return ++n; }' 'TLS'
 reject 'int f() { throw 1; }' 'does not support exceptions'
 reject 'struct X {int n;}; int f(int X::*) {return 1;}' 'fixed scalar'

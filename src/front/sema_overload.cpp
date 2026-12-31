@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Rysana, Inc.
 
 #include "front/parser_impl.h"
+#include "front/fortify.h"
 
 namespace Ftl {
 
@@ -453,6 +454,11 @@ void Parser::add_sret_param(Type*& fty, Vec<Var*>& params, const Type* shared) {
 }
 
 Func* Parser::declare_func(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& params) {
+    // Earlier direct calls no longer refer to this symbol. A late
+    // definition cannot redirect them to the application implementation.
+    if (!fortified_names_.empty() && !in_runtime() && (!cxx() || user_extern_c_)
+        && (is(Tok::LBrace) || is(Tok::LazyBody) || decl_alias_) && fortified_names_.contains(name))
+        fatal(loc, "cannot define '{}' after a fortified call", interner().name(name));
     Func* f = declare_func_impl(name, ty, loc, params);
     f->set_pack_syms(packs_of(ty));
     if (objc_ready_ && lex_options.objc_arc && !in_runtime()) [[unlikely]] {
@@ -669,6 +675,13 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
                     && (ty->noproto || !same_type(ty, head->ty)))
                     fatal(loc, "incompatible Android C runtime prototype for '{}'", n);
             }
+            // Do not turn a user symbol into a lazy libc definition, even
+            // for Objective-C++ where SDK prototypes normally coalesce.
+            bool definition = is(Tok::LBrace) || is(Tok::LazyBody);
+            if (parse_setup.fortify_level && head->c_runtime && (!cxx() || user_extern_c_)
+                && (definition || !decl_host_import_)
+                && custom_fortify_decl(interner().name(name), !definition && same_type(head->ty, ty), lx_.includes))
+                return user_entry(make());
             // A native import has its own ABI and must not reuse a bundled definition.
             if (decl_host_import_) {
                 // libSystem replaces the bundled C library of an Objective-C
@@ -3236,7 +3249,42 @@ Expr* Parser::call_func(Func* f, Vec<Expr*> args, SrcLoc loc, bool obj_first) {
         if (target_os_windows && !in_runtime() && (n == "fork" || n == "vfork"))
             warning(Warn::Deprecated, loc, "'{}' is not available on {}: it fails with ENOSYS; use posix_spawn",
                     String(n), target_name());
-        if (n == "sprintf" || n == "snprintf" || n == "fprintf")
+        // Darwin arm64 passes variadic arguments on the stack. Use the
+        // platform call path even for a format we could expand ourselves.
+        if (parse_setup.macho_object && parse_setup.fortify_level && !f->user_def && !f->link && !in_runtime() && !unevaluated()) {
+            bool explicit_check = n.starts_with("__") && n.ends_with("_chk");
+            StringView base = explicit_check ? n.substr(2, n.size() - 6) : n;
+            if ((explicit_check || (!cxx() && !lex_options.objc))
+                && (base == "sprintf" || base == "snprintf" || base == "vsprintf" || base == "vsnprintf")) {
+                String symbol = "__" + String(base) + "_chk";
+                Type* sig = f->ty;
+                if (sig->noproto)
+                    fatal(loc, "unsupported Apple _FORTIFY_SOURCE declaration for '{}'", n);
+                if (!explicit_check) {
+                    fortified_names_.insert(f->name);
+                    usize at = base.ends_with("snprintf") ? 2 : 1;
+                    if (args.size() <= at || sig->params.size() <= at) fatal(loc, "missing format for '{}'", n);
+                    // The pre-lexed library may not have loaded the _chk
+                    // declaration. Its signature adds int and size_t before
+                    // the format, preserving the original variadic boundary.
+                    ThinVec<Type*> ps;
+                    for (usize i = 0; i < sig->params.size(); ++i) {
+                        if (i == at) ps.push_back(int_type), ps.push_back(ulong_type);
+                        ps.push_back(sig->params[i]);
+                    }
+                    sig = func(sig->base, std::move(ps), sig->variadic);
+                    i64 size = object_size(args[0], parse_setup.fortify_level == 2);
+                    args.insert(args.begin() + at, int_lit(size, ulong_type, loc));
+                    args.insert(args.begin() + at, int_lit(0, int_type, loc));
+                }
+                if (args.size() < sig->params.size() || (!sig->variadic && args.size() != sig->params.size()))
+                    fatal(loc, "invalid _FORTIFY_SOURCE arguments for '{}'", n);
+                return native_call(nullptr, symbol, sig, std::move(args), loc);
+            }
+        }
+        // A literal format must not bypass the checked-call gate.
+        if (n == "fprintf" || ((n == "sprintf" || n == "snprintf")
+            && (!parse_setup.fortify_level || in_runtime() || (target_os_macos && (cxx() || lex_options.objc)))))
             if (Expr* e = sprintf_call(args, loc, n)) return e;
     }
     if (!deleted_convs_.empty() && deleted_convs_.contains(f)) deleted_call(f, loc, "conversion function");

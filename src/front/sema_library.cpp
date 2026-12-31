@@ -1576,6 +1576,16 @@ Expr* Parser::vector_method(Expr* v, StringView name, Vec<Expr*>& args, SrcLoc l
     if (name == "pop_back")
         return cast(vec_shrink(v, false, loc), void_type);
     if (name == "clear") return cast(vec_shrink(v, true, loc), void_type);
+    if (name == "shrink_to_fit" && args.empty() && parse_setup.itanium && parse_setup.native_exceptions) {
+        // The request is non-binding. Empty vectors can release their
+        // storage directly, without allocating a temporary or catching a
+        // failed relocation. Leave live elements and their iterators intact.
+        Expr* pre;
+        Expr* obj = once_lvalue(v, &pre);
+        Expr* empty = bin(ExprKind::Eq, int_type, vec_size(obj), int_lit(0, long_type));
+        Expr* release = rt_call(HookId::rt_vec_free, {cast(addr_of(obj), ptr(void_type))}, loc);
+        return cast(comma(pre, when(empty, release, loc)), void_type);
+    }
     if (Expr* r = owning_observer(v, name, args, loc)) return r;
     if (Expr* d = name == "data" ? vec_data(v) : nullptr) return un(ExprKind::Cast, d->ty, d);
     if (name == "capacity") return un(ExprKind::Cast, ulong_type, vec_count(v, HookId::vec_cap));
@@ -3325,6 +3335,8 @@ Expr* Parser::invoke_expand(Vec<Expr*>& a, SrcLoc loc) {
             if (rest.empty()) return b;
             return soft_error(loc, "invoke of a pointer to data member with arguments");
         }
+        if ((parse_setup.itanium || parse_setup.apple_itanium) && !unevaluated() && !in_pattern_)
+            return native_member_call(b->a, b->b, rest, loc);
         Vec<Expr*> full{b->a};
         full.insert(full.end(), rest.begin(), rest.end());
         return call_through_pointer(b->b, b->ty->base, full, loc);
@@ -3923,7 +3935,10 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
         thr_used_seen_ = true;
         return int_lit(1, int_type, loc);
     }
-    if (nullary("__builtin_ftl_exceptions")) return int_lit(exc_active_ ? 1 : 0, int_type, loc);
+    if (nullary("__builtin_ftl_exceptions"))
+        return int_lit(exc_active_ || (target_ndk_sysv && parse_setup.native_exceptions), int_type, loc);
+    if (nullary("__builtin_ftl_elf_exceptions"))
+        return int_lit(parse_setup.itanium && parse_setup.native_exceptions, int_type, loc);
     if (nullary("__builtin_ftl_exc_park")) {
         if (!exc_active_) return int_lit(0, int_type, loc);
         Expr* p = assign(var_ref(exc_parked_, loc), bin(ExprKind::Add, int_type, var_ref(exc_parked_, loc), var_ref(exc_active_, loc)));
@@ -3936,6 +3951,14 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
     }
     if (nullary("__builtin_ftl_x87_ld")) return int_lit(x87_long_double ? 1 : 0, int_type, loc);
     if (nullary("__builtin_ftl_isa")) return int_lit(i64(target_isa_bits), long_type, loc);
+    auto native_list = [&](Expr* ap) {
+        Expr* p = decay(ap);
+        if (!p->ty->is_ptr() || !p->ty->base->is_struct() || p->ty->base->size != (target_is_x64 ? 24 : 32)
+            || interner().name(p->ty->base->sd->name) != "__va_list_tag")
+            fatal(loc, "expected a native va_list");
+        return p;
+    };
+    bool native_va = ((target_is_x64 && parse_setup.itanium) || (target_android && parse_setup.export_all_c)) && !in_runtime();
     if (name == "va_start" || name == "__builtin_va_start") {
         next();
         expect(Tok::LParen);
@@ -3950,10 +3973,41 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
                                                                            : 0;
         expect(Tok::RParen);
         if (!fn_ || !fn_->va) fatal(loc, "va_start used outside a variadic function");
+        if (native_va) {
+            // Private calls already pack the promoted tail in eight-byte
+            // slots. A native reader sees a list with both banks exhausted.
+            Expr* p = native_list(ap);
+            Var* v = new_temp(p->ty, loc);
+            Expr* seq = assign(var_ref(v, loc), p);
+            auto set = [&](u32 off, Type* type, Expr* value) {
+                seq = comma(seq, assign(member(deref(var_ref(v, loc), loc), off, type), value));
+            };
+            if (target_is_x64) {
+                set(0, uint_type, int_lit(48, uint_type, loc));
+                set(4, uint_type, int_lit(176, uint_type, loc));
+            } else {
+                set(8, ptr(void_type), cast(int_lit(0, long_type, loc), ptr(void_type)));
+                set(24, int_type, int_lit(0, int_type, loc));
+                set(28, int_type, int_lit(0, int_type, loc));
+            }
+            set(target_is_x64 ? 8 : 0, ptr(void_type), cast(var_ref(fn_->va, loc), ptr(void_type)));
+            set(16, ptr(void_type), cast(int_lit(0, long_type, loc), ptr(void_type)));
+            if (parse_setup.export_all_c || parse_setup.sysv_variadic_entries) {
+                // Native entries pass a tagged pointer to their register save
+                // descriptor. Each va_start needs an independent cursor.
+                auto tail = [&] { return cast(var_ref(fn_->va, loc), long_type); };
+                Expr* tag = binary(ExprKind::BitAnd, tail(), int_lit(1, long_type, loc), loc);
+                Expr* src = binary(ExprKind::Sub, tail(), int_lit(1, long_type, loc), loc);
+                Expr* copy = assign(deref(var_ref(v, loc), loc), deref(cast(src, p->ty), loc));
+                seq = comma(seq, when(tag, copy, loc));
+            }
+            return cast(seq, void_type);
+        }
         return cast(assign(ap, var_ref(fn_->va, loc)), void_type);
     }
     if (name == "va_copy" || name == "__builtin_va_copy") {
         auto a = call_args();
+        if (native_va) return cast(assign(deref(native_list(arg_at(a, 0)), loc), deref(native_list(arg_at(a, 1)), loc)), void_type);
         return cast(assign(arg_at(a, 0), arg_at(a, 1)), void_type);
     }
     if (name == "va_end" || name == "__builtin_va_end") {
@@ -3968,6 +4022,29 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
         Type* t = type_name();
         expect(Tok::RParen);
         if (t->kind == TypeKind::Void) fatal(loc, "second argument to 'va_arg' is of incomplete type 'void'");
+        if (native_va) {
+            // SysV AMD64 and AAPCS64 save slots advance independently.
+            // Once a bank runs out both kinds use the same overflow cursor.
+            bool fp = t->is_float();
+            if (!t->is_scalar() || t->size > 8 || t->mem_of || (fp && (t->size != 8 || t->alt)))
+                fatal(loc, "native va_arg requires a promoted scalar");
+            Expr* p = native_list(ap);
+            Var* v = new_temp(p->ty, loc);
+            Expr* save = assign(var_ref(v, loc), p);
+            auto field = [&](u32 off, Type* type) { return member(deref(var_ref(v, loc), loc), off, type); };
+            auto offset = [&] { return target_is_x64 ? field(fp ? 4 : 0, uint_type) : field(fp ? 28 : 24, int_type); };
+            Expr* limit = target_is_x64 ? int_lit(fp ? 176 : 48, uint_type, loc) : int_lit(0, int_type, loc);
+            Expr* avail = binary(ExprKind::Lt, offset(), limit, loc);
+            auto take = [&](Expr* cursor, i64 step) {
+                Expr* n = int_lit(step, long_type, loc);
+                return binary(ExprKind::Sub, compound_assign(ExprKind::Add, cursor, n, loc), n, loc);
+            };
+            Type* bytes = ptr(char_type);
+            Expr* reg = binary(ExprKind::Add, field(target_is_x64 || fp ? 16 : 8, bytes), take(offset(), fp ? 16 : 8), loc);
+            Expr* stack = take(field(target_is_x64 ? 8 : 0, bytes), 8);
+            Expr* address = cond_of({bytes, avail, reg, stack}, loc);
+            return comma(save, pun(deref(cast(address, ptr(t)), loc)));
+        }
         if (parse_setup.android_c_runtime && fn_ && !((t->is_integer() || t->is_ptr()) && t->size <= 8)) prog_.va_typed.insert(fn_);
         bool two = (is_sf(t) && t->size == 16) || is_i128(t);
         i64 step = two ? 16 : 8;

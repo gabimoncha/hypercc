@@ -624,7 +624,7 @@ class Parser : TokenCursor, ParseState, SoftState {
             // runtime. A library name in an uninstantiated header template
             // must not enable its TLS in unrelated container operations.
             // Actual exception_ptr operations call init_exceptions directly.
-            bool lib_words = lx.exc_coro_words != 3 && !lex_options.objc;
+            bool lib_words = lx.exc_coro_words != 3 && !lex_options.objc && !parse_setup.native_exceptions;
             const u8 words = lx.exc_coro_words == 1 ? 0 : lx.marks.words;
             const bool exc_words = words & (LexResult::WordThrow | (lib_words ? LexResult::WordExcLib : 0));
             const bool every_word = (words & LexResult::WordCoro)
@@ -635,6 +635,10 @@ class Parser : TokenCursor, ParseState, SoftState {
             };
             for (usize i = settled() ? toks_.size() : user_start; i < toks_.size(); ++i) {
                 if (toks_[i].kind != Tok::Ident) continue;
+                // Native throws and handlers never use the private exception
+                // flags. Diagnose unsupported forms when a body is parsed,
+                // not when an unused SDK template contains a throw.
+                if (parse_setup.native_exceptions && (toks_[i].sym == S_throw || toks_[i].sym == S_try)) continue;
                 if (lex_options.objc) {
                     if (i && toks_[i - 1].kind == Tok::At) continue;
                     if (parse_setup.apple_itanium && parse_setup.sdk_library && toks_[i].sym == S_try) continue;
@@ -779,6 +783,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     bool prefer_user_ = false;
     bool site_used_ = false;
     bool explicit_inst_ = false;
+    NativeVisibility namespace_visibility_ = NativeVisibility::Inherit;
     bool cstyle_cast_ = false;
     bool view_on_ = false;
     bool collecting_ = false;
@@ -987,6 +992,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     struct MergedVar { const Var* var; u32 ns; const Func* fn; };
     Vec<MergedVar> itanium_merged_;
     UnorderedSet<const StructDef*> itanium_shared_;
+    UnorderedSet<const StructDef*> itanium_forwards_;
     void itanium_merged_vars();
     static bool itanium_inline(const Func* f);
     void itanium_storage(Type* t, SrcLoc at, bool nested = false);
@@ -1013,6 +1019,17 @@ class Parser : TokenCursor, ParseState, SoftState {
     friend class ::Ftl::ItaniumMangler;
     // Definitions of this file and the symbols of --abi=itanium.
     Vec<Func*> native_defs_;
+    struct CAlias { Func* fn; u32 name; };
+    Vec<CAlias> c_aliases_;
+    UnorderedMap<u32, u32> c_labels_;
+    UnorderedMap<u32, NativeVisibility> c_visibility_;
+    UnorderedMap<const void*, NativeVisibility> native_visibility_;
+    UnorderedSet<const Var*> native_weak_vars_;
+    UnorderedSet<Func*> native_weak_funcs_;
+    bool native_hidden(const void* entity, const Type* owner = nullptr, bool inlined = false) const;
+    void finish_native_visibility();
+    void check_native_inline_addresses() const;
+    void finish_c_exports();
     Vec<Var*> native_var_defs_;
     UnorderedMap<const Func*, String> native_names_;
     UnorderedMap<const Var*, String> native_var_names_;
@@ -1080,6 +1097,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     Type* sdk_class(StringView name);
     Expr* sdk_ordering(Expr* e, SrcLoc loc);
     Var* typeinfo_of_any(Type* t);
+    Expr* native_sdk_throw(Type* t, Expr* e, SrcLoc loc);
     Expr* native_dynamic_cast(Expr* p, Type* from, Type* target, SrcLoc loc);
     String mangle_plain(Type* t);
     UnorderedMap<String, Var*> typeids_;
@@ -3404,8 +3422,11 @@ class Parser : TokenCursor, ParseState, SoftState {
     const LexResult::AttrRec* var_attrs_ = nullptr;
     bool new_type_ = false;
     void note_section(Var* g, usize from, usize to) {
-        if (lx_.sections) [[unlikely]]
-            add_section(g, in_runtime() ? 0 : attrs_in(from, to).section);
+        if ((lx_.sections || parse_setup.apple_itanium || parse_setup.itanium) && !in_runtime()) {
+            auto a = attrs_in(from, to);
+            if (a.visibility != NativeVisibility::Inherit) native_visibility_[g] = a.visibility;
+            add_section(g, a.section);
+        }
     }
     void add_section(Var* g, u32 s);
     struct TuTag {
@@ -3557,6 +3578,8 @@ class Parser : TokenCursor, ParseState, SoftState {
     Expr* exc_pin(Expr* obj, SrcLoc loc);
     Expr* exc_unref(Expr* obj, Expr* ty, SrcLoc loc);
     Expr* throw_expr(SrcLoc loc);
+    Expr* unsupported_native_exception(SrcLoc loc);
+    Expr* ndk_exception(SrcLoc loc);
     struct TryParts {
         Stmt* body;
         Function<Stmt*()> handler;
@@ -3783,6 +3806,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     Func* dispatcher_for(Type* fty, bool wrapper, bool noproto = false);
     Expr* call_dispatcher(Func* d, Expr* fp, Vec<Expr*> a, SrcLoc loc);
     Expr* call_through_pointer(Expr* fp, Type* fty, Vec<Expr*>& args, SrcLoc loc);
+    Expr* native_member_call(Expr* obj, Expr* pmf, const Vec<Expr*>& args, SrcLoc loc);
     Type* function_wrapper(Type* fty, bool move_only = false);
     Type* undefined_function_wrapper(Type* arg, StringView name);
     bool is_function_wrapper(Type* t) const { return t->is_struct() && t->sd->fn_wrapper; }
@@ -4492,6 +4516,9 @@ class Parser : TokenCursor, ParseState, SoftState {
     Expr* overflow_bigint(int op, Expr* x, Expr* y, Type* rt, Expr* r, SrcLoc loc);
     Expr* comma(Expr* a, Expr* b);
     Expr* call(Func* f, Vec<Expr*> args, SrcLoc loc);
+    i64 object_size(Expr* p, i64 type);
+    UnorderedSet<u32> fortified_names_;
+    Func* fortify_call(Func* f, Vec<Expr*>& args, SrcLoc loc);
     Expr* immediate_construct(Type* cls, Expr* obj, Expr* c, const Vec<Expr*>& args, SrcLoc loc);
     Expr* immediate_call(Expr* e);
     void escalate();

@@ -703,6 +703,10 @@ template <class T, class A> class vector : public __ftl_seq_ops<vector<T, A>> {
       __flat && __ftl_seg_v<It> && is_scalar_v<T> && is_same_v<T, remove_cvref_t<decltype(*declval<It&>())>>;
   template <int K, class It> static constexpr bool __bsrc = !is_class_v<T> || !(K == 0 || (K == 2 && !__mvok)) ||
       is_const_v<remove_reference_t<decltype(*declval<It&>())>>;
+  // A raw range of identical pointers uses memmove. No iterator,
+  // conversion or allocator construction hook can throw after allocation.
+  template <int K, class It> static constexpr bool __pointer_copy =
+      is_pointer_v<T> && is_pointer_v<It> && __flat && __ftl_flat_v<It, T*> && __bsrc<K, It>;
   template <int K, bool Up = false, class It> static T* __assign(It f, It l, T* d) {
     if constexpr (__ftl_flat_v<It, T*> && __bsrc<Up ? 1 : K, It>)
       return __ftl_flat_copy(f, l, Up ? d - (l - f) : d);
@@ -743,8 +747,8 @@ template <class T, class A> class vector : public __ftl_seq_ops<vector<T, A>> {
   }
   template <int K, class It> T* __ucopy(It f, It l, T* d) {
     if constexpr (__flat && __ftl_flat_v<It, T*> && __bsrc<K, It>) return __ftl_flat_copy(f, l, d);
-    if constexpr (__segmented_copy<It>) return std::copy(f, l, d);
-    if constexpr (is_pointer_v<It>) {
+    else if constexpr (__segmented_copy<It>) return std::copy(f, l, d);
+    else if constexpr (is_pointer_v<It>) {
       unsigned long i = 0, n = static_cast<unsigned long>(l - f);
       try {
         for (; i < n; ++i)
@@ -755,34 +759,37 @@ template <class T, class A> class vector : public __ftl_seq_ops<vector<T, A>> {
         throw;
       }
       return d + n;
+    } else {
+      T* s = d;
+      try {
+        for (; f != l; ++f, (void)++d)
+          if constexpr (K == 0 || (K == 2 && !__mvok)) __AT::construct(__a, d, *f);
+          else __AT::construct(__a, d, static_cast<T&&>(*f));
+      } catch (...) {
+        __destroy(s, d);
+        throw;
+      }
+      return d;
     }
-    T* s = d;
-    try {
-      for (; f != l; ++f, (void)++d)
-        if constexpr (K == 0 || (K == 2 && !__mvok)) __AT::construct(__a, d, *f);
-        else __AT::construct(__a, d, static_cast<T&&>(*f));
-    } catch (...) {
-      __destroy(s, d);
-      throw;
-    }
-    return d;
   }
+  template <bool Fill> static constexpr bool __flat_fill =
+      __flat && is_trivially_constructible_v<T, const T&> && is_trivially_assignable_v<T&, const T&> &&
+      (Fill || is_trivially_default_constructible_v<T>);
   template <bool Fill> T* __ufill(T* d, unsigned long n, const T* x) {
-    if constexpr (__flat && is_trivially_constructible_v<T, const T&> && is_trivially_assignable_v<T&, const T&> &&
-                  (Fill || is_trivially_default_constructible_v<T>)) {
+    if constexpr (__flat_fill<Fill>) {
       if constexpr (Fill) std::fill_n(d, n, T(*x));
       else if constexpr (is_arithmetic_v<T> || is_pointer_v<T> || is_enum_v<T>) memset(d, 0, n * sizeof(T));
       else std::fill_n(d, n, T());
-      return d + n;
-    }
-    unsigned long i = 0;
-    try {
-      for (; i < n; ++i)
-        if constexpr (Fill) __AT::construct(__a, d + i, *x);
-        else __AT::construct(__a, d + i);
-    } catch (...) {
-      __destroy(d, d + i);
-      throw;
+    } else {
+      unsigned long i = 0;
+      try {
+        for (; i < n; ++i)
+          if constexpr (Fill) __AT::construct(__a, d + i, *x);
+          else __AT::construct(__a, d + i);
+      } catch (...) {
+        __destroy(d, d + i);
+        throw;
+      }
     }
     return d + n;
   }
@@ -817,7 +824,9 @@ template <class T, class A> class vector : public __ftl_seq_ops<vector<T, A>> {
   }
   template <bool Fill> void __grow_fill(unsigned long len, unsigned long at, unsigned long n, const T* x) {
     T* nb = __AT::__alloc(__a, len);
-    try {
+    if constexpr (__flat_fill<Fill>) {
+      __ufill<Fill>(nb + at, n, x);
+    } else try {
       __ufill<Fill>(nb + at, n, x);
     } catch (...) {
       __AT::__dealloc(__a, nb, len);
@@ -834,7 +843,10 @@ template <class T, class A> class vector : public __ftl_seq_ops<vector<T, A>> {
   template <class... Args> void __realloc_insert(unsigned long at, const char* what, Args&&... args) {
     unsigned long len = __len(1, what);
     T* nb = __AT::__alloc(__a, len);
-    try {
+    if constexpr (__flat && is_pointer_v<T> && is_same_v<A, allocator<T>> && sizeof...(Args) == 1 &&
+                  (is_same_v<remove_cvref_t<Args>, T> && ...)) {
+      __AT::construct(__a, nb + at, static_cast<Args&&>(args)...);
+    } else try {
       __AT::construct(__a, nb + at, static_cast<Args&&>(args)...);
     } catch (...) {
       __AT::__dealloc(__a, nb, len);
@@ -921,7 +933,9 @@ template <class T, class A> class vector : public __ftl_seq_ops<vector<T, A>> {
     if (n > capacity()) {
       if (n > max_size()) throw length_error("cannot create std::vector larger than max_size()");
       T* nb = __AT::__alloc(__a, n);
-      try {
+      if constexpr (__pointer_copy<K, It>) {
+        __ucopy<K>(f, l, nb);
+      } else try {
         __ucopy<K>(f, l, nb);
       } catch (...) {
         __AT::__dealloc(__a, nb, n);
@@ -1147,22 +1161,28 @@ public:
     __set(nb, ne, nb + n);
   }
   void shrink_to_fit() {
-    if (__e == __c) return;
-    unsigned long n = size();
-    T* nb = nullptr;
-    try {
-      if (n) nb = __AT::__alloc(__a, n);
+    if constexpr (__builtin_ftl_elf_exceptions()) {
+      // The request is non-binding. Release empty storage through its
+      // allocator without introducing a catch for a failed relocation.
+      if (empty()) __release();
+    } else {
+      if (__e == __c) return;
+      unsigned long n = size();
+      T* nb = nullptr;
       try {
-        __ucopy<2>(__b, __e, nb);
+        if (n) nb = __AT::__alloc(__a, n);
+        try {
+          __ucopy<2>(__b, __e, nb);
+        } catch (...) {
+          __dealloc(nb, nb + n);
+          throw;
+        }
       } catch (...) {
-        __dealloc(nb, nb + n);
-        throw;
+        return;
       }
-    } catch (...) {
-      return;
+      __release();
+      __set(nb, nb + n, nb + n);
     }
-    __release();
-    __set(nb, nb + n, nb + n);
   }
   void clear() noexcept { __erase_end(__b); }
   void flip() noexcept requires is_same_v<T, bool> {

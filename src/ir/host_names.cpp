@@ -42,7 +42,8 @@ static AndroidAbi android_signature(const Type* fn, SrcLoc at, bool callback = f
             return 0;
         }
         if (!t->is_scalar() || t->size > 8 || (t->kind == TypeKind::Double && t->alt == 1)) invalid();
-        if (t->is_ptr() && t->base->kind == TypeKind::Func) android_signature(t->base, at);
+        if (t->is_ptr() && t->base->kind == TypeKind::Func)
+            android_signature(t->base, at, true, parse_setup.export_all_c);
         if (!t->is_integer() || t->size == 8) return 0;
         if (t->size != 1 && t->size != 2 && t->size != 4) invalid();
         return t->is_unsigned() ? i8(t->size) : -i8(t->size);
@@ -181,7 +182,9 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
             continue;
         }
         if (native_elf_object()) {
-            irf->android_abi = android_signature(f->ty, f->loc);
+            bool exported_va = (parse_setup.export_all_c || parse_setup.sysv_variadic_entries) && f->body && f->va;
+            irf->android_abi = android_signature(f->ty, f->loc, false, exported_va);
+            if (exported_va) mod.packed_targets.insert(irf);
             irf->android_abi.variadic = f->sysv_variadic_import;
         }
 #endif
@@ -191,12 +194,13 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
         };
         bool numbers =
             (f->ty->base->kind == TypeKind::Void || number(f->ty->base)) && std::ranges::all_of(f->ty->params, number);
-        if (f->va || (native_elf_object() && f->ty->variadic) || !numbers)
+        if (((f->va || (native_elf_object() && f->ty->variadic))
+             && !((parse_setup.export_all_c || parse_setup.sysv_variadic_entries) && f->body && f->va)) || !numbers)
             fatal(f->loc, "'{}' is imported or exported: its parameters and result must be numbers or pointers",
                   irf->name);
         if constexpr (target_os_unix) {
             auto code = [](const Type* t) { return t->kind == TypeKind::Ptr && t->base->kind == TypeKind::Func; };
-            if (!native_elf_object() && !lex_options.objc && any_of(f->ty->params, code))
+            if (!native_elf_object() && !lex_options.objc && !parse_setup.export_all_c && any_of(f->ty->params, code))
                 fatal(
                     f->loc,
                     "'{}' is named to the host: a function pointer of hypercc's is no address the host can call: "

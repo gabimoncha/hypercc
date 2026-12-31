@@ -83,27 +83,65 @@ String line_program(const LinkImage& img, u64 text, Files& files) {
     return out;
 }
 
-String frame_section(const LinkImage& img, u64 text) {
+struct ExceptionFrames {
+    u32 personality = 0;
+    Vec<Pair<u32, const FuncDebug*>> tables;
+};
+
+// .debug_frame uses absolute addresses. Native ELF .eh_frame uses a
+// backward CIE distance and relocated, PC-relative signed 32-bit addresses.
+String frame_section(const LinkImage& img, u64 text, Vec<Pair<u32, u32>>* relocations = nullptr,
+                     ExceptionFrames* exceptions = nullptr) {
     String out;
+    bool eh = relocations != nullptr;
     constexpr u8 dw_rsp = 7, dw_ra = 16;
-    put_le<u32>(out, 0);
-    put_le<u32>(out, 0xffffffff);
-    out += '\x01';
-    out += '\0';
-    put_uleb(out, 1);
-    put_sleb(out, -8);
-    out += char(dw_ra);
-    out += '\x0c', put_uleb(out, dw_rsp), put_uleb(out, 8);
-    out += char(0x80 | dw_ra), put_uleb(out, 1);
-    while (out.size() % 8) out += '\0';
-    patch_le<u32>(out, 0, u32(out.size() - 4));
+    auto cie = [&](bool handler) {
+        u32 at = u32(out.size());
+        put_le<u32>(out, 0);
+        put_le<u32>(out, eh ? 0 : 0xffffffff);
+        out += '\x01';
+        if (eh) out += handler ? "zPLR" : "zR";
+        out += '\0';
+        put_uleb(out, 1);
+        put_sleb(out, -8);
+        out += char(dw_ra);
+        if (handler) {
+            put_uleb(out, 7);
+            out += char(0x9b); // indirect PC-relative personality via a RELRO cell
+            exceptions->personality = u32(out.size());
+            put_le<u32>(out, 0);
+            out += '\x1b'; // signed PC-relative LSDA
+        } else if (eh) put_uleb(out, 1);
+        if (eh) out += '\x1b'; // signed PC-relative initial location
+        out += '\x0c', put_uleb(out, dw_rsp), put_uleb(out, 8);
+        out += char(0x80 | dw_ra), put_uleb(out, 1);
+        while (out.size() % 8) out += '\0';
+        patch_le<u32>(out, at, u32(out.size() - at - 4));
+        return at;
+    };
+    cie(false);
+    u32 handler_cie = 0;
     for (const FuncDebug& d : img.funcs) {
         if (!d.has_cfi || d.end <= d.start) continue;
+        bool handler = eh && exceptions && ((d.func && d.func->elf_terminate) || !d.elf_cleanups.empty());
+        if (handler && !handler_cie) handler_cie = cie(true);
         usize start = out.size();
         put_le<u32>(out, 0);
-        put_le<u32>(out, 0);
-        put_le<u64>(out, text + d.start);
-        put_le<u64>(out, d.end - d.start);
+        if (eh) {
+            put_le<u32>(out, u32(start + 4) - (handler ? handler_cie : 0));
+            relocations->push_back({u32(out.size()), d.start});
+            put_le<u32>(out, 0);
+            put_le<u32>(out, d.end - d.start);
+            put_uleb(out, handler ? 4 : 0);
+            if (handler) {
+                exceptions->tables.push_back({u32(out.size()), &d});
+                put_le<u32>(out, 0);
+            }
+        } else {
+            put_le<u32>(out, 0);
+            put_le<u64>(out, text + d.start);
+            put_le<u64>(out, d.end - d.start);
+        }
         if (d.outermost) out += '\x07', put_uleb(out, dw_ra);
         CfiRow cur{d.start, 8, dw_rsp, 0};
         for (const CfiRow& r : d.cfi) {

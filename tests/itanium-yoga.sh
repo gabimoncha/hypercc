@@ -32,6 +32,7 @@ find "$yoga/yoga" -name '*.cpp' ! -path "$node" -print0 | xargs -0 -P 4 -n 1 bas
 for p in peer tree; do
     "$cxx" "${flags[@]}" -O2 -c "$tests/itanium-yoga-$p.cpp" -o "$tmp/$p.o"
 done
+"$cxx" "${flags[@]}" -O2 -DTEST_ANDROID_LOG -c "$tests/itanium-yoga-peer.cpp" -o "$tmp/log-peer.o"
 symbols() { "$bin/llvm-nm" -g "$1" | awk '$2=="T" {print $3}' | sort; }
 run() {
     local peer=$1
@@ -46,6 +47,9 @@ sed '151,177d;216,225d' "$node" > "$tmp/rest.cpp"
 for level in 0 3; do
     opts=("${flags[@]}" -O"$level" -fno-exceptions -c)
     native() { PATH="$tmp/empty" FTLC_VERIFY_IR=1 "$cc" --abi=itanium -j 1 "${opts[@]}" "$@"; }
+    native -fvisibility=hidden "$yoga/yoga/YGValue.cpp" -o "$tmp/value.o"
+    "$bin/llvm-nm" -g "$tmp/value.o" | awk '$2 == "R" && $3 ~ /^YGValue/ { print $3 }' | sort > "$tmp/constants"
+    diff -u <(printf '%s\n' YGValueAuto YGValueUndefined YGValueZero) "$tmp/constants"
     "$cxx" "${opts[@]}" "$node" -o "$tmp/reference.o"
     symbols "$tmp/reference.o" > "$tmp/all"
     test "$(wc -l < "$tmp/all")" = 45
@@ -68,4 +72,31 @@ for level in 0 3; do
     done
     grep -Fq 'layout hash e74e59e59899f51e clones 1 measured 370 dirtied 60' "$tmp/actual"
     echo "PASS O$level all 45 strong Node.cpp symbols and both Bionic peers"
+    # Keep Clang's variadic Log.cpp entry and Clang's Node.cpp. Replace
+    # each side of the Config calls alone, then all three files together.
+    opts=("${flags[@]}" -O"$level" -fexceptions -c --require-sysv-va-list)
+    mixed=()
+    for file in YGNodeLayout.cpp config/Config.cpp YGConfig.cpp; do
+        obj=${file//\//_}.o
+        native "$yoga/yoga/$file" -o "$tmp/$obj"
+        diff -u <(symbols "$tmp/other/$obj") <(symbols "$tmp/$obj")
+        mv "$tmp/other/$obj" "$tmp/ref-$obj"
+        run peer "$tmp/reference.o" "$tmp/$obj"
+        mv "$tmp/ref-$obj" "$tmp/other/$obj"
+        mixed+=("$obj")
+    done
+    for obj in "${mixed[@]}"; do mv "$tmp/other/$obj" "$tmp/ref-$obj"; done
+    combo=("$tmp/reference.o" "$tmp/YGNodeLayout.cpp.o" "$tmp/config_Config.cpp.o" "$tmp/YGConfig.cpp.o")
+    run peer "${combo[@]}"
+    # Clang now calls the native variadic entry, both the custom logger
+    # and the default captureless lambda terminate at Clang va_list readers.
+    sysinc=$bin/../sysroot/usr/include
+    native -DANDROID -D__ANDROID_API__=29 -idirafter "$sysinc/x86_64-linux-android" -idirafter "$sysinc" \
+        "$yoga/yoga/debug/Log.cpp" -o "$tmp/log.o"
+    diff -u <(symbols "$tmp/other/debug_Log.cpp.o") <(symbols "$tmp/log.o")
+    mv "$tmp/other/debug_Log.cpp.o" "$tmp/ref-log.o"
+    run log-peer "${combo[@]}" "$tmp/log.o"
+    mv "$tmp/ref-log.o" "$tmp/other/debug_Log.cpp.o"
+    for obj in "${mixed[@]}"; do mv "$tmp/ref-$obj" "$tmp/other/$obj"; done
+    echo "PASS O$level Clang logger, Config ABI and 36 resolved Yoga edge reads"
 done

@@ -1783,7 +1783,7 @@ Expr* Parser::unary_full() {
                 next();
                 return exchange(co_ret_val_, nullptr);
             }
-            if (exc_active_ && is_ident(S_throw)) {
+            if ((exc_active_ || parse_setup.native_exceptions) && is_ident(S_throw)) {
                 next();
                 return throw_expr(loc);
             }
@@ -2651,17 +2651,8 @@ Expr* Parser::finish_call(Expr* e, Vec<Expr*> args, const CallSyntax& syntax) {
     SrcLoc loc = syntax.loc;
     if (e->ty->kind == TypeKind::Void && e->ty->mem_of && e->kind == ExprKind::Comma) {
         Expr *obj = e->a, *pmf = e->b, *pre = nullptr;
-        if (parse_setup.apple_itanium && !unevaluated() && !in_pattern_) {
-            // A constant, such as a template argument, names its function.
-            // Any other member function pointer needs the native two words.
-            Expr* c = pmf;
-            while (c->kind == ExprKind::Cast) c = c->a;
-            Func* f = c->kind == ExprKind::Int && c->ival > 0 ? func_of_id(c->ival) : nullptr;
-            if (!f) fatal(loc, "--abi=itanium does not support calls through pointers to member functions");
-            Vec<Expr*> full{deref(upcast(obj, f->cls), loc)};
-            full.insert(full.end(), args.begin(), args.end());
-            return call_func(f, full, loc);
-        }
+        if ((parse_setup.itanium || parse_setup.apple_itanium) && !unevaluated() && !in_pattern_)
+            return native_member_call(obj, pmf, args, loc);
         bool fx_obj = has_effects(obj), fx_pmf = has_effects(pmf);
         if (cxx() && (fx_obj || fx_pmf)
             && ((fx_obj && fx_pmf) || any_of(args, [&](Expr* x) { return has_effects(x); }))) {
@@ -4327,6 +4318,18 @@ Expr* Parser::primary_full() {
         if (Expr* r = floatn_call(n, loc)) return r;
         if (n.starts_with("__builtin_") && n.size() > 10) {
             StringView m = n.substr(10);
+            // Darwin's secure/_string.h also names checked builtins with
+            // no bundled _chk declaration. Their extra argument is size_t.
+            if (parse_setup.macho_object && !in_runtime()
+                && (m == "__memccpy_chk" || m == "__strlcpy_chk" || m == "__strlcat_chk")) {
+                Func* plain = runtime_func(m.substr(2, m.size() - 6));
+                if (!plain || !plain->c_runtime || plain->user_def || plain->link)
+                    fatal(loc, "unsupported Apple _FORTIFY_SOURCE builtin '{}'", n);
+                Vec<Type*> ps(plain->ty->params.begin(), plain->ty->params.end());
+                ps.push_back(ulong_type);
+                ++pos_;
+                return fn_ref(itanium_import(m, nullptr, plain->ty->base, ps), loc);
+            }
             if (m == "memcpy_inline" || m == "memset_inline") m = m.substr(0, 6);
             u32 mapped = interner().intern(String(m));
             const Entry* me = lookup(mapped);
@@ -5802,6 +5805,88 @@ Expr* Parser::bitg_ll_call(StringView name, Expr* x, Expr* fb, SrcLoc loc) {
     return select(int_type, bin(ExprKind::Ne, cmp_type(), x, int_lit(0, x->ty, loc)), r, fb, loc);
 }
 
+i64 Parser::object_size(Expr* arg, i64 type) {
+    struct Extent {
+        i64 whole = -1, off = 0, sub_end = -1;
+        bool cast_record = false;
+    } x;
+    auto complete = [](const Type* t) { return t->size && !(t->kind == TypeKind::Array && t->count < 0); };
+    Function<bool(Expr*)> pointer;
+    Function<bool(Expr*)> object = [&](Expr* e) {
+        if (e->kind == ExprKind::Var || e->kind == ExprKind::Str) {
+            const Type* t = e->ty;
+            while (t->is_struct() && t->sd && !t->sd->is_union && !t->sd->fields.empty()) t = t->sd->fields.back().ty;
+            if (!complete(e->ty) || (t->kind == TypeKind::Array && !t->size)) return false;
+            x.whole = x.sub_end = i64(e->ty->size);
+            return true;
+        }
+        if (e->kind == ExprKind::Member && !e->bit_width) {
+            if (!object(e->a)) {
+                // A pointer need not designate a known allocation. Any
+                // non-trailing record on the path (including a union in a
+                // struct) fixes the extent of its nested array members.
+                const Type* t = e->a->ty;
+                if (!(type & 1) || !(e->ty->kind == TypeKind::Array || e->ty->is_struct()) || !complete(e->ty)
+                    || !t->is_struct() || !t->sd || t->sd->is_union || t->sd->fields.empty()
+                    || t->sd->fields.back().offset <= e->ival) return false;
+                x = {};
+            }
+            if (__builtin_add_overflow(x.off, e->ival, &x.off)) return false;
+            if (x.cast_record) return true;
+            return !__builtin_add_overflow(x.off, i64(e->ty->size), &x.sub_end);
+        }
+        if (e->kind != ExprKind::Deref) return false;
+        if (!pointer(e->a)) {
+            // Even in a trailing array, only the last element can itself
+            // have a trailing member of unknown extent.
+            if (!(type & 1) || !e->ty->is_struct() || !complete(e->ty)) return false;
+            Expr* p = e->a;
+            i64 off = 0;
+            if (p->kind == ExprKind::Add && p->b->kind == ExprKind::Int) off = p->b->ival, p = p->a;
+            if (p->kind != ExprKind::AddrOf || p->a->ty->kind != TypeKind::Array
+                || off < 0 || off >= i64(p->a->ty->size) - e->ty->size) return false;
+            x = {};
+            x.sub_end = e->ty->size;
+        }
+        // A row of a multidimensional array is itself an array subobject.
+        // Keep the enclosing allocation intact for whole-object queries.
+        if (!x.cast_record && e->ty->kind == TypeKind::Array && complete(e->ty)) {
+            i64 end;
+            if (__builtin_add_overflow(x.off, i64(e->ty->size), &end)) return false;
+            x.sub_end = min(x.sub_end, end);
+        }
+        return true;
+    };
+    pointer = [&](Expr* p) {
+        while (p->kind == ExprKind::Cast && p->a->ty->kind != TypeKind::Array) {
+            // A cast can change the record used to compute offsets, but
+            // cannot introduce a declared subobject in the actual storage.
+            if (p->ty->is_ptr() && p->ty->base->is_struct()
+                && (!p->a->ty->is_ptr() || p->a->ty->base->sd != p->ty->base->sd)) {
+                if (!pointer(p->a) || x.whole < 0) return false;
+                x.cast_record = true;
+                x.sub_end = x.whole;
+                return true;
+            }
+            p = p->a;
+        }
+        if (p->ty->kind == TypeKind::Array) return object(p);
+        if (p->kind == ExprKind::Cast || p->kind == ExprKind::AddrOf) return object(p->a);
+        if ((p->kind == ExprKind::Add || p->kind == ExprKind::Sub) && p->ty->is_ptr() && p->b->kind == ExprKind::Int
+            && pointer(p->a)) {
+            i64 k = p->b->ival;
+            return p->kind == ExprKind::Add ? !__builtin_add_overflow(x.off, k, &x.off)
+                                            : !__builtin_sub_overflow(x.off, k, &x.off);
+        }
+        return false;
+    };
+    if (pointer(arg) && x.off >= 0) {
+        i64 end = type & 1 ? x.sub_end : x.whole;
+        return end > x.off ? end - x.off : 0;
+    }
+    return type & 2 ? 0 : -1;
+}
+
 Expr* Parser::gcc_builtin(StringView name, SrcLoc loc) {
     auto bit_operand = [&](Expr* x) {
         x = rvalue(x);
@@ -5811,44 +5896,7 @@ Expr* Parser::gcc_builtin(StringView name, SrcLoc loc) {
     };
     if (name == "__builtin_object_size" || name == "__builtin_dynamic_object_size") {
         auto a = builtin_args(name, 2, loc);
-        i64 type = const_int(a[1]);
-        struct Extent {
-            i64 whole = -1, off = 0, sub_end = -1;
-        } x;
-        auto complete = [](const Type* t) { return t->size && !(t->kind == TypeKind::Array && t->count < 0); };
-        Function<bool(Expr*)> pointer;
-        Function<bool(Expr*)> object = [&](Expr* e) {
-            if (e->kind == ExprKind::Var) {
-                const Type* t = e->ty;
-                while (t->is_struct() && t->sd && !t->sd->is_union && !t->sd->fields.empty()) t = t->sd->fields.back().ty;
-                if (!complete(e->ty) || (t->kind == TypeKind::Array && !t->size)) return false;
-                x.whole = x.sub_end = i64(e->ty->size);
-                return true;
-            }
-            if (e->kind == ExprKind::Member && !e->bit_width && object(e->a)) {
-                x.off += e->ival;
-                x.sub_end = x.off + i64(e->ty->size);
-                return true;
-            }
-            return e->kind == ExprKind::Deref && pointer(e->a);
-        };
-        pointer = [&](Expr* p) {
-            while (p->kind == ExprKind::Cast && p->a->ty->kind != TypeKind::Array) p = p->a;
-            if (p->ty->kind == TypeKind::Array) return object(p);
-            if (p->kind == ExprKind::Cast || p->kind == ExprKind::AddrOf) return object(p->a);
-            if ((p->kind == ExprKind::Add || p->kind == ExprKind::Sub) && p->ty->is_ptr() && p->b->kind == ExprKind::Int
-                && pointer(p->a)) {
-                i64 k = p->b->ival;
-                x.off += p->kind == ExprKind::Add ? k : -k;
-                return true;
-            }
-            return false;
-        };
-        if (pointer(a[0]) && x.off >= 0) {
-            i64 end = type & 1 ? x.sub_end : x.whole;
-            return int_lit(end > x.off ? end - x.off : 0, ulong_type, loc);
-        }
-        return int_lit(type & 2 ? 0 : -1, ulong_type, loc);
+        return int_lit(object_size(a[0], const_int(a[1])), ulong_type, loc);
     }
     if (name == "alloca" || name == "__builtin_alloca" || name == "__builtin_alloca_with_align") {
         auto a = builtin_args(name, name.ends_with("align") ? 2 : 1, loc);

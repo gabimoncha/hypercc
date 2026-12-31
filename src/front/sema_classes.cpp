@@ -695,6 +695,7 @@ LexResult::AttrRec Parser::attrs_in(usize from, usize to) const {
         r.align = max(r.align, it->align);
         r.nonnull |= it->nonnull;
         r.weak_import |= it->weak_import;
+        if (it->visibility != NativeVisibility::Inherit) r.visibility = it->visibility;
         r.retained |= it->retained, r.unretained |= it->unretained;
         r.consumes_self |= it->consumes_self, r.consumed |= it->consumed, r.inner_ptr |= it->inner_ptr;
         if (it->method_family) r.method_family = it->method_family;
@@ -712,7 +713,11 @@ u16 Parser::declaration_attrs(Func* f, usize from, usize to) {
     if (lx_.attrs.empty() || in_runtime()) return 0;
     LexResult::AttrRec a = attrs_in(from, to);
     if (!a.at) return 0;
+    if (a.section && (native_elf_object() || parse_setup.macho_object))
+        fatal(f->loc, "native objects do not support explicit function sections");
+    if (a.visibility != NativeVisibility::Inherit && !parse_setup.export_all_c) native_visibility_[f] = a.visibility;
     if (objc_ready_ && a.weak_import && cxx() && !f->extern_c) objc_weak_cxx_.insert(f);
+    if (native_apple_abi() && !lex_options.objc && a.weak_import) native_weak_funcs_.insert(f);
     if (a.fn & FnAttr::AlwaysInline) f->always_inline = true;
     f->attrs |= u16(a.fn & ~FnAttr::AlwaysInline);
     if (a.format) format_attr_[f] = a.format;
@@ -3156,6 +3161,12 @@ Type* Parser::class_body(Type* st, u32 name) {
                                                || interner().name(fname).starts_with("operator delete"));
                 Func* f = make_method(st, fname, ft, params, is_static || ds.is_static || xobj || alloc_op);
                 f->strict_noexcept = last_noexcept_strict_ && !in_runtime();
+                // A deallocation function without an exception specification
+                // is implicitly noexcept. Its native boundary must terminate
+                // even if its body calls a foreign allocator.
+                if (parse_setup.apple_itanium && alloc_op && !last_noexcept_spec_ && !nx_at
+                    && interner().name(fname).starts_with("operator delete"))
+                    f->is_noexcept = f->strict_noexcept = true;
                 if (nx_at) defer_nx(f, st, nx_at, params);
                 declaration_attrs(f, member_from);
                 if (is_inline || ds.is_inline) f->declared_inline = true;
@@ -3212,7 +3223,7 @@ Type* Parser::class_body(Type* st, u32 name) {
                 auto name_static = [&] {
                     if (exchange(named, true)) return;
                     sd->statics.push_back({fname, g}), mark_member_name(fname);
-                    if (parse_setup.apple_itanium) native_statics_[g] = {st, fname};
+                    if (parse_setup.apple_itanium || parse_setup.itanium) native_statics_[g] = {st, fname};
                     if (parse_setup.apple_itanium && (ds.is_inline || ds.is_constexpr || is_constexpr)) native_inline_vars_.insert(g);
                 };
                 auto add_static = [&] {
@@ -8797,6 +8808,10 @@ void Parser::itanium_symbols() {
         if (local || (f->body && itanium_inline(f) && !f->referenced && !f->address_used)) continue;
         if (f->attrs & FnAttr::Weak) fatal(f->loc, "--abi=itanium does not support weak declarations");
         if (prog_.host_names.contains(f)) fatal(f->loc, "--abi=itanium conflicts with explicit host names");
+        // A nonvirtual declaration alone has no ABI surface in this object.
+        // Direct calls set referenced, address materialization sets address_used.
+        // Keep vtable entries and constructor/destructor variants checked.
+        if (!f->body && !special && !f->is_virtual && !f->referenced && !f->address_used) continue;
         if (f->cls) itanium_storage(f->cls, f->loc);
         itanium_signature(f->ty, f->hidden, f->loc);
         // Members defaulted in the class are inline, so other objects have them too.
@@ -9197,8 +9212,11 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
             if (live.size() > at && live[at].v == guard) live.erase(live.begin() + at);
         }
     } drop{live_, live_.size(), guard};
+    bool elf_guard = parse_setup.itanium && parse_setup.native_cleanup && !in_runtime() && !tls;
     if (cxx() && !tls) {
-        guard->rare.own().cleanup = rt("__ftl_guard_abort");
+        guard->rare.own().cleanup = elf_guard
+            ? itanium_import("__cxa_guard_abort", nullptr, void_type, {ptr(long_type)})
+            : rt("__ftl_guard_abort");
         live_.push_back({guard, depth(), false, true});
     }
     Expr* init = nullptr;
@@ -9381,7 +9399,7 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
     s->expr = bin(tls ? ExprKind::Eq : ExprKind::Le, int_type, seen, int_lit(0, long_type));
     // Only the first byte of a native guard says that the object is built.
     // The C++ runtime keeps its own state in the others while a thread builds.
-    if (parse_setup.apple_itanium && !in_runtime() && !tls) {
+    if ((parse_setup.apple_itanium || elf_guard) && !in_runtime() && !tls) {
         seen = asm_expr(AsmOp::AtomicLoad, 1, {int_lit(0, long_type), cast(addr_of(var_ref(guard, loc)), long_type)}, loc);
         s->expr = bin(ExprKind::Eq, int_type, bin(ExprKind::BitAnd, long_type, seen, int_lit(255, long_type)), int_lit(0, long_type));
     }
@@ -9395,10 +9413,21 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
         s->body = expr_stmt(comma(seq, assign(var_ref(guard, loc), var_ref(static_seq_, loc))), loc);
     } else {
         Stmt* claim = mk_stmt(StmtKind::If, loc);
-        claim->expr = rt_call(HookId::rt_guard_acquire, {addr_of(var_ref(guard, loc))}, loc);
-        Expr* done = rt_call(
-            "__ftl_guard_release", {addr_of(var_ref(guard, loc)), addr_of(var_ref(static_seq_, loc))}, loc
-        );
+        // Only the initializer owns the guard. If acquisition itself throws,
+        // unwind outer objects without aborting another thread's guard.
+        if (parse_setup.native_cleanup && live_.size() > drop.at && live_[drop.at].v == guard)
+            live_.erase(live_.begin() + drop.at);
+        Expr* done;
+        if (elf_guard) {
+            Func* acquire = itanium_import("__cxa_guard_acquire", nullptr, int_type, {ptr(long_type)});
+            acquire->is_noexcept = false;
+            Func* release = itanium_import("__cxa_guard_release", nullptr, void_type, {ptr(long_type)});
+            claim->expr = call(acquire, {addr_of(var_ref(guard, loc))}, loc);
+            done = call(release, {addr_of(var_ref(guard, loc))}, loc);
+        } else {
+            claim->expr = rt_call(HookId::rt_guard_acquire, {addr_of(var_ref(guard, loc))}, loc);
+            done = rt_call("__ftl_guard_release", {addr_of(var_ref(guard, loc)), addr_of(var_ref(static_seq_, loc))}, loc);
+        }
         claim->body = expr_stmt(comma(c, done), loc);
         s->body = claim;
     }

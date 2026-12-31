@@ -154,7 +154,112 @@ Expr* Parser::arm_cleanup(Expr* cleanup, usize mark, Expr* slot) {
     return r;
 }
 
+// Header-only functions are sometimes parsed eagerly. Keep the unsupported
+// operation in the tree and reject it when lowering reaches this body.
+Expr* Parser::unsupported_native_exception(SrcLoc loc) {
+    Func*& f = prog_.unsupported_native_throw;
+    if (!f) f = internal_func(interner().intern("__ftl_unsupported_native_throw"), void_type, {});
+    return call(f, {}, loc);
+}
+
+// The bundled exception classes store a private string. For the NDK's
+// libc++ ABI, construct the host's logic_error base and install the
+// derived address point, RTTI and complete destructor just as libc++ does.
+// Only recognize direct prvalues of the bundled standard declarations.
+Expr* Parser::ndk_exception(SrcLoc loc) {
+    usize k = is_ident(S_std) && peek(1).kind == Tok::ColonColon ? 2 : 0;
+    if ((!k && !in_runtime()) || peek(k).kind != Tok::Ident || peek(k + 1).kind != Tok::LParen
+        || toks_[closer(pos_ + k + 1) + 1].kind != Tok::Semi) return nullptr;
+    u32 sym = peek(k).sym;
+    StringView name = interner().name(sym);
+    bool message = name == "logic_error" || name == "length_error" || name == "out_of_range";
+    if (!message && name != "bad_alloc" && name != "bad_array_new_length") return nullptr;
+    const Entry* type = std_entry(sym);
+    if (!type || type->kind != EntryKind::Type || !type->rt) return nullptr;
+    pos_ += k + 1;
+    Vec<Expr*> args = parse_args();
+    Type* raw = ptr(void_type);
+    Expr* seq = nullptr;
+    Var* base = nullptr;
+    auto address = [&] { return cast(addr_of(var_ref(base, loc)), raw); };
+    if (message) {
+        if (args.size() != 1) return unsupported_native_exception(loc);
+        Expr* msg = decay(args[0]);
+        if (!msg->ty->is_ptr() || msg->ty->base->kind != TypeKind::Char || msg->ty->base->chr
+            || msg->ty->base->alt || (msg->ty->pcv & Type::cv_volatile))
+            return unsupported_native_exception(loc);
+        // The only potentially throwing constructor runs before allocation.
+        // The refcounted message copy and both complete destructors are noexcept.
+        base = new_temp(array(long_type, 2), loc);
+        Func* init = itanium_import("_ZNSt11logic_errorC1EPKc", nullptr, void_type, {raw, raw});
+        init->is_noexcept = false;
+        seq = call(init, {address(), cast(msg, raw)}, loc);
+    } else if (!args.empty()) return unsupported_native_exception(loc);
+    String id = "St" + std::to_string(name.size()) + String(name);
+    Var* storage = new_temp(raw, loc);
+    Func* alloc = itanium_import("__cxa_allocate_exception", nullptr, raw, {ulong_type});
+    seq = comma(seq, assign(var_ref(storage, loc), call(alloc, {int_lit(message ? 16 : 8, ulong_type, loc)}, loc)));
+    if (message) {
+        const char* symbol = name == "logic_error" ? "_ZNSt11logic_errorC1ERKS_" : "_ZNSt11logic_errorC2ERKS_";
+        Func* copy = itanium_import(symbol, nullptr, void_type, {raw, raw});
+        Func* drop = itanium_import("_ZNSt11logic_errorD1Ev", nullptr, void_type, {raw});
+        seq = comma(seq, call(copy, {var_ref(storage, loc), address()}, loc));
+        seq = comma(seq, call(drop, {address()}, loc));
+    } else {
+        Func* init = itanium_import("_ZN" + id + "C1Ev", nullptr, void_type, {raw});
+        seq = comma(seq, call(init, {var_ref(storage, loc)}, loc));
+    }
+    // Keep references to interposable symbols in loader-relocated cells.
+    auto data = [&](const String& symbol, i64 offset) {
+        Var*& slot = itanium_scalars_[symbol];
+        if (!slot) {
+            slot = itanium_data("__ftl_exc." + symbol, 1);
+            slot->relocs().push_back({0, -1, itanium_foreign(symbol), offset});
+        }
+        return index(var_ref(slot, loc), int_lit(0, long_type, loc), loc);
+    };
+    if (message && name != "logic_error")
+        seq = comma(seq, assign(deref(cast(var_ref(storage, loc), ptr(long_type)), loc), data("_ZTV" + id, 16)));
+    Expr* info = cast(data("_ZTI" + id, 0), raw);
+    Func* dtor = itanium_import("_ZN" + id + "D1Ev", nullptr, void_type, {raw});
+    Func* raise = itanium_import("__cxa_throw", nullptr, void_type, {raw, raw, raw});
+    raise->is_noexcept = false;
+    return comma(seq, call(raise, {var_ref(storage, loc), info, cast(func_address(dtor, loc), raw)}, loc));
+}
+
 Expr* Parser::throw_expr(SrcLoc loc) {
+    if (parse_setup.native_exceptions) {
+        if (is(Tok::Semi) || is(Tok::RParen) || is(Tok::Comma) || is(Tok::Colon))
+            return unsupported_native_exception(loc);
+        if (target_ndk_sysv && parse_setup.itanium)
+            if (Expr* e = ndk_exception(loc)) return e;
+        Expr* e = rvalue(assignment());
+        if (in_runtime()) return unsupported_native_exception(loc);
+        Type* t = Types::unqual(e->ty);
+        if (parse_setup.apple_itanium && parse_setup.sdk_library && t->is_class()) {
+            if (Expr* raise = native_sdk_throw(t, e, loc)) return raise;
+            return unsupported_native_exception(loc);
+        }
+        if (!t->is_arith() || t->is_enum || t->mem_of || t->chr || t->bitw || t->size > 8 || (t->is_float() && t->alt))
+            return unsupported_native_exception(loc);
+        // Evaluate first, so a throwing operand cannot leak an allocated
+        // exception. Arithmetic payloads need no destructor callback.
+        Type* raw = ptr(void_type);
+        Var* value = new_temp(t, loc);
+        Var* storage = new_temp(raw, loc);
+        Expr* seq = assign(var_ref(value, loc), e);
+        auto runtime = [&](const char* name, Type* ret, ListRef<Type*> params) {
+            return parse_setup.apple_itanium ? native_import_function(name, ret, params)
+                                            : itanium_import(name, nullptr, ret, params);
+        };
+        Func* alloc = runtime("__cxa_allocate_exception", raw, {ulong_type});
+        Func* raise = runtime("__cxa_throw", void_type, {raw, raw, raw});
+        raise->is_noexcept = false;
+        seq = comma(seq, assign(var_ref(storage, loc), call(alloc, {int_lit(t->size, ulong_type, loc)}, loc)));
+        seq = comma(seq, assign(deref(cast(var_ref(storage, loc), ptr(t)), loc), var_ref(value, loc)));
+        Expr* info = parse_setup.apple_itanium ? addr_of(var_ref(typeinfo_of_any(t), loc)) : itanium_typeinfo(t, loc);
+        return comma(seq, call(raise, {var_ref(storage, loc), cast(info, raw), cast(int_lit(0, long_type, loc), raw)}, loc));
+    }
     if (objc_try_fn_ && objc_try_fn_ == fn_ && parse_setup.apple_itanium)
         fatal(loc, "native Objective-C++ handlers cannot throw or rethrow a C++ exception directly");
     if (objc_try_fn_ && objc_try_fn_ == fn_) fatal(loc, "C++ throw inside @try is not supported in a native object");
@@ -212,6 +317,7 @@ Expr* Parser::throw_expr(SrcLoc loc) {
 }
 
 Stmt* Parser::try_stmt(SrcLoc loc, Vec<Stmt*>* prefix, bool rethrow, const TryParts* made) {
+    if (parse_setup.native_exceptions) fatal(loc, "--abi=itanium does not support native function try blocks");
     init_exceptions();
     prog_.has_handlers = true;
     Stmt* t = mk_stmt(StmtKind::Try, loc);
