@@ -2130,6 +2130,15 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
             UnorderedMap<const Block*, i32> depth_at;
             UnorderedSet<const Block*> noreturn_blocks;
             bool depth_known = false;
+            // A checked numeric accessor can have a large error path. Look for
+            // its loop even when no other callee requires loop information.
+            auto numeric_accessor = [&](const Inst* call) {
+                if constexpr (!(target_android || target_os_macos || (target_is_x64 && target_os_linux)))
+                    return false;
+                return !m.optimize_size && (call->ty == Ty::F32 || call->ty == Ty::F64)
+                    && call->ops.size() == 1 && call->ops[0]->op == Op::Alloca && call->ops[0]->imm <= 64
+                    && !call->callee->is_runtime && size_of[id(call->callee)] <= single_site_limit;
+            };
             std::unique_ptr<HotSites> hot;
             if (f->profiled)
                 hot.reset(new HotSites{m, *f, recursive, size_of, member_pos, n, scc.size(), hot_count, cold_count,
@@ -2146,6 +2155,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                     calls.push_back(i);
                     if (!vector_only
                         && (i->callee->declared_inline || i->callee->in_class || float_leaf[id(i->callee)]
+                            || numeric_accessor(i)
                             || (runtime_vector[id(i->callee)] && !(split && member_pos.contains(i->callee)))))
                         depth_known = true;
                 }
@@ -2475,6 +2485,11 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                             ok = true, gs = kept;
                     }
                 }
+                // Expose the local object's tag and payload to scalar replacement.
+                if (!ok && !vector_only && numeric_accessor(c) && size + gs <= two_site_caller_cap
+                    && !recursive[gi] && sites(g) <= member_few_sites
+                    && in_loop.contains(c) && !site_cold() && !has_cycle(*g))
+                    ok = true;
                 bool ai_chain = ai_wrapper[gi] && f->always_inline && gs <= ai_wrapper_limit;
                 if (!ok && !vector_only && (g->always_inline || ai_chain) && !recursive[gi] && gs <= always_attr_limit
                     && size < always_attr_caller_cap)
@@ -2970,6 +2985,11 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const 
     };
     for (const auto& [w, name] : m.host_exports) visit(w);
     for (const auto& [address, f] : m.callbacks) visit(f);
+#if defined(HYPERCC_ANDROID)
+    for (const Global& g : m.globals)
+        for (const auto& r : g.relocs)
+            if (r.callback && !r.callback->undefined) visit(r.callback);
+#endif
   again:
     while (!work.empty()) {
         Function* f = take_back(work);

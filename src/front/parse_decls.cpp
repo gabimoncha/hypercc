@@ -823,7 +823,7 @@ DeclSpec Parser::decl_spec_impl(Type* base, bool is_const) {
                     if (n == "_Thread_local" || n == "__thread"
                         || (n == "_Atomic" && peek(1).kind != Tok::LParen) || n == "_Noreturn" || n == "__restrict"
                         || n == "_Imaginary") {
-                        if (n == "_Imaginary" && !in_runtime()) fatal(t.loc(), "FTLC does not support imaginary "
+                        if (n == "_Imaginary" && !in_runtime()) fatal(t.loc(), "hypercc does not support imaginary "
                                                                       "types");
                         if (n == "_Thread_local" || n == "__thread") ds.is_tls = true;
                         if (n == "_Atomic") saw_atomic = true;
@@ -1039,15 +1039,32 @@ DeclSpec Parser::decl_spec_impl(Type* base, bool is_const) {
                 }
                 if (is_function_wrapper_name(n) && cxx() && peek(1).kind == Tok::Lt) {
                     next();
-                    next();
-                    Type* sig = type_name();
-                    if (sig->kind == TypeKind::Func && last_ref_qual_ == 2 && n == "move_only_function") {
-                        Type* rs = arena().make<Type>();
-                        *rs = *sig;
-                        rs->mref = 2;
-                        sig = rs;
+                    // A pack in an alias expands to the entire signature.
+                    // The single-type fast path below would discard the ellipsis.
+                    usize end = angle_end(pos_, false, true);
+                    if (end && toks_[end].kind != Tok::Shr) --end;
+                    Type* sig;
+                    if (end > pos_ && toks_[end - 1].kind == Tok::Ellipsis) {
+                        auto* td = hook_template(n == "move_only_function" ? HookId::fn_move_ttp : HookId::fn_ttp);
+                        auto args = parse_template_arg_list(td);
+                        if (args.size() != 1 || !args[0].ty) {
+                            // An empty substitution can be a discarded overload.
+                            if (sfinae_) sfinae_fail_ = true;
+                            base = undefined_function_wrapper(void_type, n);
+                            continue;
+                        }
+                        sig = args[0].ty;
+                    } else {
+                        next();
+                        sig = type_name();
+                        if (sig->kind == TypeKind::Func && last_ref_qual_ == 2 && n == "move_only_function") {
+                            Type* rs = arena().make<Type>();
+                            *rs = *sig;
+                            rs->mref = 2;
+                            sig = rs;
+                        }
+                        close_angle();
                     }
-                    close_angle();
                     if ((sig->kind != TypeKind::Func && sig->kind != TypeKind::TParam && !is_dependent(sig))
                         || (sig->kind == TypeKind::Func && n == "function" && (sig->fn_const || sig->mref || sig->nx))) {
                         base = undefined_function_wrapper(sig, n);
@@ -1331,7 +1348,7 @@ Expr* e = expression();
     if (bitint_loc.line) {
         if (bitint_w < (is_unsigned ? 1 : 2) || bitint_w > 128)
             fatal_printf(bitint_loc,
-                  bitint_w > 128 ? "FTLC does not support _BitInt(%lld): the widest _BitInt is 128 bits "
+                  bitint_w > 128 ? "hypercc does not support _BitInt(%lld): the widest _BitInt is 128 bits "
                                    "(BITINT_MAXWIDTH)"
                                  : "_BitInt(%lld): the width must be %s..128 (BITINT_MAXWIDTH)",
                   static_cast<long long>(bitint_w), is_unsigned ? "1" : "2");
@@ -1956,7 +1973,11 @@ Type* Parser::enum_spec(StructDef* owner) {
     u32 anon_key = 0;
     if (name && cxx()) {
         type_lookup_ = true;
+        // Declarations with external linkage name one type even when the
+        // other unit's declaration is hidden from ordinary name lookup.
+        enum_redeclaration_ = !qual && (is(Tok::LBrace) || ((scoped || fixed) && is(Tok::Semi)));
         Type* prior = qual ? qual : typedef_named(name);
+        enum_redeclaration_ = false;
         type_lookup_ = false;
         if (const EnumDef* pd = prior ? enum_def(prior) : nullptr; prior && (!pd || pd->key.empty()))
             prior = nullptr;
@@ -2031,6 +2052,17 @@ Type* Parser::enum_spec(StructDef* owner) {
         d.anon = true, d.scoped = scoped, d.fixed = scoped || fixed;
         if (anon_key) anon_enum_defs_.try_emplace(anon_key, enum_ty);
     }
+    // A header can redeclare an already visible type without creating a new
+    // lookup entry. Other units may include just that header.
+    if (view_filter_ && cxx() && name && !qual && !member_def && !owner && enum_ty->is_enum
+        && !in_runtime() && depth() == 0 && class_body_depth_ == 0
+        && (is(Tok::LBrace) || ((scoped || fixed) && is(Tok::Semi))) && typedef_named(name) == enum_ty)
+        tu_view_decls_[enum_ty].push_back({static_cast<u32>(tu_count_), read_of_line(name_at.line)});
+    // Enumerators require a visible definition even for qualified lookup.
+    // Record every definition even when its body is reused.
+    if (view_filter_ && cxx() && is(Tok::LBrace) && !member_def && !owner
+        && enum_ty->is_enum && !in_runtime() && depth() == 0 && class_body_depth_ == 0)
+        tu_view_enums_[enum_ty].push_back({static_cast<u32>(tu_count_), read_of_line(name_at.line)});
     if (same_as_prev) {
         skip_class_body();
         if (!scoped)
@@ -2137,9 +2169,6 @@ Type* Parser::enum_spec(StructDef* owner) {
             for (usize i = owner_from; i < owner->enumerators.size(); ++i) owner->enumerators[i].ty = enum_ty;
         if (own_scope) pop_scope();
         if (member_def && member_cls) pop_scope(), cur_class_ = sv_cls;
-        if (view_filter_ && cxx() && !name && !scoped && !member_def && enum_ty->is_enum && !in_runtime()
-            && depth() == 0 && class_body_depth_ == 0)
-            tu_view_enums_[enum_ty].push_back({static_cast<u32>(tu_count_), read_of_line(name_at.line)});
         if (cxx() && !scoped && !member_def && enum_ty->is_enum && !in_runtime()) {
             auto own = [&](u32 sym) {
                 return sym < table_.size() && !table_[sym].empty() && table_[sym].back().kind == EntryKind::EnumConst;
@@ -2433,7 +2462,7 @@ void Parser::unchecked_assertion(usize from, usize to, const CeLast& failed) {
     SrcLoc at = toks_[from].loc();
     String text = diag_source_text(at, toks_[to - 1].loc());
     if (u32 n = diag_span_len(at, toks_[to - 1].loc())) diag_span(at, n);
-    warning(Warn::StaticAssertUnchecked, at, "static assertion not checked: FTLC cannot evaluate '{}'", text);
+    warning(Warn::StaticAssertUnchecked, at, "static assertion not checked: hypercc cannot evaluate '{}'", text);
 }
 
 String float_text(f64 d, bool single) {
@@ -4051,8 +4080,8 @@ Type* Parser::declarator(Type* base, u32* name, Vec<Var*>* params, bool direct_i
         bool empty_parens = !cxx() && is(Tok::RParen);
         if (is(Tok::KwVoid) && peek(1).kind == Tok::RParen) next();
         if (!cxx() && params && is(Tok::Ident) && (peek(1).kind == Tok::Comma || peek(1).kind == Tok::RParen)
-            && !is_type_start(0))
-            knr_definition(pos_ - 1);
+            && !is_type_start(0) && knr_definition(pos_ - 1) && parse_setup.macho_exports && name)
+            knr_fns_.insert(*name); // Also covers a parenthesized declarator such as int (f)(c).
         auto pack_elem_param = [&](Type* et, u32 name, usize i, u8 cv) {
             if (sfinae_ && et->kind == TypeKind::Void && !et->copy_in) sfinae_fail_ = true;
             if (et->kind == TypeKind::Array) et = ptr(et->base);
@@ -4707,7 +4736,8 @@ bool Parser::using_enumerator(StructDef* cls) {
     Type* et = nullptr;
     usize type_end = 0;
     softly([&] { return (et = type_name_before(k - 2)) != nullptr && (type_end = pos_); });
-    if (auto* sc = et && et->is_enum && type_end == k - 2 ? enum_scope(et) : nullptr)
+    if (auto* sc = et && et->is_enum && type_end == k - 2 && !(view_filter_ && view_hides(et, true))
+                       ? enum_scope(et) : nullptr)
         for (auto& [sym, v] : *sc)
             if (sym == toks_[k - 1].sym) {
                 if (cls) cls->enumerators.push_back({sym, v, et}), mark_member_name(sym);
@@ -5337,7 +5367,7 @@ void Parser::file_scope_asm() {
         const Entry* e = sym ? lookup(sym) : nullptr;
         if (e && e->kind == EntryKind::Var) {
             if (after_blob)
-                fatal(loc, "file-scope asm: label '{}' marks the end of the data before it: not supported by FTLC yet",
+                fatal(loc, "file-scope asm: label '{}' marks the end of the data before it: not supported by hypercc yet",
                       name);
             Var* v = static_cast<Var*>(e->p);
             if (Type* t = v->ty; t->kind == TypeKind::Array && t->count < 0 && t->base->size > 0 && !v->has_init)
@@ -5472,7 +5502,7 @@ void Parser::file_scope_asm() {
                 return;
             }
             if (visible(name))
-                fatal(loc, "file-scope asm: labels '{}' and '{}' name one address: not supported by FTLC yet",
+                fatal(loc, "file-scope asm: labels '{}' and '{}' name one address: not supported by hypercc yet",
                       name, l);
             name = l;
         } else if (name.empty() || visible(l)) {
@@ -5620,7 +5650,7 @@ void Parser::file_scope_asm() {
         }
         if (now == Text && !code_bytes && dir != ".comm" && dir != ".lcomm") {
             if (dir == ".incbin")
-                fatal(loc, "file-scope asm: '{}' in a code section is not supported by FTLC yet", dir);
+                fatal(loc, "file-scope asm: '{}' in a code section is not supported by hypercc yet", dir);
             text_line(line);
             continue;
         }
@@ -5710,7 +5740,7 @@ void Parser::file_scope_asm() {
                 rest = trim(rest.substr(1));
             }
         } else {
-            fatal(loc, "file-scope asm directive '{}' is not supported by FTLC yet", dir);
+            fatal(loc, "file-scope asm directive '{}' is not supported by hypercc yet", dir);
         }
         if (code_bytes) {
             String b = ".byte ";
@@ -5728,7 +5758,7 @@ void Parser::file_scope_asm() {
     }
     if (code_lines.empty()) return;
     if constexpr (!target_is_x64)
-        fatal(loc, "file-scope asm functions for target {} are not supported by FTLC yet", target_name());
+        fatal(loc, "file-scope asm functions for target {} are not supported by hypercc yet", target_name());
     String out;
     Vec<Pair<String, usize>> labels;
     usize code_align = 1, failed = 0;
@@ -6727,6 +6757,15 @@ void Parser::top_level() {
             {
                 LexResult::AttrRec a = lx_.attrs.empty() ? LexResult::AttrRec{} : attrs_in(ds.from, pos_);
                 Override alias(decl_alias_, a.fn & FnAttr::Weak ? 0 : a.alias);
+                bool imported = false;
+                if ((parse_setup.macho_object || target_android) && !in_runtime()) {
+                    imported = a.at && any_of(lx_.host_attrs, [&](const LexResult::HostAttr& h) {
+                        return h.at >= ds.from && h.at <= a.at && (h.names[0] || h.names[1]);
+                    });
+                    if (parse_setup.android_imports && !decl_internal_)
+                        imported |= std::ranges::contains(*parse_setup.android_imports, interner().name(decl_name));
+                }
+                Override host_import(decl_host_import_, imported);
                 f = declare_func(decl_name, ty, dloc, params);
             }
             if (last_contracts_) [[unlikely]]
@@ -8100,7 +8139,7 @@ Expr* Parser::qualified_member(Type* cls, SrcLoc loc) {
             return comma(assign(dst, src), dst);
         }
     }
-    if (const EnumDef* es = enum_def(cls))
+    if (const EnumDef* es = enum_def(cls); es && !(view_filter_ && view_hides(cls, true)))
         if (const i64* v = enumerator_value(*es, name)) {
             next();
             if (cls == enum_open_)
@@ -8659,7 +8698,7 @@ Expr* Parser::aggregate_init(Expr* obj, Expr* list) {
         Expr* d = list->args()[i];
         if (i > d0 && !ty->sd->pos_init.line) ty->sd->pos_init = d->loc, ty->sd->desig_init = true;
         if (d->kind != ExprKind::Desig || !is_field_desig(d) || d->a->kind == ExprKind::Desig)
-            fatal(d->loc, "this designated initializer is not supported by FTLC yet");
+            fatal(d->loc, "this designated initializer is not supported by hypercc yet");
         usize fi = field_index(ty, u32(d->ival), d->loc);
         if (sfinae_ && !in_runtime() && !ty->sd->is_union && std::any_of(fa.begin() + fi, fa.end(), [](Expr* x) { return x; }))
             sfinae_fail_ = true;
@@ -9536,7 +9575,7 @@ Expr* Parser::new_expr(SrcLoc loc) {
         if (flat) {
             if (place || (list && !list->args().empty()))
                 fatal(loc, "an array new of arrays of a class with constructors or a destructor is not supported by "
-                      "FTLC yet");
+                      "hypercc yet");
             if (nothrow) {
                 Var* count = new_temp(long_type, loc);
                 Expr* made;

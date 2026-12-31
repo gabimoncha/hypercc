@@ -9,7 +9,7 @@ static void __ftl_dl_say(const char* s) {
 }
 __attribute__((noinline, cold)) void __ftl_foreign_bad_call(long fn) {
   if ((unsigned long)fn < 0x10000) return;
-  __ftl_dl_say("ftlc: a call to a loaded library's function whose type FTLC cannot pass to other compilers' code\n");
+  __ftl_dl_say("hypercc: a call to a loaded library's function whose type hypercc cannot pass to other compilers' code\n");
   abort();
 }
 void __ftl_callback_prepare(long fn) {
@@ -21,7 +21,7 @@ void __ftl_callback_prepare(long fn) {
 }
 long __ftl_callback_other(long fn) {
   if ((unsigned long)fn < 16 || (unsigned long)fn >= 0x10000) return fn;
-  __ftl_dl_say("ftlc: a library was given a function that it cannot call, because of the function's type\n");
+  __ftl_dl_say("hypercc: a library was given a function that it cannot call, because of the function's type\n");
   abort();
 }
 void __ftl_visitor_gone(void) {
@@ -253,9 +253,9 @@ char* dlerror(void) {
   int failed = __ftl_dl_failed;
   __ftl_dl_failed = 0;
 #if defined(__linux__)
-  return failed ? "FTLC loads shared libraries only in a program built with -fdlopen" : 0;
+  return failed ? "hypercc loads shared libraries only in a program built with -fdlopen" : 0;
 #else
-  return failed ? "FTLC does not support dynamic loading" : 0;
+  return failed ? "hypercc does not support dynamic loading" : 0;
 #endif
 }
 int dladdr(const void* addr, Dl_info* info) {

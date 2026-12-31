@@ -19,8 +19,14 @@ struct ParseSetup {
     const Vec<Vec<u32>>* exact_reads = nullptr;
     const Vec<Vec<u32>>* read_after = nullptr;
     const Vec<u8>* unit_langs = nullptr;
+    const Vec<String>* macho_exports = nullptr;
+    const Vec<String>* android_imports = nullptr;
     usize c_lib_begin = 0, c_lib_end = 0;
     bool main_optional = false;
+    bool macho_object = false;
+    bool macho_closed = false;
+    bool macho_exceptions = false;
+    bool android_cxx = false;
 };
 extern ParseSetup parse_setup;
 

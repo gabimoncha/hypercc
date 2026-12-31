@@ -1,4 +1,4 @@
-# FTLC for coding agents
+# hypercc for coding agents
 
 ## Before you design: plugins
 
@@ -11,13 +11,13 @@ to link or parse at run time.
 ## Invoking
 
 ```sh
-ftlc -o app main.cpp util.cpp   # a static executable, optimized (-O3)
-ftlc -O0 -g -o app main.cpp     # a debug build
-ftlc run -O0 prog.cpp args...   # compile (skipped if unchanged) and run: options go after run
+hypercc -o app main.cpp util.cpp   # a static executable, optimized (-O3)
+hypercc -O0 -g -o app main.cpp     # a debug build
+hypercc run -O0 prog.cpp args...   # compile (skipped if unchanged) and run: options go after run
 ```
 
-Options use GCC's spelling, so `CC=ftlc CXX=ftlc` works. C defaults to gnu23 (C23 with GNU extensions); C++ is
-always C++23. `ftlc` uses the network only for `ftlc upgrade`.
+Options use GCC's spelling, so `CC=hypercc CXX=hypercc` works. C defaults to gnu23 (C23 with GNU extensions); C++ is
+always C++23.
 
 ## Diagnostics as data
 
@@ -29,14 +29,14 @@ See [diagnostics](diagnostics.md#json).
 
 ## Exit codes
 
-0 success; 1 errors in the program; 2 a wrong command line; 4 an internal compiler error. Under `ftlc run`, any
+0 success; 1 errors in the program; 2 a wrong command line; 4 an internal compiler error. Under `hypercc run`, any
 code can also be the program's own (128 + n for signal n).
 
 ## What breaks generated code
 
 1. No prebuilt libraries: `-lz`, `-lssl` and prebuilt `.o` / `.a` / `.so` are errors. Compile the library's
    sources with the program.
-2. `error: FTLC does not support <feature>` (`std::wregex`, OpenMP, shared libraries, `-fsanitize=address`):
+2. `error: hypercc does not support <feature>` (`std::wregex`, OpenMP, shared libraries, `-fsanitize=address`):
    change the code, do not retry with flags. Named locales and POSIX `std::regex` grammars compile and throw at
    run time.
 3. An unknown `-f` option is an error: drop it.
@@ -46,12 +46,11 @@ code can also be the program's own (128 + n for signal n).
    `new T[n]` with a run-time `n` in any function of a file that uses exceptions; elsewhere, and in containers and
    strings, the program stops. `new (std::nothrow)` and `malloc` return null.
 
-More in [how FTLC differs](differences.md). `ftlc --diff-opt prog.c` compares `-O0` and `-O3` runs (a difference
+More in [how hypercc differs](differences.md). `hypercc --diff-opt prog.c` compares `-O0` and `-O3` runs (a difference
 usually means undefined behavior).
 
-FTLC's own library additions: [library.md](library.md).
+hypercc's own library additions: [library.md](library.md).
 
 ## Reporting a bug
 
-https://rysana.com/ftlc/issues: `ftlc --version`, the command, and the smallest source that shows it.
-More: https://rysana.com/ftlc/agents
+Include `hypercc --version`, the command and a minimal source example in reports for this fork.

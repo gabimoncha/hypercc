@@ -445,7 +445,15 @@ static const char arch_int_macro[] = "__wasm32__";
 static_assert(arch_info.char_signed == (arch_info.arch != Arch::A64 || target_os_macos)
                   && arch_info.wchar_signed == arch_info.char_signed,
               "arch_macros: __CHAR_UNSIGNED__ / __WCHAR_TYPE__ follow ArchInfo");
-#if defined(FTL_OS_LINUX)
+#if defined(HYPERCC_ANDROID)
+static const char os_macros[] = R"(__linux 1
+__ANDROID__ 1
+__unix__ 1
+__unix 1
+__ELF__ 1
+)";
+static const char os_int_macro[] = "__linux__";
+#elif defined(FTL_OS_LINUX)
 static const char os_macros[] = R"(__linux 1
 __gnu_linux__ 1
 __unix__ 1

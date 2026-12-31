@@ -1336,7 +1336,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
             Block* b = u.add->block;
             if (!before.empty() && before[0].first->block != b) flush();
             Inst* base;
-            bool anchored = !u.value && symbols[u.at].size() > own_bases && only_address(u.add);
+            // An Android DSO has no standalone image-base anchor.
+            bool anchored = !target_android && !u.value && symbols[u.at].size() > own_bases && only_address(u.add);
             if (!anchored && u.at == b) continue;
             if (anchored) {
                 Inst* anchor = base_at(u.at, nullptr);
@@ -4474,7 +4475,23 @@ class FuncGen : public FuncAlloc<FuncGen> {
         return m;
     }
 
+    void android_extend(Reg r, i8 width) {
+        switch (width) {
+            case -1: a_.movsx8(r, r); break;
+            case 1: a_.movzx8(r, r); break;
+            case -2: a_.movsx16(r, r); break;
+            case 2: a_.movzx16(r, r); break;
+            case -4: case 4: a_.mov_rr(r, r, false); break;
+        }
+    }
+
+    void android_args(const Function& f) {
+        for (int k = 0; k < sysv.n_int_args; ++k)
+            android_extend(static_cast<Reg>(sysv.int_args[k]), f.android_abi.gp[k]);
+    }
+
     void emit_args() {
+        if (target_android) android_args(f_);
         Vec<Inst*> args;
         for (Inst* i : f_.blocks[0]->insts)
             if (i->op == Op::Arg) args.push_back(i);
@@ -5381,6 +5398,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     static inline const ThinVec<Function*> no_table_;
     bool tail_call(const Inst* c) const {
         if ((!opt_ && !o0_tail(c)) || c->op != Op::Call || !c->callee || has_stack_args(c)) return false;
+        if (target_android && (f_.android_abi.result || c->callee->android_abi.result)) return false;
         const Vec<Inst*>& in = c->block->insts;
         usize n = in.size();
         const Inst* hi = n >= 3 && in[n - 2]->op == Op::CallHi && in[n - 2]->ops[0] == c ? in[n - 2] : nullptr;
@@ -8180,6 +8198,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     parallel_move(moves);
                     release_tmps();
                     leave_avx();
+                    if (target_android) android_args(*i->callee);
                     if (framed_) leave_frame();
                     if (!table.empty()) {
                         if (bound) {
@@ -8226,6 +8245,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 call_moves_ = std::move(moves);
                 release_tmps();
                 leave_avx();
+                if (target_android && i->callee) android_args(*i->callee);
                 if (!table.empty()) {
                     if (bound) {
                         a_.alu_ri(Alu::Cmp, id, i32(table.size()), true);
@@ -8240,6 +8260,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     out_.calls.push_back({a_.call(), i->callee});
                 }
                 if (stack_bytes) a_.alu_ri(Alu::Add, RSP, stack_bytes, true);
+                if (target_android && i->callee) android_extend(RAX, i->callee->android_abi.result);
                 load_pinned_masks();
                 if (i->ty != Ty::None) finish(i, sse_arg(i->ty) ? XMM0 : RAX);
                 restore_after_call(i);
@@ -8342,6 +8363,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                          {is_fp(i->ops[0]->ty) ? XMM0 : RAX, i->ops[0]}}
                     );
                 else if (!i->ops.empty()) move_to(sse_arg(i->ops[0]->ty) ? XMM0 : RAX, i->ops[0]);
+                if (target_android) android_extend(RAX, f_.android_abi.result);
                 epilogue();
                 return;
             case Op::CallHi:
@@ -8667,6 +8689,10 @@ void generate(Function* f, const Module& m, const CodegenOptions& opts, FuncCode
                 return;
             }
     if (f->is_runtime && f->name == "__ftl_fnptr_raw") {
+        if (target_android && parse_setup.android_cxx) {
+            out.a.byte(0x0F), out.a.byte(0x0B); // unknown private function ID
+            return;
+        }
         for (u8 b : {0x48, 0x81, 0xFF, 0x00, 0x00, 0x01, 0x00, 0x72, 0x17, 0x49, 0x89, 0xFB, 0x48,
                      0x89, 0xF7, 0x48, 0x89, 0xD6, 0x48, 0x89, 0xCA, 0x4C, 0x89, 0xC1, 0x4D, 0x89,
                      0xC8, 0xB0, 0x08, 0x41, 0xFF, 0xE3, 0x31, 0xC0, 0x31, 0xD2, 0x66, 0x0F, 0xEF, 0xC0, 0xC3})
@@ -8760,7 +8786,7 @@ void Executable::begin(IR::Module& m) {
     m_ = &m;
     s_->img.mod = &m;
     s_->img.optimize = opts_.optimize && !m.optimize_size;
-    s_->img.link.tcb = add_tcb_global(m);
+    if (!target_android) s_->img.link.tcb = add_tcb_global(m);
     s_->img.link.pie = opts_.pie;
     if (opts_.stack_protector) opts_.stack_chk_fail = find_function(m, "__stack_chk_fail");
     if (func_code_cache) {
@@ -9744,7 +9770,7 @@ void Executable::write(const char* path) {
     img.a.code.reserve(code);
     prefault(img.a.code.data() + img.a.code.size(), img.a.code.capacity() - img.a.code.size());
     img.link.relocs.reserve(relocs);
-    emit_start(img, m, opts_.stack_protector != 0);
+    if (!target_android) emit_start(img, m, opts_.stack_protector != 0);
     img.link.debug = opts_.debug, img.link.input = opts_.input, img.link.cxx = opts_.cxx;
     img.link.symbols = opts_.symbols;
     if (opts_.debug) {
@@ -9778,7 +9804,7 @@ void Executable::write(const char* path) {
 #if defined(FTL_OS_WINDOWS)
     append_host_thunks(img, m);
 #endif
-    if (img.link.pie) emit_relocate(img);
+    if (img.link.pie && !target_android) emit_relocate(img);
     img.link.code = img.a.code.data(), img.link.code_size = img.a.code.size();
     write_executable(path, img.link, m);
 }

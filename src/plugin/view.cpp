@@ -192,6 +192,7 @@ struct ViewMaker {
             Plugin::Field v;
             v.name = name(f.name);
             v.in_union = f.in_union;
+            v.is_nonpublic = any_of(sd->nonpub, [&](const auto& entry) { return entry.first == f.name; });
             v.type = type(f.is_const || f.is_volatile
                               ? Types::qual(f.ty, u8((f.is_const ? Type::cv_const : 0)
                                                                   | (f.is_volatile ? Type::cv_volatile : 0)))
@@ -324,6 +325,8 @@ struct ViewMaker {
         d->type = f->ty ? type(f->ty->base) : nullptr;
         d->is_constexpr = f->constexpr_kind >= 2;
         d->is_noexcept = f->is_noexcept;
+        d->is_nonpublic = f->access != 0;
+        d->is_variadic = f->va || (f->ty && f->ty->variadic);
         d->is_static = f->is_static;
         d->is_inline = f->declared_inline || f->in_class;
         d->is_method = f->cls != nullptr;

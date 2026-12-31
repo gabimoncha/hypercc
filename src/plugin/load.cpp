@@ -472,7 +472,7 @@ struct Loader {
     static bool plain_char(Type* t) { return t->kind == TypeKind::Char && t->chr == 0 && t->alt == 0; }
     Type* field_type(Type* t, const char* name, u32* off) {
         const Field* f = parser.find_field(t, interner().intern(name), off);
-        if (!f) type_fail("loading a '" + Types::display(t) + "' is not supported by FTLC yet");
+        if (!f) type_fail("loading a '" + Types::display(t) + "' is not supported by hypercc yet");
         return f->ty;
     }
     Type* elem_of(Type* t, TC c) {
@@ -501,7 +501,7 @@ struct Loader {
             case TypeKind::UInt:
             case TypeKind::Long:
             case TypeKind::ULong:
-                if (t->bitw) type_fail("loading a _BitInt is not supported by FTLC yet");
+                if (t->bitw) type_fail("loading a _BitInt is not supported by hypercc yet");
                 return t->is_enum ? TC::Enum : TC::Int;
             case TypeKind::Float:
             case TypeKind::Double: return TC::Float;
@@ -541,7 +541,7 @@ struct Loader {
         if (!sd->complete) type_fail("incomplete type '" + shown() + "'");
         if (sd->polymorphic) type_fail("'" + shown() + "' has virtual functions (not an aggregate)");
         if (!sd->bases.empty() || sd->lib_base)
-            type_fail("'" + shown() + "' has base classes (loading a class with bases is not supported by FTLC yet)");
+            type_fail("'" + shown() + "' has base classes (loading a class with bases is not supported by hypercc yet)");
         if (sd->hidden_fields) type_fail("'" + shown() + "' has private or protected members (not an aggregate)");
         if (parser.has_user_ctor(t)) type_fail("'" + shown() + "' has user-declared constructors (not an aggregate)");
         return TC::Struct;
@@ -891,7 +891,7 @@ struct Loader {
                 if (!parser.softly([&] { return parser.field_init(f, st), true; }))
                     type_fail(
                         "the default member initializer of '" + String(interner().name(f.name))
-                        + "' cannot be evaluated alone (does it name other members? that is not supported by FTLC yet)"
+                        + "' cannot be evaluated alone (does it name other members? that is not supported by hypercc yet)"
                     );
                 inits_ok.push_back(&f);
             }
@@ -1411,8 +1411,8 @@ struct Loader {
         usize dot = file->path.rfind('.'), slash = file->path.rfind('/');
         bool ext = dot != String::npos && (slash == String::npos || dot > slash) && dot + 1 < file->path.size();
         if (ext && (!arr || (arr == t && !bytes)))
-            type_fail("no plugin of this ftlc reads '" + file->path.substr(dot) + "' files: without one a file loads only "
-                      "as bytes, not as '" + Types::display(t) + "' (FTLC built with plugins reads .json, .csv and .toml)");
+            type_fail("no plugin of this hypercc reads '" + file->path.substr(dot) + "' files: without one a file loads only "
+                      "as bytes, not as '" + Types::display(t) + "' (hypercc built with plugins reads .json, .csv and .toml)");
         if (!arr || (arr == t && !bytes))
             type_fail(
                 "a binary file loads into a byte array, std::array / std::span of bytes or std::string_view, "

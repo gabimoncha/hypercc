@@ -30,7 +30,7 @@ A call to a loaded function that takes or returns a struct or union by value (`d
 
 ## Callbacks
 
-A library can call the program's functions, also from threads of its own. A function pointer of FTLC's holds a small
+A library can call the program's functions, also from threads of its own. A function pointer of hypercc's holds a small
 number, not an address; an argument whose type is a function pointer is converted on its way to the library:
 
     qsort_of_the_library(v, n, sizeof *v, compare);
@@ -48,7 +48,7 @@ the table ends the program as described next.
 
 Without it the library jumps to the small number and the program ends with SIGSEGV. On Linux it first prints
 
-    ftlc: a library called the program through a function pointer FTLC did not convert for it (one in a struct, such as sa_sigaction): pass it through __builtin_ftl_callback
+    hypercc: a library called the program through a function pointer hypercc did not convert for it (one in a struct, such as sa_sigaction): pass it through __builtin_ftl_callback
 
 unless the program has a SIGSEGV handler of its own.
 
@@ -59,10 +59,10 @@ ends.
 
 ## Two C libraries in one process
 
-The library sees the system's C library, the program FTLC's. Each keeps its own state:
+The library sees the system's C library, the program hypercc's. Each keeps its own state:
 
 - **Memory goes back to the side that gave it.** A string from the library's `strdup` is freed with the library's
-  `free`, found with `dlsym`; FTLC's `free` ignores it (a leak), and glibc's `free` of FTLC's memory ends the program.
+  `free`, found with `dlsym`; hypercc's `free` ignores it (a leak), and glibc's `free` of hypercc's memory ends the program.
 
       char* (*lib_strdup)(const char*) = dlsym(RTLD_DEFAULT, "strdup");
       void (*lib_free)(void*) = dlsym(RTLD_DEFAULT, "free");
@@ -70,7 +70,7 @@ The library sees the system's C library, the program FTLC's. Each keeps its own 
       lib_free(s);
 
 - A `FILE*` cannot cross: the program's `stdout` given to the library's `fprintf` crashes it.
-- `dlsym(RTLD_DEFAULT, "printf")` (or `"malloc"`) finds the system's, not FTLC's: that `printf` writes through its own
+- `dlsym(RTLD_DEFAULT, "printf")` (or `"malloc"`) finds the system's, not hypercc's: that `printf` writes through its own
   `stdout` buffer, so its output can come out of order with the program's.
 - `errno`, the locale (`setlocale`) and the environment are separate: the program's `setenv` is not seen by the
   library's `getenv`, nor by a process that the library starts.
@@ -96,8 +96,8 @@ The library sees the system's C library, the program FTLC's. Each keeps its own 
   `dlopen("./foo.dll", ...)` or a full path.
 - `dlopen(NULL)` gives the program's own module, so `dlsym` on it finds only the program's exports. `RTLD_NEXT` acts
   as `RTLD_DEFAULT`, and `dladdr` gives the file and base but no symbol name.
-- `long` is 64 bits in an FTLC program on Windows and 32 bits in a native DLL: declare a DLL's `long` parameters and
-  results as `int` (or `int32_t`) on the FTLC side.
+- `long` is 64 bits in a hypercc program on Windows and 32 bits in a native DLL: declare a DLL's `long` parameters and
+  results as `int` (or `int32_t`) on the hypercc side.
 - Windows 7 or later (Windows 7 with update KB2533623, for the search order above).
 
 ## Limits
@@ -105,5 +105,5 @@ The library sees the system's C library, the program FTLC's. Each keeps its own 
 - C functions only: no C++ classes, and no exception crosses the border.
 - Libraries that expect symbols from the program (`-rdynamic`: a Lua C module in a program with Lua built in) do not
   load.
-- FTLC does not link shared libraries: `-lfoo` and `libfoo.so` on the command line still need the library's source,
-  and FTLC writes no shared libraries (`-shared`).
+- For executables, `-lfoo` and `libfoo.so` on the command line still need the library's source.
+  Only the [Android cross compiler](build.md#android-shared-libraries) writes shared libraries (`-shared`).

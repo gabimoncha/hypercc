@@ -649,6 +649,18 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
     }
     realign_locals(f);
     if (!f.switches.empty()) lower_switches(f, target_has_jump_tables), canonicalize_constants(f);
+#if defined(HYPERCC_ANDROID)
+    if (m.exc_lookup)
+        for (Block* b : f.blocks)
+            for (usize k = 0; k < b->insts.size(); ++k) {
+                Inst* i = b->insts[k];
+                if (i->op != Op::GlobalAddr || i->imm != m.exc_flag) continue;
+                Inst* arg = IRBuilder(f).at(b, k).make(Op::GlobalAddr, ptr_ty);
+                set_imm(arg, m.exc_descriptor);
+                i->callee = m.exc_lookup;
+                set_form(i, Op::Call, {arg});
+            }
+#endif
     compute_rpo(f);
 #ifdef FTL_CHECKED
     checked_dominance(f, "the passes after the last checkpoint");

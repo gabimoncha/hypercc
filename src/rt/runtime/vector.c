@@ -8,10 +8,14 @@
 struct __ftl_vec { char* p; long n; long cap; };
 void* aligned_alloc(unsigned long al, unsigned long n);
 __attribute__((noinline)) static char* __ftl_vec_alloc_aligned(long bytes, long al) {
-  return (char*)aligned_alloc((unsigned long)al, (unsigned long)bytes);
+  char* p = (char*)aligned_alloc((unsigned long)al, (unsigned long)bytes);
+  // The callers' plain allocation fallback cannot satisfy over-alignment.
+  if (!p) __ftl_out_of_memory();
+  return p;
 }
 static char* __ftl_vec_alloc(long bytes, long esz) {
-  return bytes <= 1024 || (esz & -esz) <= 16 ? (char*)malloc((unsigned long)bytes) : __ftl_vec_alloc_aligned(bytes, esz & -esz);
+  // A host heap need not align even small blocks to their size class.
+  return (esz & -esz) <= 16 ? (char*)malloc((unsigned long)bytes) : __ftl_vec_alloc_aligned(bytes, esz & -esz);
 }
 __attribute__((noinline)) char* __ftl_vec_reservation(long bytes) {
   unsigned long lim[2];

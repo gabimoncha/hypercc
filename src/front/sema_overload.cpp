@@ -369,10 +369,11 @@ bool Parser::same_signature_from(Type* a, usize ai, Type* b, usize bi) {
     return true;
 }
 
-static u64 signature_digest(const Type* fty) {
-    u64 h = fty->params.size() * 2 + fty->variadic;
+static u64 signature_digest(const Type* fty, usize hidden) {
+    u64 h = (fty->params.size() - hidden) * 2 + fty->variadic;
     auto mix = [&](u64 v) { h = (h ^ v) * 0x9e3779b97f4a7c15, h ^= h >> 29; };
-    for (Type* t : fty->params)
+    for (usize i = hidden; i < fty->params.size(); ++i) {
+        Type* t = fty->params[i];
         for (bool more = true; more;) {
             t = Types::unqual(t), more = false;
             if (t->is_enum || (t->is_class()))
@@ -380,6 +381,7 @@ static u64 signature_digest(const Type* fty) {
             else if (mix(u64(t->kind)); (t->kind == TypeKind::Ref || t->kind == TypeKind::Ptr) && !t->mem_of && !t->nullp)
                 t = t->base, more = true;
         }
+    }
     return h;
 }
 
@@ -411,7 +413,7 @@ void Parser::index_overloads(Func* head, Func* last) {
     auto add = [&](Func* f) {
         Type* r = f->ty->base;
         return f->ns == ix.ns && r != auto_ret_ && r != auto_ref_ret_ && r != decltype_auto_ret_
-            && (ix.add(f, signature_digest(f->ty)), true);
+            && (ix.add(f, signature_digest(f->ty, f->hidden)), true);
     };
     for (Func* f = head; f; f = f->next_overload)
         if (!add(f)) return;
@@ -553,19 +555,23 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
     ParamCv pcv = param_cv(ty, params);
     auto cv_differs = [&](const Func* f) { return f->param_cv.size() == pcv.size() && f->param_cv != pcv; };
     auto same_redecl_signature = [&](const Func* f) {
-        if (same_signature(f->ty, ty)) return true;
-        bool placeholder = ty->base == auto_ret_ || ty->base == auto_ref_ret_ || ty->base == decltype_auto_ret_;
-        if (!placeholder || f->hidden <= hidden || f->ty->params.size() < f->hidden) return false;
-        Type t = *f->ty;
-        t.params.erase(t.params.begin(), t.params.begin() + (f->hidden - hidden));
-        return same_signature(&t, ty);
+        // A bundled definition with a different result ABI (e.g. div_t)
+        // cannot supply the declaration for an unrelated user overload.
+        if (f->runtime && !in_runtime()
+            && (f->hidden != hidden || (hidden && !same_type(f->ty->base, ty->base)))) return false;
+        // The implicit aggregate result pointer is not a source parameter.
+        if (!same_signature_from(f->ty, f->hidden, ty, hidden)) return false;
+        if (f->param_cv.size() != f->ty->params.size() || pcv.size() != ty->params.size()) return true;
+        for (usize i = hidden; i < pcv.size(); ++i)
+            if (f->param_cv[f->hidden + i - hidden] != pcv[i]) return false;
+        return true;
     };
     if (e && e->kind == EntryKind::Func && e->depth == 0 && cxx() && !in_runtime() && depth() == 0 && table_[name].size() > 1
         && static_cast<Func*>(e->p)->ns != cur_ns_) {
         auto declares = [&](const Entry& x) {
             TemplateDef* td = x.kind == EntryKind::Template ? static_cast<TemplateDef*>(x.p) : nullptr;
             for (Func* f = td ? (td->is_class ? nullptr : td->plain) : static_cast<Func*>(x.p); f; f = f->next_overload)
-                if (f->ns == cur_ns_ && !f->runtime && same_redecl_signature(f) && !cv_differs(f)) return true;
+                if (f->ns == cur_ns_ && !f->runtime && same_redecl_signature(f)) return true;
             return false;
         };
         if (!declares(*e))
@@ -616,11 +622,20 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
         for (const Entry& o : table_[name])
             if (o.kind == EntryKind::Func && o.ns == cur_ns_ && &o != e && o.depth == e->depth)
                 for (Func* f = static_cast<Func*>(o.p); f; f = f->next_overload)
-                    if (f->ns == cur_ns_ && same_redecl_signature(f) && !cv_differs(f)) return set_defaults(f, params), f;
+                    if (f->ns == cur_ns_ && same_redecl_signature(f)) return set_defaults(f, params), f;
     Func** chain = nullptr;
     bool used_chain = false;
     bool lib_set = false;
-    bool deduced_ret = ty->base == auto_ret_ || ty->base == auto_ref_ret_ || ty->base == decltype_auto_ret_;
+    auto deduced = [&](Type* r) { return r == auto_ret_ || r == auto_ref_ret_ || r == decltype_auto_ret_; };
+    bool deduced_ret = deduced(ty->base);
+    auto conflicting_return = [&](const Func* f) {
+        return cxx() && !in_runtime() && !f->runtime && !deduced(f->ty->base) && !deduced_ret
+            && !same_type(f->ty->base, ty->base);
+    };
+    auto return_error = [&](const Func* f) {
+        fatal(loc, "functions that differ only in their return type cannot be overloaded ('{}' and '{}')",
+              Types::display(f->ty->base), Types::display(ty->base));
+    };
     u64 digest = 0;
     OverloadIndex* index = nullptr;
     auto indexed = [&](Func* head) {
@@ -628,7 +643,7 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
         auto it = overload_index_.find(head);
         if (it == overload_index_.end()) return false;
         if (it->second.ns != cur_ns_ || deduced_ret || !used_decl_funcs_.empty()) return overload_index_.erase(it), false;
-        index = &it->second, digest = signature_digest(ty);
+        index = &it->second, digest = signature_digest(ty, hidden);
         return !index->seen.contains(digest);
     };
     if (e && e->kind == EntryKind::Func) {
@@ -637,6 +652,12 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
             && !head->declared_inline && tu_defs_.contains(head) && same_signature(head->ty, ty))
             tu_redefinition(head, false, loc);
         if (head->runtime && !in_runtime()) {
+            // A native import has its own ABI and must not reuse a bundled definition.
+            if (decl_host_import_) {
+                Func* nf = make();
+                if (cxx()) nf->next_overload = head, nf->hides_rt = !cur_ns_;
+                return user_entry(nf);
+            }
             if (cxx() && !cur_ns_ && !in_user_std_ && !user_extern_c_ && !head->c_runtime && head->declared_inline
                 && is(Tok::LBrace) && same_signature(head->ty, ty)) return declared_anew();
             if ((!head->body || !is(Tok::LBrace)) && !decl_internal_) {
@@ -697,7 +718,7 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
                 }
         }
         for (Func **at = nullptr, *f = indexed(head) ? nullptr : head; f; at = &f->next_overload, f = f->next_overload)
-            if (!cxx() || (same_redecl_signature(f) && !cv_differs(f))) {
+            if (!cxx() || same_redecl_signature(f)) {
                 if (cxx() && e->ns != cur_ns_ && depth() == 0 && decl_ns_ < 0 && !force_global_ && !in_runtime()
                     && !f->runtime && !f->extern_c)
                     if (int via = inline_ns_redeclared(f, name, e->ns, loc); via > 0) return declared_anew();
@@ -739,9 +760,7 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
                     && ty->params.size() > hidden && same_type(f->ty->base, ty->base))
                     f->ty = ty;
                 if (!cxx() && is(Tok::LBrace) && f->link && f->link->runtime) f->link = nullptr;
-                auto deduced = [&](Type* r) { return r == auto_ret_ || r == auto_ref_ret_ || r == decltype_auto_ret_; };
-                if (cxx() && !in_runtime() && !f->runtime && !deduced(f->ty->base) && !deduced(ty->base)
-                    && !same_type(f->ty->base, ty->base)) [[unlikely]] {
+                if (conflicting_return(f)) [[unlikely]] {
                     Type *a = f->ty->base, *b = ty->base;
                     bool by_ptr = false;
                     for (; (a->is_ptr() || a->kind == TypeKind::Ref) && a->kind == b->kind; a = a->base, b = b->base)
@@ -762,8 +781,7 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
                         overload_index_.erase(head);
                         return nf;
                     }
-                    fatal(loc, "functions that differ only in their return type cannot be overloaded ('{}' and '{}')",
-                          Types::display(f->ty->base), Types::display(ty->base));
+                    return_error(f);
                 }
                 if (!cxx() && !in_runtime() && !f->runtime && !f->c_runtime && (!tu_main_lines_ || tu_funcs_.contains(f))
                     && !c_compatible(f->ty->base, ty->base, 0)) [[unlikely]]
@@ -786,7 +804,8 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
                     && !static_cast<TemplateDef*>(e->p)->plain && !interner().name(name).starts_with("operator"))) {
         TemplateDef* td = static_cast<TemplateDef*>(e->p);
         for (Func* f = indexed(td->plain) ? nullptr : td->plain; f; f = f->next_overload)
-            if (same_signature(f->ty, ty) && !cv_differs(f)) {
+            if (!(decl_host_import_ && f->runtime) && same_redecl_signature(f)) {
+                if (conflicting_return(f)) return_error(f);
                 set_defaults(f, params);
                 if (tu_main_lines_) note_fn_view(f, name, loc);
                 return f;

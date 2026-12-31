@@ -35,7 +35,7 @@ static void __ftl_glibc_bridge_segv(int sig, siginfo_t* info, void* uc) {
   unsigned long pc = ((unsigned long*)uc)[55];
 #endif
   if (at == pc && at < 0x10000)
-    __ftl_dl_say("ftlc: a library called the program through a function pointer FTLC did not convert for it (one in a "
+    __ftl_dl_say("hypercc: a library called the program through a function pointer hypercc did not convert for it (one in a "
                  "struct, such as sa_sigaction): pass it through __builtin_ftl_callback\n");
   struct sigaction dfl = {0};
   sigaction(11, &dfl, 0);
@@ -92,7 +92,7 @@ void __ftl_glibc_bridge_start(long argc, char** argv, long rtld_fini) {
   for (int i = 1; name += __builtin_strlen(name) + 1, *name; i++) {
     slot[i] = __ftl_glibc_bridge_call(0, (long)name, 0, 0, slot[0]);
     if (!slot[i]) {
-      __ftl_dl_say("ftlc: the system's C library has no ");
+      __ftl_dl_say("hypercc: the system's C library has no ");
       __ftl_dl_say(name);
       __ftl_dl_say("\n");
       abort();

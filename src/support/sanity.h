@@ -4,19 +4,19 @@
 #pragma once
 
 #if __cplusplus <= 202002L
-#error "ftlc requires C++23"
+#error "hypercc requires C++23"
 #elif !(defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))) && !defined(__wasm__) && !defined(__ftl_host_os__)
-#error "ftlc runs on x86-64 and arm64 Linux and, built by its own cross compiler, on macOS, Windows and WASI"
+#error "hypercc runs on x86-64 and arm64 Linux and, built by its own cross compiler, on macOS, Windows and WASI"
 #elif !(defined(__GNUC__) || defined(__clang__) || defined(__FTLC__))
-#error "ftlc builds with GCC, Clang or ftlc only"
+#error "hypercc builds with GCC, Clang or hypercc only"
 #elif !defined(__FTLC__) && (defined(__clang__) ? __clang_major__ < 18 : __GNUC__ < 14)
-#error "ftlc builds with GCC 14+ or Clang 18+ only"
+#error "hypercc builds with GCC 14+ or Clang 18+ only"
 #elif __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
-#error "ftlc writes target bytes from host objects: the host must be little-endian"
+#error "hypercc writes target bytes from host objects: the host must be little-endian"
 #elif defined(__FAST_MATH__)
 #error "-ffast-math breaks IEEE semantics that constant folding relies on"
 #elif !defined(__SIZEOF_INT128__)
-#error "ftlc needs 128-bit integers (u128) for wide multiplications"
+#error "hypercc needs 128-bit integers (u128) for wide multiplications"
 #endif
 
 #include <climits>

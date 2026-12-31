@@ -177,6 +177,7 @@ struct Field {
     u8 bit_width = 0;
     u8 bit_offset = 0;
     bool in_union = false;
+    bool is_nonpublic = false;
 };
 struct Param {
     StringView name;
@@ -215,6 +216,7 @@ struct Decl {
     bool is_method = false, is_ctor = false, is_dtor = false, is_virtual = false, is_const_method = false;
     bool has_body = false;
     bool is_internal = false;
+    bool is_nonpublic = false, is_variadic = false;
     const Attr* attr(StringView ns, StringView name) const {
         for (const Attr& a : attrs)
             if (a.ns == ns && a.name == name) return &a;

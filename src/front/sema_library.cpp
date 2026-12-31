@@ -1767,7 +1767,7 @@ Expr* Parser::algorithm_call(StringView name, Vec<Expr*>& args, SrcLoc loc) {
         const char* fn = stable ? (args.size() > 2 ? "__ftl_stable_sort_cmp" : "__ftl_stable_sort_lt")
                                 : (args.size() > 2 ? "__ftl_sort_cmp" : "__ftl_sort_lt");
         const Entry* e = lookup(interner().intern(fn));
-        if (!e) fatal(loc, "sorting '{}' elements is not supported by FTLC yet", Types::display(et));
+        if (!e) fatal(loc, "sorting '{}' elements is not supported by hypercc yet", Types::display(et));
         return call_overload_set(e, a, nullptr, loc);
     }
     const char* fn;
@@ -1779,7 +1779,7 @@ Expr* Parser::algorithm_call(StringView name, Vec<Expr*>& args, SrcLoc loc) {
     else if (et->kind == TypeKind::Double) fn = "__ftl_sort_f64";
     else if (et->is_string()) fn = "__ftl_sort_str";
     else fn = nullptr;
-    if (!fn) fatal(loc, "sorting '{}' elements is not supported by FTLC yet", Types::display(et));
+    if (!fn) fatal(loc, "sorting '{}' elements is not supported by hypercc yet", Types::display(et));
     Var* p = new_temp(ptr(et), loc);
     Var* cnt = new_temp(long_type, loc);
     Expr* pre = comma(
@@ -2145,7 +2145,7 @@ Expr* Parser::format_call(StringView name, Vec<Expr*>& args, SrcLoc loc, Expr* s
         } else if ((t->is_class() || t->is_vector()) && hook_entry(HookId::rt_fmt_user)) {
             call = user_format(a, spec, loc, checks);
         } else {
-            fatal(loc, "format: an argument of type '{}' is not supported by FTLC yet", Types::display(t));
+            fatal(loc, "format: an argument of type '{}' is not supported by hypercc yet", Types::display(t));
         }
         seq = comma(seq, call);
     }
@@ -2438,7 +2438,7 @@ Expr* Parser::printf_call(Vec<Expr*>& args, SrcLoc loc, usize fmt_at, bool to_fi
                     break;
                 }
                 [[fallthrough]];
-            default: fatal(loc, "printf: conversion '%%%c' is not supported by FTLC yet", s.conv);
+            default: fatal(loc, "printf: conversion '%%%c' is not supported by hypercc yet", s.conv);
         }
         seq = comma(seq, c);
     }
@@ -2536,7 +2536,7 @@ Expr* Parser::scanf_call(Vec<Expr*>& args, SrcLoc loc) {
         }
         ++i;
         FmtSpec s;
-        if (!parse_spec(fmt, i, s)) fatal(loc, "scanf: '*' is not supported by FTLC yet");
+        if (!parse_spec(fmt, i, s)) fatal(loc, "scanf: '*' is not supported by hypercc yet");
         if (argi >= args.size()) fatal(loc, "scanf: too few arguments for format");
         Expr* a = rvalue(args[argi++]);
         if (!a->ty->is_ptr()) fatal(a->loc, "scanf argument must be a pointer");
@@ -2548,7 +2548,7 @@ Expr* Parser::scanf_call(Vec<Expr*>& args, SrcLoc loc) {
             case 'g': fn = is_ld(a->ty->base) ? "__ftl_scan_ld" : "__ftl_scan_f64"; break;
             case 'c': fn = "__ftl_scan_char"; break;
             case 's': fn = "__ftl_scan_word"; break;
-            default: fatal(loc, "scanf: conversion '%%%c' is not supported by FTLC yet", s.conv);
+            default: fatal(loc, "scanf: conversion '%%%c' is not supported by hypercc yet", s.conv);
         }
         seq = comma(seq, rt_call(fn, {a}, loc));
     }
@@ -2747,7 +2747,7 @@ Expr* Parser::c_atomic(StringView name, SrcLoc loc) {
             return comma(seq, var_ref(o, loc));
         }
         if (kind == FetchOp || kind == OpFetch) {
-            if (!is_i128(t)) fatal(loc, "{}: this atomic operand type is not supported by FTLC yet",
+            if (!is_i128(t)) fatal(loc, "{}: this atomic operand type is not supported by hypercc yet",
                                    name);
             Var* v = tmp(val(1));
             Var* o = tmp(nullptr);
@@ -2831,7 +2831,7 @@ Expr* Parser::c_atomic(StringView name, SrcLoc loc) {
             Expr* c = cond_of({void_type, condition(var_ref(ok, loc)), copy(pv, dv), copy(ep, pv)}, loc);
             return locked(comma(b, c), var_ref(ok, loc));
         }
-        fatal(loc, "{}: this atomic operand type is not supported by FTLC yet", name);
+        fatal(loc, "{}: this atomic operand type is not supported by hypercc yet", name);
     }
     if (kind == Load) {
         Expr* r = as_t(asm_op(AsmOp::AtomicLoad, w, order({int_lit(0, long_type, loc), addr}, by_ptr ? 2 : 1)));
@@ -3774,7 +3774,11 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
         if (e && e->kind == EntryKind::Template) return !in_runtime() || static_cast<TemplateDef*>(e->p)->runtime;
         if (!e || e->kind != EntryKind::Func || in_runtime()) return false;
         const Func* f = static_cast<Func*>(e->p);
-        if (f->extern_c && !f->body && !f->next_overload) return false;
+        if (f->extern_c && !f->body && !f->next_overload) {
+            // An explicit import may deliberately replace a builtin such as sqrt.
+            auto it = prog_.host_names.find(f);
+            return it != prog_.host_names.end() && (it->second[0] || it->second[1]);
+        }
         return !f->runtime;
     };
     u32 sym = peek().sym;
@@ -3981,6 +3985,9 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
         if (f && f->kind == ExprKind::FuncRef) f = func_address(f->fn, loc);
         if (!f || f->ty->kind != TypeKind::Ptr || f->ty->mem_of || !f->ty->base || f->ty->base->kind != TypeKind::Func)
             fatal(loc, "'__builtin_ftl_callback' takes one pointer to a function");
+        // Android C already uses loader-relocated addresses. The executable
+        // callback adapter would pull thread startup into the shared library.
+        if (target_android && !parse_setup.android_cxx && !in_runtime()) return f;
         fp_raw_.insert(sig_key(f->ty->base));
         return callback_address(f, loc);
     }

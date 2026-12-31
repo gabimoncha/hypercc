@@ -60,9 +60,24 @@ Program Parser::run() {
             for (auto& [g, off, f] : prog_.weak_inits)
                 if (f == wf) std::memcpy(g->data().data() + off, &id, target_ptr_size);
         }
+    // Resolve explicit imports before the fallback that binds declarations
+    // to the bundled runtime, including address-only references.
+    if (parse_setup.android_imports)
+        for (const String& name : *parse_setup.android_imports) {
+            auto it = find_if(prog_.funcs, [&](const Func* f) {
+                return !f->runtime && !f->body && !(f->attrs & FnAttr::Internal) && interner().name(f->name) == name;
+            });
+            if (it == prog_.funcs.end()) fatal("--import={}: no matching function declaration", name);
+            prog_.host_names[*it][1] = interner().intern(name) + 1;
+        }
+    auto imported = [&](const Func* f) {
+        auto it = prog_.host_names.find(f);
+        return it != prog_.host_names.end() && (it->second[0] || it->second[1]);
+    };
     for (usize i = 0; i < prog_.funcs.size(); ++i)
         if (Func* f = prog_.funcs[i]; !f->body && !f->runtime && !f->link && !f->cls
             && (f->referenced || f->address_used)
+            && !imported(f)
             && (f->extern_c || (unit_langs_ ? f->c_linkage == 1 : !cxx())))
             if (Func* r = runtime_func(interner().name(plain_name(f->name))); r && r != f && r->c_runtime
                 && none_of(prog_.funcs, [&](const Func* d) {
@@ -83,21 +98,26 @@ Program Parser::run() {
                 while (r->link) r = r->link;
                 if (!r->body) f->link = nullptr, r->link = f;
             }
-    if (user_malloc_ && runtime_func("__ftl_um_all"))
+    // Closed modules use the host heap. Keep calloc and aligned_alloc on
+    // the host too, away from the fallback allocator's metadata and errno.
+    if ((user_malloc_ || parse_setup.macho_closed || parse_setup.android_cxx) && runtime_func("__ftl_um_all"))
         for (auto [from, to] : {Pair<const char*, const char*>{"alloc", "alloc"}, {"node_take", "alloc"},
-                 {"node_alloc", "alloc"}, {"node_free", "node_free"}, {"", "calloc"}, {"alloc_exc", "alloc_exc"},
+                 {"node_alloc", "alloc"}, {"node_free", "node_free"}, {"", "calloc"},
+                 // Host free cannot consume the standalone emergency exception pool.
+                 {"alloc_exc", parse_setup.android_cxx || parse_setup.macho_exceptions ? "alloc" : "alloc_exc"},
                  {"alloc_aligned", "alloc_aligned"}, {"aligned", "aligned"}, {"vec_set_capacity", "vec_set_capacity"},
                  {"vec_set_capacity_slow", "vec_set_capacity"}, {"str_usable_for", "str_usable_for"}})
             if (String um = String("__ftl_um_all").substr(0, 9);
                 Func* r = runtime_func(*from ? um.substr(0, 6) + from : String(to)))
-                if (!r->link && !r->user_def) r->link = rt(um + to);
+                if (!r->link && !r->user_def && (!parse_setup.macho_closed || (*from && StringView(from) != "aligned")))
+                    r->link = rt(um + to);
     if (!asm_files_.empty()) define_asm_functions();
     if (!vtmpl_pending_.empty()) define_pending_var_templates();
     for (Var* g : explicit_vtmpls_)
         if (auto it = find(prog_.globals, g); it != prog_.globals.end())
             prog_.globals.erase(it), prog_.globals.push_back(g);
     if (diag_errors()) diag_finish();
-    prog_.roots.push_back(rt(HookId::rt_exit));
+    if (!target_android) prog_.roots.push_back(rt(HookId::rt_exit));
     if (!target_start_hook.empty() && runtime_func(target_start_hook))
         prog_.roots.push_back(rt(target_start_hook));
     if (profiling)
@@ -261,6 +281,60 @@ Program Parser::run() {
     for (Func* f : prog_.funcs)
         if (!f->runtime && f->body && interner().name(f->name) == "main") prog_.main = f;
     if (!prog_.main && !tu_main_lines_ && !parse_setup.main_optional) fatal("no definition of 'main'");
+    if (target_android && global_init_ && !global_init_->body->list().empty())
+        fatal("Android shared libraries do not support dynamic global initialization");
+    // Resolve named C exports before the parser discards inline and K&R metadata.
+    if (parse_setup.macho_exports) {
+        for (const String& name : *parse_setup.macho_exports) {
+            auto it = find_if(prog_.funcs, [&](const Func* f) {
+                return !(f->attrs & FnAttr::Internal) && interner().name(f->name) == name
+                    && (f->body || f->runtime);
+            });
+            if (it == prog_.funcs.end()) fatal("--export={}: no external C definition", name);
+            Func* f = *it;
+            if (f->runtime) fatal("--export={}: cannot replace a bundled runtime function", name);
+            bool gnu = gnu89_inline || (f->attrs & FnAttr::GnuInline);
+            if (f->ty->variadic || f->ty->noproto || knr_fns_.contains(f->name))
+                fatal(f->loc, "--export requires a fixed C prototype");
+            if ((f->attrs & FnAttr::Weak) || pragma_weak(f->name))
+                fatal(f->loc, "--export cannot preserve weak linkage");
+            // In a multi-unit build only a declaration in the defining unit
+            // turns a C99 inline body into an external definition.
+            auto def = tu_defs_.find(f);
+            bool inline_only = def != tu_defs_.end() ? def->second.weak : !f->c_ext_unit();
+            if (gnu_inline_only_.contains(f) || (f->declared_inline && !gnu && inline_only))
+                fatal(f->loc, "--export={}: inline-only definition", name);
+            for (const auto& entry : lx_.asm_labels)
+                if (entry.first >> 32 == f->name) fatal(f->loc, "--export cannot preserve asm labels");
+            u32& alias = prog_.host_names[f][2];
+            if (alias && interner().name(alias - 1) != name)
+                fatal(f->loc, "--export={}: conflicting export_name", name);
+            alias = f->name + 1;
+            if (!contains(prog_.roots, f)) prog_.roots.push_back(f);
+        }
+    }
+    if (parse_setup.android_cxx) {
+        // Use the user-allocator variants above, with Bionic owning storage.
+        // No process startup, deferred frees, private heap or exit handlers.
+        for (const char* n : {"malloc", "free", "realloc", "malloc_usable_size", "abort"})
+            if (Func* f = runtime_func(n)) {
+                if (f->user_def || f->link) fatal("cannot replace Android runtime function '{}'", n);
+                f->body = nullptr;
+                prog_.host_names[f][1] = interner().intern(n) + 1;
+            }
+        for (auto [from, to] : {Pair{"__ftl_free_later", "free"}, {"__ftl_out_of_memory", "abort"},
+                               {"__ftl_aligned", "memalign"}, {"__ftl_um_aligned", "memalign"},
+                               {"__ftl_pure_virtual", "abort"}})
+            if (Func* f = runtime_func(from)) {
+                f->link = nullptr;
+                f->body = nullptr;
+                prog_.host_names[f][1] = interner().intern(to) + 1;
+            }
+        if (prog_.uncaught) {
+            prog_.uncaught->body = nullptr;
+            prog_.host_names[prog_.uncaught][1] = interner().intern("abort") + 1;
+        }
+    }
     if constexpr (target_has_host_names)
         if (!prog_.main && global_init_ && !global_init_->body->list().empty()) prog_.roots.push_back(global_init_);
     std::erase(prog_.globals, nullptr);
@@ -594,7 +668,7 @@ static i64 gnu_mode_bytes(const Token& mt) {
     i64 n = m == "QI" || m == "byte" ? 1 : m == "HI" ? 2 : m == "SI" ? 4
         : m == "DI" ? 8 : m == "word" || m == "pointer" || m == "unwind_word" ? target_ptr_size : m == "TI" ? 16 : 0;
     if (!n)
-        fatal(mt.loc(), "machine mode '{}' in attribute 'mode' is not supported by FTLC yet", m);
+        fatal(mt.loc(), "machine mode '{}' in attribute 'mode' is not supported by hypercc yet", m);
     return n;
 }
 static void check_init_priority(const Token& n) {
@@ -855,7 +929,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 && (n.empty() || n[0].kind == Tok::IntLit)) {
                 i64 a = n.empty() ? 16 : n[0].ival;
                 if (a <= 0 || (a & (a - 1))) fatal(at.loc(), "requested alignment %lld is not a power of 2", (long long)a);
-                if (a > 4096) fatal(at.loc(), "a function alignment above 4096 is not supported by FTLC yet");
+                if (a > 4096) fatal(at.loc(), "a function alignment above 4096 is not supported by hypercc yet");
                 fn_align = max(fn_align, u32(a));
             }
         } else {
@@ -1600,15 +1674,25 @@ bool Parser::fn_view_hides(Func* f) {
     return false;
 }
 bool Parser::view_hides(const void* p, bool enums, bool exact) const {
-    if (foreign_pos() || class_inst_depth_ || (fn_ && fn_->inst_depth) || in_runtime() || !cxx()
-        || tu_count_ >= parse_setup.unit_reads->size())
-        return false;
+    if (in_runtime() || !cxx()) return false;
+    if (enum_redeclaration_ && !enums && enums_.contains(static_cast<const Type*>(p))) return false;
+    usize owner = tu_count_;
+    if (foreign_pos() || class_inst_depth_ || (fn_ && fn_->inst_depth)) {
+        // A non-dependent enum name in a template belongs to the unit that
+        // defined the template, even if a different unit instantiates it.
+        if (!enums && !enums_.contains(static_cast<const Type*>(p))) return false;
+        usize at = copied_from(pos_);
+        if (at < user_start_ || at >= prog_end_) return false;
+        owner = usize(std::ranges::upper_bound(tu_starts_, at) - tu_starts_.begin());
+    }
+    if (owner >= parse_setup.unit_reads->size()) return false;
     const auto& views = enums ? tu_view_enums_ : tu_view_decls_;
     auto it = views.find(p);
     if (it == views.end()) return false;
-    const Vec<u32>& reads = (*parse_setup.unit_reads)[tu_count_];
+    const Vec<u32>& reads = (*parse_setup.unit_reads)[owner];
     for (usize i = it->second.size(); i--;)
-        if (auto [unit, read] = it->second[i]; unit == tu_count_ || (read && reads_have(reads, read) && read_reached(read, exact)))
+        if (auto [unit, read] = it->second[i]; unit == owner
+            || (read && reads_have(reads, read) && (owner != tu_count_ || read_reached(read, exact))))
             return false;
     return true;
 }

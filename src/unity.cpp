@@ -51,7 +51,7 @@
 #include "front/lifetime.cpp"
 #include "ir/print.cpp"
 #include "ir/cfg.cpp"
-#if !defined(FTL_OS_LINUX)
+#if !defined(FTL_OS_LINUX) || defined(HYPERCC_ANDROID)
 #include "ir/host_names.cpp"
 #endif
 #include "ir/lower.cpp"
@@ -121,6 +121,9 @@
 #if defined(FTL_OS_LINUX) || defined(FTL_OS_WINDOWS)
 #include "os/dwarf.cpp"
 #include "os/linux/elf.cpp"
+#if defined(HYPERCC_ANDROID)
+#include "os/linux/android.cpp"
+#endif
 #elif defined(FTL_OS_WASI)
 #include "os/wasi/wasm.cpp"
 #elif defined(FTL_OS_MACOS)
@@ -135,7 +138,6 @@
 #include "driver/asm_listing.cpp"
 #include "front/preprocessed_text.cpp"
 #include "driver/vscode.cpp"
-#include "driver/upgrade.cpp"
 #include "driver/main.cpp"
 #include "runtime_embed.cpp"
 #include "libimage_embed.cpp"

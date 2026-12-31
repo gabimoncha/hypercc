@@ -11,6 +11,50 @@ using namespace IR;
 
 namespace {
 
+// Lower only the six zero-initialized slots created by Parser::init_exceptions.
+// The addresses of their local data symbols identify the slots to the adapter,
+// even when several independent modules share one adapter in a host.
+void macho_exception_runtime(Module& m, const Program& prog) {
+    for (Global& g : m.globals) {
+        if (g.name != "__ftl_threaded") continue;
+        if (g.size != 4 || !g.zero || g.tls) fatal("unexpected Apple threading flag layout");
+        g.data = {1, 0, 0, 0};
+        g.zero = false;
+    }
+    if (!prog.exc_active) return;
+    constexpr StringView slots[] = {
+        "__ftl_exc_active", "__ftl_exc_obj", "__ftl_exc_type",
+        "__ftl_exc_hobj", "__ftl_exc_htype", "__ftl_exc_parked"
+    };
+    i32 first = prog.exc_active->id;
+    for (usize n = 0; n < std::size(slots); ++n) {
+        if (first + n >= m.globals.size()) fatal("missing Apple exception slots");
+        Global& g = m.globals[first + n];
+        if (g.name != slots[n] || !g.tls || !g.zero || g.size > 8 || g.align > 8)
+            fatal("unexpected Apple exception slot layout");
+        g.tls = false;
+    }
+    auto* lookup = arena().make<Function>();
+    lookup->name = "hypercc_macho_exception_slot";
+    lookup->params = {ptr_ty};
+    lookup->ret_ty = ptr_ty;
+    lookup->undefined = true;
+    m.host_imports[lookup] = {"env", lookup->name};
+    for (Function* f : m.funcs)
+        for (auto* b : f->blocks)
+            for (usize k = 0; k < b->insts.size(); ++k) {
+                Inst* i = b->insts[k];
+                if (i->op != Op::GlobalAddr || i->imm < first || usize(i->imm - first) >= std::size(slots)) continue;
+                Inst* key = IRBuilder(*f).at(b, k).make(Op::GlobalAddr, ptr_ty);
+                key->imm = i->imm;
+                i->op = Op::Call;
+                i->callee = lookup;
+                i->ops = {key};
+            }
+    m.exc_flag = -1;
+    m.global_uses_ready = false;
+}
+
 constexpr u64 image_base = 0x100000000;
 constexpr u64 page = os_info.max_page;
 constexpr usize headers_size = 4096;
@@ -138,6 +182,165 @@ String signature(StringView file, StringView ident, u64 text_size, Vec<Array<u8,
 
 usize text_start(const LinkImage& img) { return (headers_size + img.code_align - 1) & ~usize(img.code_align - 1); }
 
+void write_macho_object(const char* path, LinkImage& img, const Module& m, MachOPlatform platform, bool closed) {
+    // Keep __text as one atom (no MH_SUBSECTIONS_VIA_SYMBOLS). Local B/BL
+    // displacements then remain valid when ld moves the section as a unit.
+    if (img.code_size >= (1u << 27)) fatal("--emit-macho text exceeds arm64 branch range");
+    if (m.host_exports.empty()) fatal("--emit-macho requires an export_name");
+    for (const Function* f : m.funcs)
+        if (!closed && f->is_runtime && f->text_pos >= 0)
+            fatal("--emit-macho cannot embed the executable runtime function '{}'", f->name);
+    String strings(1, '\0'), symbols;
+    // Closed modules keep one private data atom. Each page reference uses
+    // its local N_SECT symbol plus a signed ARM64_RELOC_ADDEND. Discover
+    // storage transitively, including pointers in constant initializers.
+    Bytes data{0};
+    u32 alignment = 16;
+    Vec<i32> globals(closed ? m.globals.size() : 0, -1), literals(closed ? m.strings.size() : 0, -1), pending;
+    auto storage = [&](bool literal, i32 index) -> u32 {
+        auto& table = literal ? literals : globals;
+        if (usize(index) >= table.size()) fatal("--macho-closed invalid data reference");
+        i32& at = table[index];
+        if (at >= 0) return u32(at);
+        constexpr u32 limit = 1u << 23;
+        if (literal) {
+            const String& s = m.strings[index];
+            if (data.end() + s.size() + 1 >= limit) fatal("--macho-closed data exceeds 8 MiB");
+            at = i32(data.put(s.c_str(), s.size() + 1));
+        } else {
+            const auto& g = m.globals[index];
+            if (g.tls || !g.align || g.align > 16384) fatal("--macho-closed unsupported TLS or alignment for '{}'", g.name);
+            alignment = max(alignment, g.align);
+            data.align(g.align);
+            at = i32(data.end());
+            if (data.end() + g.size >= limit) fatal("--macho-closed data exceeds 8 MiB");
+            if (!g.zero && !g.data.empty()) data.put(g.data.data(), g.data.size());
+            data.data.resize(usize(at) + max(1u, g.size), 0);
+            pending.push_back(index);
+        }
+        return u32(at);
+    };
+    Vec<Pair<u32, u32>> fixups;
+    for (const Reloc& r : img.relocs) {
+        if (r.kind == RelocKind::A64Call26) continue;
+        if (!closed) fatal("--emit-macho supports text only. Data, TLS and jump table relocations are unsupported");
+        if (r.kind != RelocKind::A64AdrPage21 && r.kind != RelocKind::A64Lo12)
+            fatal("--emit-macho unsupported data, TLS or jump table relocation");
+        if (r.addend < -(1 << 24) || r.addend >= (1 << 23)) fatal("--macho-closed addend out of range");
+        i64 offset = i64(storage(r.is_string, r.index)) + r.addend;
+        if (offset < -(1 << 23) || offset >= (1 << 23)) fatal("--macho-closed addend out of range");
+        bool page21 = r.kind == RelocKind::A64AdrPage21;
+        if (!page21) {
+            u32 ins;
+            std::memcpy(&ins, img.code + r.at, 4);
+            if (offset & ((1u << a64_lo12_scale(ins)) - 1)) fatal("--macho-closed unaligned page offset");
+        }
+        // Descending word order at the same address puts ADDEND first.
+        if (offset) fixups.push_back({r.at, 0xa4000000u | (u32(offset) & 0xffffff)});
+        fixups.push_back({r.at, page21 ? 0x3d000000u : 0x4c000000u});
+    }
+    Vec<u32> pointers;
+    while (!pending.empty()) {
+        i32 index = take_back(pending);
+        const auto& g = m.globals[index];
+        for (const auto& r : g.relocs) {
+            if (u64(r.offset) + 8 > g.size) fatal("--macho-closed invalid pointer initializer");
+            bool literal = r.global_index < 0;
+            u32 base = storage(literal, literal ? r.string_index : r.global_index);
+            u32 at = u32(globals[index]) + r.offset;
+            data.set(at, u64(base) + u64(r.addend));
+            pointers.push_back(at);
+        }
+    }
+    sort(pointers);
+    String data_relocs;
+    while (!pointers.empty()) {
+        put_le(data_relocs, take_back(pointers));
+        put_le(data_relocs, 0x0e000000u); // UNSIGNED, 64 bits, local symbol 0
+    }
+    u32 size = u32(img.code_size), data_at = (size + alignment - 1) & ~(alignment - 1);
+    u32 locals = !data.data.empty();
+    if (locals) {
+        put_le(symbols, u32(strings.size()));
+        put_le(symbols, 0x20eu);
+        put_le(symbols, u64(data_at));
+        strings += "l_hypercc_data", strings += '\0';
+    }
+    UnorderedMap<String, u32> indices;
+    auto symbol = [&](const String& name, i64 pos) {
+        if (name.empty() || name.find('\0') != String::npos)
+            fatal("--emit-macho requires nonempty symbol names without NUL");
+        auto [it, fresh] = indices.try_emplace(name, u32(indices.size()));
+        if (!fresh) {
+            if (pos >= 0 || it->second < m.host_exports.size())
+                fatal("--emit-macho conflicting symbol '{}'", name);
+            return it->second;
+        }
+        if (it->second + locals >= (1u << 24) || strings.size() + name.size() >= (1u << 30))
+            fatal("--emit-macho symbol table too large");
+        put_le(symbols, u32(strings.size()));
+        // nlist_64: external definition in section 1 or undefined external.
+        put_le(symbols, pos >= 0 ? 0x10fu : 1u);
+        put_le(symbols, pos >= 0 ? u64(pos) : u64{0});
+        strings += '_', strings += name, strings += '\0';
+        return it->second;
+    };
+    for (const auto& [f, name] : m.host_exports) {
+        if (f->text_pos < 0) fatal("--emit-macho missing code for '{}'", name);
+        symbol(name, f->text_pos);
+    }
+
+    for (const Reloc& r : img.relocs) {
+        if (r.kind != RelocKind::A64Call26) continue;
+        if (r.func->text_pos >= 0) {
+            i64 delta = r.func->text_pos - r.at;
+            u32 word;
+            std::memcpy(&word, img.code + r.at, 4);
+            word |= u32(delta >> 2) & 0x3ffffff;
+            std::memcpy(img.code + r.at, &word, 4);
+        } else {
+            auto it = m.host_imports.find(r.func);
+            if (it == m.host_imports.end() || it->second.first != "env")
+                fatal("--emit-macho requires import_name for external call '{}'", r.func->name);
+            fixups.push_back({r.at, 0x2d000000u | (locals + symbol(it->second.second, -1))});
+        }
+    }
+    sort(fixups);
+    String relocs;
+    while (!fixups.empty()) {
+        auto [at, word] = take_back(fixups);
+        put_le(relocs, at), put_le(relocs, word);
+    }
+    u32 segment = 152 + 80 * locals, commands = segment + 24 + 24 + 80, text = 32 + commands;
+    u32 end = locals ? data_at + u32(data.end()) : size, reloc = (text + end + 7) & ~7u;
+    u32 dr = reloc + u32(relocs.size()), sym = dr + u32(data_relocs.size()), str = sym + u32(symbols.size());
+    u32 count = locals + u32(indices.size()), exports = u32(m.host_exports.size());
+    String head;
+    auto words = [&](InitList<u32> fields) { for (u32 v : fields) put_le(head, v); };
+    words({0xfeedfacf, 0x0100000c, 0, 1, 4, commands, 0, 0}); // MH_OBJECT
+    words({0x19, segment});
+    put_name16(head, "");
+    words({0, 0, end, 0, text, 0, end, 0, 7, 7, 1 + locals, 0});
+    put_name16(head, "__text"), put_name16(head, "__TEXT");
+    words({0, 0, size, 0, text, u32(std::countr_zero(img.code_align)),
+           relocs.empty() ? 0u : reloc, u32(relocs.size() / 8), 0x80000400, 0, 0, 0});
+    if (locals) {
+        put_name16(head, "__data"), put_name16(head, "__DATA");
+        words({data_at, 0, u32(data.end()), 0, text + data_at, u32(std::countr_zero(alignment)),
+               data_relocs.empty() ? 0u : dr, u32(data_relocs.size() / 8), 0, 0, 0, 0});
+    }
+    words({0x32, 24, u32(platform), platform == MachOPlatform::MacOS ? min_macos : 16u << 16, 0, 0});
+    words({2, 24, sym, count, str, u32(strings.size())});
+    words({0xb, 80, 0, locals, locals, exports, locals + exports, count - locals - exports,
+           0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    if (head.size() != text) fatal("internal: incorrect Mach-O header size");
+    StringView code(reinterpret_cast<const char*>(img.code), size);
+    String pad(data_at - size, '\0');
+    if (locals) pad.append(reinterpret_cast<const char*>(data.data.data()), data.data.size());
+    pad.resize(reloc - text - size, '\0');
+    write_output_file(path, {head, code, pad, relocs, data_relocs, symbols, strings}, false);
+}
+
 void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     usize text_off = text_start(img);
     u64 text_addr = image_base + text_off;
@@ -210,7 +413,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         if (m.globals[i].tls && glob_live[i]) {
             if (m.globals[i].align > 4096)
                 fatal(
-                    "thread-local '%s' is aligned to %u bytes: ftlc supports at most 4096", m.globals[i].name.c_str(),
+                    "thread-local '%s' is aligned to %u bytes: hypercc supports at most 4096", m.globals[i].name.c_str(),
                     m.globals[i].align
                 );
             tls_align = max(tls_align, m.globals[i].align);

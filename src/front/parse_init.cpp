@@ -704,6 +704,12 @@ void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
         if (w->kind == ExprKind::Var)
             for (auto& [wf, wg] : prog_.weak_addrs)
                 if (wg == w->var) {
+                    // Use the address slot as a symbolic key. Both ConstEval and
+                    // copy_image propagate normal relocations through const reads.
+                    if (target_android) {
+                        g->relocs().push_back({off, -1, wg});
+                        return;
+                    }
                     std::memcpy(g->data().data() + off, wg->data().data(), target_ptr_size);
                     prog_.weak_inits.push_back({g, off, wf});
                     return;
