@@ -489,13 +489,61 @@ constexpr HostSectionInfo host_sections[] = {
 };
 static_assert(std::size(host_sections) == usize(HostSection::Count));
 
+// Darwin uses the Itanium LSDA with indirect PC-relative type references.
+// Cover gaps with explicit no-pad entries so unrelated calls can propagate.
+String objc_lsda(const ObjCUnwind& f, u8& types) {
+    String sites, actions;
+    u32 offsets[1 << AppleEH::Count] = {};
+    auto range = [&](u32 from, u32 size, u32 pad, u32 action) {
+        if (!size) return;
+        put_uleb(sites, from), put_uleb(sites, size), put_uleb(sites, pad), put_uleb(sites, action);
+    };
+    u32 end = 0;
+    for (auto [call, landing, mask] : f.sites) {
+        if (call < end || call + 4 > f.size || landing >= f.size) fatal("invalid Objective-C call site");
+        range(end, call - end, 0, 0);
+        types |= mask;
+        if (mask != AppleEH::bit(AppleEH::Cleanup) && !offsets[mask]) {
+            offsets[mask] = u32(actions.size()) + 1;
+            // Matching handlers precede the cleanup. The signed link is
+            // relative to the link field itself, one byte before the next.
+            for (int k = 1; k < AppleEH::Count; ++k)
+                if (mask & (1 << k)) put_sleb(actions, k), put_sleb(actions, 1);
+            put_sleb(actions, 0), put_sleb(actions, 0);
+        }
+        range(call, 4, landing, offsets[mask]);
+        end = call + 4;
+    }
+    range(end, f.size - end, 0, 0);
+    String body(1, char(1)); // DW_EH_PE_uleb128
+    put_uleb(body, sites.size());
+    body += sites;
+    body += actions;
+    String table;
+    table += char(0xff); // LPStart defaults to the function start
+    if (types == AppleEH::bit(AppleEH::Cleanup)) return table + char(0xff) + body;
+    table += char(0x9b); // indirect | pcrel | sdata4
+    // 32-bit type slots, indexed backwards from TType. Put alignment
+    // padding before them, accounting for the variable-width offset itself.
+    for (usize distance = body.size() + 4 * (std::bit_width(types) - 1);; ++distance) {
+        String offset;
+        put_uleb(offset, distance);
+        usize len = table.size() + offset.size() + distance;
+        if (len % 4) continue;
+        table += offset;
+        table += body;
+        table.resize(len, 0);
+        return table;
+    }
+}
+
 }
 
 // An Objective-C object follows the platform ABI. Each global keeps its own
 // symbol, so ld can merge selectors, strings and class references.
 void write_objc_object(const char* path, LinkImage& img, const Module& m, MachOPlatform platform, u32 minimum) {
     if (img.code_size >= (1u << 27)) fatal("--emit-macho text exceeds arm64 branch range");
-    enum : usize { Text = usize(HostSection::Count), Literals, ReadOnly, Relocated, Zero, SectionCount };
+    enum : usize { Text = usize(HostSection::Count), Literals, ReadOnly, Relocated, Exceptions, Unwind, Zero, SectionCount };
     struct Part {
         HostSectionInfo info;
         Vec<u32> globals;
@@ -511,6 +559,8 @@ void write_objc_object(const char* path, LinkImage& img, const Module& m, MachOP
     parts[Literals].info = {"__TEXT", "__const", 0};
     parts[ReadOnly].info = {"__TEXT", "__literal_const", 0};
     parts[Relocated].info = {"__DATA", "__const", 0};
+    parts[Exceptions].info = {"__TEXT", "__gcc_except_tab", 0};
+    parts[Unwind].info = {"__LD", "__compact_unwind", 0x02000000};
     parts[Zero].info = {"__DATA", "__bss", 1};
     parts[Text].align = img.code_align;
 
@@ -635,15 +685,13 @@ void write_objc_object(const char* path, LinkImage& img, const Module& m, MachOP
     };
     Vec<Fix> fixes;
     for (const Reloc& r : img.relocs) {
-        u32 word;
-        std::memcpy(&word, img.code + r.at, 4);
         if (r.kind == RelocKind::A64Call26) {
-            if (r.func->text_pos >= 0) {
-                word |= u32((r.func->text_pos - i64(r.at)) >> 2) & 0x3ffffff;
-                std::memcpy(img.code + r.at, &word, 4);
-            } else fixes.push_back({r.at, 0x2d000000u, of_function(r.func)});
+            // Even local B/BL targets can move or be dead-stripped independently.
+            fixes.push_back({r.at, 0x2d000000u, of_function(r.func)});
             continue;
         }
+        u32 word;
+        std::memcpy(&word, img.code + r.at, 4);
         if (r.kind != RelocKind::A64AdrPage21 && r.kind != RelocKind::A64Lo12) fatal("--emit-macho unsupported data or jump table relocation");
         if (!r.is_string && m.globals[r.index].place.imported) fatal("internal: a direct reference to the imported '{}'", m.globals[r.index].name);
         if (r.addend < -(1 << 23) || r.addend >= (1 << 23)) fatal("--emit-macho data addend out of range");
@@ -671,6 +719,33 @@ void write_objc_object(const char* path, LinkImage& img, const Module& m, MachOP
             pointers.push_back({globals[k].part, u32(at), s});
         }
     }
+    for (const ObjCUnwind& f : img.objc_unwind) {
+        Part &u = parts[Unwind], &e = parts[Exceptions];
+        u.align = 8;
+        u32 at = u32(u.bytes.end());
+        String entry;
+        put_le(entry, u64{0}), put_le(entry, f.size);
+        put_le(entry, f.encoding | (f.sites.empty() ? 0u : 0x40000000u));
+        entry.resize(32, 0);
+        u.bytes.put(entry.data(), entry.size());
+        pointers.push_back({Unwind, at, of_function(f.func)});
+        if (f.sites.empty()) continue;
+        align_part(e, 4);
+        u8 types = 0;
+        String table = objc_lsda(f, types);
+        u64 start = e.bytes.put(table.data(), table.size());
+        i32 lsda = add(0, {"GCC_except_table" + std::to_string(serial++), 0xe, Exceptions, start, 0});
+        pointers.push_back({Unwind, at + 16, import("__objc_personality_v0")});
+        pointers.push_back({Unwind, at + 24, lsda});
+        // ARM64_RELOC_POINTER_TO_GOT. A zero slot is the catch-all.
+        auto type = [&](AppleEH::Selector selector, const char* symbol) {
+            if (types & AppleEH::bit(selector))
+                e.fixups.push_back({u32(e.bytes.end()) - 4u * selector, u32(import(symbol))});
+        };
+        type(AppleEH::NSException, "OBJC_EHTYPE_$_NSException");
+        type(AppleEH::Id, "OBJC_EHTYPE_id");
+        type(AppleEH::StdException, "_ZTISt9exception");
+    }
     const u32 count[3] = {u32(symbols[0].size()), u32(symbols[1].size()), u32(symbols[2].size())};
     auto number = [&](i32 s) {
         u32 g = u32(s) / u32(group), n = u32(s) % u32(group);
@@ -686,6 +761,12 @@ void write_objc_object(const char* path, LinkImage& img, const Module& m, MachOP
     }
     std::ranges::sort(pointers, [](const Pointer& a, const Pointer& b) { return a.part != b.part ? a.part < b.part : a.at > b.at; });
     for (const Pointer& p : pointers) put_le(parts[p.part].relocs, p.at), put_le(parts[p.part].relocs, 0x0e000000u | number(p.symbol));
+    Part& exceptions = parts[Exceptions];
+    sort(exceptions.fixups);
+    while (!exceptions.fixups.empty()) {
+        auto [at, sym] = take_back(exceptions.fixups);
+        put_le(exceptions.relocs, at), put_le(exceptions.relocs, 0x7d000000u | number(i32(sym)));
+    }
 
     // Lay out sections in one segment. Zero-filled storage takes no file space.
     Vec<usize> order{Text};
@@ -719,7 +800,9 @@ void write_objc_object(const char* path, LinkImage& img, const Module& m, MachOP
         }
     String head;
     auto words = [&](InitList<u32> fields) { for (u32 v : fields) put_le(head, v); };
-    words({0xfeedfacf, 0x0100000c, 0, 1, 4, commands, 0, 0});
+    // MH_SUBSECTIONS_VIA_SYMBOLS lets ld coalesce each weak protocol record
+    // separately from the other definitions in __data.
+    words({0xfeedfacf, 0x0100000c, 0, 1, 4, commands, 0x2000, 0});
     words({0x19, 72 + 80 * nsects});
     put_name16(head, "");
     put_le(head, u64{0}), put_le(head, address), put_le(head, u64{begin}), put_le(head, file_end);

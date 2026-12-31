@@ -140,7 +140,7 @@ struct Field {
     u8 bit_group = 0;
     bool variant : 1 = false, in_union : 1 = false, uses_this : 1 = false, is_mutable : 1 = false;
     bool is_volatile : 1 = false, is_const : 1 = false, zero_size : 1 = false, no_unique : 1 = false;
-    bool init_throws : 1 = false, intrinsic_base : 1 = false;
+    bool init_throws : 1 = false, intrinsic_base : 1 = false, arc_strong : 1 = false;
     u16 packed_align = 0;
     Type* ty = nullptr;
     Expr* init = nullptr;
@@ -613,8 +613,16 @@ static_assert(sizeof(Expr) == (sizeof(void*) == 8 ? 64 : 48));
 [[nodiscard]] inline AsmOp asm_kind(const Expr* e) { return asm_imm_kind(e->ival); }
 [[nodiscard]] inline i64 asm_arg(const Expr* e) { return asm_imm_arg(e->ival); }
 
+// One-based Darwin type-table indices in match order. The corresponding
+// bits describe the active handlers at each call site. Zero is cleanup.
+struct AppleEH {
+    enum Selector : u8 { Cleanup, NSException, Id, StdException, Any, Count };
+    static constexpr u8 bit(Selector s) { return u8(1u << s); }
+};
+
 enum class StmtKind : u8 {
-    Block, Expr, Decl, If, While, DoWhile, For, Return, Break, Continue, Switch, Case, Empty, Try, Goto, Label
+    Block, Expr, Decl, If, While, DoWhile, For, Return, Break, Continue, Switch, Case, Empty, Try, Goto, Label,
+    ObjCTry, ObjCFinally
 };
 
 struct Stmt {
@@ -640,7 +648,9 @@ struct Stmt {
     Stmt(const Stmt&) = delete;
     Stmt& operator=(const Stmt&) = delete;
     i64 case_hi() const;
-    static bool has_list(StmtKind k) { return k == StmtKind::Block || k == StmtKind::Switch || k == StmtKind::Try; }
+    static bool has_list(StmtKind k) {
+        return k == StmtKind::Block || k == StmtKind::Switch || k == StmtKind::Try || k == StmtKind::ObjCTry;
+    }
     Vec<Stmt*>& list() { return has_list(kind) && items ? *items : list_slow(); }
     const Vec<Stmt*>& list() const { return has_list(kind) && items ? *items : no_stmts; }
     const Vec<Stmt*>& clist() const { return list(); }
@@ -676,6 +686,7 @@ struct Func {
     u8 default_cmp_fn = 0;
     u8 default_cmp_ok : 4 = 0, lib_nodiscard : 4 = 0;
     bool address_used : 1 = false, fp_wide : 1 = false, intrinsic_member : 1 = false, sysv_variadic_import : 1 = false;
+    bool objc_cxx_import : 1 = false;
     bool may_throw = false, exc_checks = false;
     bool runtime : 1 = false, user_def : 1 = false, c_runtime : 1 = false, hides_rt : 1 = false;
     bool referenced : 1 = false, extern_c : 1 = false, body_errors : 1 = false, own_entry : 1 = false;
@@ -729,6 +740,7 @@ struct Func {
         u32 ce_skip = 0;
         Type* friend_of = nullptr;
         Func* dispatch_of = nullptr;
+        Stmt* objc_unwind = nullptr;
         ThinVec<u32> pack_syms;
         ThinVec<u32> label_addrs;
         ThinVec<PlainPair<i64, Func*>> fp_table;
@@ -781,6 +793,7 @@ struct NativeProgram {
     };
     Vec<Export> exports;
     Vec<Variable> variables;
+    Vec<Pair<const Var*, String>> unshareable;
     Func* initializer = nullptr;
     u32 dtor_name = 0;
     std::function<String(Func*)> name;

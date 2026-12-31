@@ -1962,7 +1962,7 @@ struct Preprocessor {
     }
     void give_seq() { --seq_depth; }
     usize i = 0;
-    u32 sym_va_args, sym_va_opt, sym_line, sym_file, sym_defined;
+    u32 sym_va_args, sym_va_opt, sym_line, sym_file, sym_file_name, sym_defined;
     enum { BCounter, BDate, BTime, BAssert, BHasCAttr, BHasCppAttr, BPragma, BHasAttr, BBaseFile, BIncludeLevel,
            BHasBuiltin };
     u32 builtin_syms[BHasBuiltin + 1];
@@ -2054,6 +2054,7 @@ struct Preprocessor {
         sym_va_opt = interner().intern("__VA_OPT__");
         sym_line = interner().intern("__LINE__");
         sym_file = interner().intern("__FILE__");
+        sym_file_name = interner().intern("__FILE_NAME__");
         sym_defined = interner().intern("defined");
         kw_marker = interner().intern("keyword macros");
         if (!t) {
@@ -2076,6 +2077,7 @@ struct Preprocessor {
             macros.for_each_name([&](u32 sym) { note_macro(sym); });
             note_builtin(sym_line);
             note_builtin(sym_file);
+            note_builtin(sym_file_name);
             for (u32 b : builtin_syms) note_builtin(b);
         }
     }
@@ -2169,7 +2171,7 @@ struct Preprocessor {
                 "__restrict", "__restrict__", "restrict", "_Noreturn", "__inline", "__inline__", "__asm__", "__STDC__",
                 "__const", "__const__", "__signed", "__signed__", "__volatile", "__volatile__", "__complex", "__real",
                 "__imag",
-                "__STDC_VERSION__", "__STDC_HOSTED__", "__cplusplus", "__FILE__", "__BASE_FILE__", "__COUNTER__",
+                "__STDC_VERSION__", "__STDC_HOSTED__", "__cplusplus", "__FILE__", "__FILE_NAME__", "__BASE_FILE__", "__COUNTER__",
                 "__DATE__", "__TIME__", arch_int_macro, os_int_macro, "INT8_C", "INT16_C", "INT32_C", "INT64_C",
                 "INTMAX_C", "UINT8_C", "UINT16_C", "UINT32_C", "UINT64_C", "UINTMAX_C", "__FTL_STRICT_STD",
                 "FLT_EVAL_METHOD",
@@ -2986,7 +2988,7 @@ struct Preprocessor {
                 "__builtin_is_cpp_trivially_relocatable", "__builtin_is_replaceable", "__builtin_is_within_lifetime",
                 "__builtin_is_virtual_base_of", "__builtin_trivially_relocate", "__builtin_structured_binding_size",
                 "__builtin_common_type", "__builtin_get_vtable_pointer", "__builtin_verbose_trap",
-                "__builtin_operator_new", "__builtin_operator_delete", "__builtin_char_memchr",
+                "__builtin_operator_new", "__builtin_operator_delete", "__builtin_char_memchr", "__builtin_coro_noop",
                 "__builtin_assume_separate_storage", "__builtin_vectorelements", "__builtin_dump_struct",
                 "__builtin_invoke", "__builtin_flt_rounds", "__builtin_set_flt_rounds", "__builtin_function_start",
                 "__builtin_isfpclass", "__builtin_lt_synthesizes_from_spaceship"};
@@ -3014,11 +3016,12 @@ struct Preprocessor {
                 || atomic_builtin_name(arg) || (lex_options.cxx && (arg == "__underlying_type" || arg == "__remove_cv" || arg == "__remove_reference" || arg == "__remove_cvref"
                                             || arg == "__remove_pointer" || gnu_type_trait_name(arg)));
         } else if (q == "__has_feature" || q == "__has_extension") {
+            if (arg == "cxx_exceptions") return lex_options.cxx && macros.contains(interner().intern("__cpp_exceptions"));
             static const char* const cxx_features[] = {"cxx_access_control_sfinae", "cxx_alias_templates",
                 "cxx_alignas", "cxx_alignof", "cxx_attributes", "cxx_auto_type", "cxx_binary_literals",
                 "cxx_constexpr", "cxx_contextual_conversions", "cxx_decltype", "cxx_decltype_auto",
                 "cxx_default_function_template_args", "cxx_defaulted_functions", "cxx_delegating_constructors",
-                "cxx_deleted_functions", "cxx_exceptions", "cxx_explicit_conversions", "cxx_generalized_initializers",
+                "cxx_deleted_functions", "cxx_explicit_conversions", "cxx_generalized_initializers",
                 "cxx_generic_lambdas", "cxx_inheriting_constructors", "cxx_init_captures", "cxx_inline_namespaces",
                 "cxx_lambdas", "cxx_local_type_template_args", "cxx_noexcept", "cxx_nonstatic_member_init",
                 "cxx_nullptr", "cxx_override_control", "cxx_range_for", "cxx_raw_string_literals",
@@ -3422,7 +3425,7 @@ struct Preprocessor {
         return builtin_named[sym] == 2 && builtin(false);
     }
     bool dynamic_macro(u32 sym) const {
-        return sym == sym_line || sym == sym_file || sym == builtin_syms[BCounter] || sym == builtin_syms[BDate]
+        return sym == sym_line || sym == sym_file || sym == sym_file_name || sym == builtin_syms[BCounter] || sym == builtin_syms[BDate]
             || sym == builtin_syms[BTime] || sym == builtin_syms[BBaseFile] || sym == builtin_syms[BIncludeLevel];
     }
 
@@ -4494,14 +4497,14 @@ struct Preprocessor {
                 return true;
             }
         }
-        if (!it && (t.sym == sym_file || (t.sym == builtin_syms[BBaseFile] && t.kind == Tok::Ident))) {
+        if (!it && (t.sym == sym_file || t.sym == sym_file_name || (t.sym == builtin_syms[BBaseFile] && t.kind == Tok::Ident))) {
             Token f = t;
             f.kind = Tok::StrLit;
             f.str = u32(lx.strings.size());
             const char* df = diag_file();
             u32 at = use_line(t);
             String name;
-            if (t.sym == sym_file) {
+            if (t.sym == sym_file || t.sym == sym_file_name) {
                 String file(map_file(at));
                 const LineState* st = line_states.empty() ? nullptr : line_state(file);
                 name = st && !st->name.empty() ? st->name : !file.empty() ? file : df && *df ? String(df) : "input.c";
@@ -4515,6 +4518,7 @@ struct Preprocessor {
                     name = macro_prefix_map[m].second + name.substr(macro_prefix_map[m].first.size());
                     break;
                 }
+            if (t.sym == sym_file_name) name = name.substr(name.find_last_of("/\\") + 1);
             lx.strings.push_back(std::move(name));
             dst->push_back(f);
             return true;

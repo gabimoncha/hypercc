@@ -10,6 +10,9 @@ namespace Ftl {
 // one, and encodes as `std`. This supplies only what a compiler has to: the
 // class of a braced list, and builtins libc++ takes for granted.
 inline constexpr char sdk_library_prelude[] = R"cpp(
+// Coroutine lowering currently needs the bundled library's frame helpers.
+#undef __cpp_impl_coroutine
+#undef __cpp_lib_coroutine
 namespace __cxxstd { using std::initializer_list; }
 namespace __hypercc {
 template <class T> struct type_is { using type = T; };
@@ -51,8 +54,8 @@ template <class T, unsigned long N> struct decay_value<T[N], false> : type_is<T*
 #define _LIBCPP_INITIALIZER_LIST
 #define _LIBCPP_ABI_ALTERNATE_STRING_LAYOUT
 #define std __cxxstd
-#define __builtin_operator_new ::operator new
-#define __builtin_operator_delete ::operator delete
+#define __builtin_operator_new(...) ::operator new(__VA_ARGS__)
+#define __builtin_operator_delete(...) ::operator delete(__VA_ARGS__)
 #define __builtin_fmax ::fmax
 #define __builtin_fmaxf ::fmaxf
 #define __builtin_fmaxl ::fmaxl

@@ -118,7 +118,8 @@ Expr* Parser::exc_destroys(usize from, usize to, usize* pieces) {
         if (live_[i].exc_only) {
             Var* v = live_[i].v;
             Expr* obj = un(ExprKind::Deref, v->ty->base, var_ref(v, v->loc));
-            Expr* d = obj->ty->is_class() ? destroy(obj, false) : destroy_any(obj);
+            Expr* d = objc_native_cleanup() && objc_strong_field(obj->ty) ? objc_drop(obj, HeldStrong, v->loc)
+                       : obj->ty->is_class() ? destroy(obj, false) : destroy_any(obj);
             if (live_[i].sub || live_[i].vb_cond) d = as_subobject(obj->ty, d);
             if (Var* c = live_[i].vb_cond ? live_[i].vb_cond : live_[i].unless)
                 d = when(bin(ExprKind::Eq, int_type, var_ref(c, v->loc), int_lit(0, int_type)), d, v->loc);
@@ -134,6 +135,8 @@ Expr* Parser::exc_destroys(usize from, usize to, usize* pieces) {
 
 Expr* Parser::arm_cleanup(Expr* cleanup, usize mark, Expr* slot) {
     Expr* d = comma(exc_destroys(mark), slot);
+    if (objc_native_cleanup()) objc_needs_cleanup_ = true;
+    if (!cleanup) return d;
     usize k = 0;
     Expr* older = exc_destroys(exc_boundary_, mark, &k);
     if (!k) return comma(cleanup, d);
@@ -152,6 +155,9 @@ Expr* Parser::arm_cleanup(Expr* cleanup, usize mark, Expr* slot) {
 }
 
 Expr* Parser::throw_expr(SrcLoc loc) {
+    if (objc_try_fn_ && objc_try_fn_ == fn_ && parse_setup.apple_itanium)
+        fatal(loc, "native Objective-C++ handlers cannot throw or rethrow a C++ exception directly");
+    if (objc_try_fn_ && objc_try_fn_ == fn_) fatal(loc, "C++ throw inside @try is not supported in a native object");
     init_exceptions();
     Expr* seq = nullptr;
     int thrown = 0;

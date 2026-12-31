@@ -3731,6 +3731,14 @@ Type* Parser::declarator(Type* base, u32* name, Vec<Var*>* params, bool direct_i
     bool is_ref = false, is_r_ref = false;
     if (accept(Tok::Amp)) is_ref = true;
     else if (accept(Tok::AmpAmp)) is_ref = is_r_ref = true;
+    // An unqualified out reference has the same default ownership as an
+    // out pointer. Deduced template arguments already carry their ownership.
+    if (is_ref && objc_ready_ && !in_runtime() && objc_strong_field(base) && !objc_type_own(base)) {
+        if (param_declarator_ && (stars || (!in_template_code() && !decl_types_lazy_)))
+            base = objc_qualified(base, ObjCAutoreleasing);
+        else if (!param_declarator_ && stars && !(pending_cv & Type::cv_const) && !in_template_code() && !decl_types_lazy_)
+            fatal(toks_[pos_ - 1].loc(), "a mutable object reference requires explicit ownership");
+    }
     if ((stars || is_ref) && cxx() && fn_ && !cur_class_ && is_ctad_placeholder(Types::unqual(base0)) && !in_runtime() && !in_pattern_) [[unlikely]]
         fatal(toks_[pos_ - 1].loc(), "a class template placeholder declares no {}", stars ? "pointer" : "reference");
     if (is_ref && sfinae_ && base->kind == TypeKind::Void && !base->tmpl && !base->copy_in && stars == 0
@@ -4383,7 +4391,12 @@ Type* Parser::declarator(Type* base, u32* name, Vec<Var*>* params, bool direct_i
                         et = ref(et->base);
                         et->pcv = referent_cv, et->rref = rv;
                     }
-                    pack_elem_param(et, pname, i, pcv);
+                    // A substituted reference ignores cv on the pattern's
+                    // type parameter. Keep the referent's own qualifiers.
+                    u8 cv = pcv;
+                    if (pk->params[i]->kind == TypeKind::Ref && et->kind == TypeKind::Ref)
+                        cv &= u8(~(Var::obj_const | Var::obj_vol));
+                    pack_elem_param(et, pname, i, cv);
                 }
                 if (!more_params()) break;
                 continue;
@@ -6855,7 +6868,9 @@ void Parser::top_level() {
                 if (it != tu_defs_.end() && it->second.unit == tu_count_) it->second.weak = weak_in_unit(f);
             }
             if (!cxx() && ds.is_static) c_static_fns_.insert(f);
-            if (cxx() && !in_runtime())
+            // An SDK redeclaration of a runtime intrinsic such as memset
+            // must preserve its treatment by the constant evaluator.
+            if (cxx() && !in_runtime() && !(parse_setup.sdk_library && f->runtime))
                 f->constexpr_kind = max<u8>(f->constexpr_kind, ds.is_consteval ? 3 : ds.is_constexpr ? 2 : 1);
             declaration_attrs(f, ds.from);
             if (objc_ready_ && !in_runtime()) [[unlikely]] {
@@ -7355,9 +7370,14 @@ Stmt* Parser::function_block(u32 fn_depth) {
     ctor_live_mark_ = SIZE_MAX;
     nrvo_var_ = nullptr;
     nrvo_ok_ = true;
-    Vec<Stmt*> objc_pre;
-    if (objc_ready_) [[unlikely]]
-        objc_enter(fn_depth, objc_pre);
+    // User-written Objective-C++ bodies need native cleanup even when the
+    // nearest handler lives in another function. Keep compiler-generated
+    // entry thunks (which use strict_noexcept internally) out of this path.
+    ObjCCleanupScope cleanup(*this, fn_ && !fn_->runtime && !in_runtime());
+    if (objc_ready_) [[unlikely]] {
+        Override no_check(no_exc_check_, true);
+        objc_enter(fn_depth, cleanup.pre);
+    }
     Stmt* b;
     usize after;
     ContractBody* checked = contracts_of(fn_) ? contract_body_begin() : nullptr;
@@ -7387,7 +7407,7 @@ Stmt* Parser::function_block(u32 fn_depth) {
         if (diag_error_events() != diag_errs) fn_->body_errors = true;
         finish_function_warnings(fn_, b, diag_body_start, diag_errs);
     }
-    if (!objc_pre.empty()) b->list().insert(b->list().begin(), objc_pre.begin(), objc_pre.end());
+    objc_finish_cleanup(b);
     bool nrvo = nrvo_var_ && nrvo_ok_;
     if (nrvo) {
         nrvo_var_->in_return_slot = true;
@@ -8947,7 +8967,7 @@ Expr* Parser::aggregate_init(Expr* obj, Expr* list) {
                 last_il_array_ = nullptr;
                 seq = comma(seq, list_init(f.ty, m, a, loc, copy_init && !a->direct_list() ? InitKind::CopyList : InitKind::List));
                 note_list_backing(f.ty, loc);
-            } else if (f.ty->is_string() && a->kind == ExprKind::InitList) {
+            } else if (f.arc_strong || (f.ty->is_string() && a->kind == ExprKind::InitList)) {
                 if (Expr* si = init_member(m, a, loc)) seq = comma(seq, si);
             } else if (f.ty->is_class() && !is_i128(f.ty) && !is_sf(f.ty) && !is_cplx(f.ty)) {
                 Vec<Expr*> one{a};
@@ -8974,7 +8994,7 @@ Expr* Parser::aggregate_init(Expr* obj, Expr* list) {
             }
         } else if (Expr* fi = f.uses_this && fn_ ? field_init_on(f, ty, obj, seq, loc)
                                                   : field_init(f, ty)) {
-            bool by_member = f.ty->kind == TypeKind::Ref || f.ty->kind == TypeKind::Array || f.ty->copies_by_ctor();
+            bool by_member = f.arc_strong || f.ty->kind == TypeKind::Ref || f.ty->kind == TypeKind::Array || f.ty->copies_by_ctor();
             if (f.ty->kind == TypeKind::Ref && cxx() && fi->ty->is_class() && fi->kind != ExprKind::InitList
                 && is_rvalue(fi) && fi->ty->sd == Types::unqual(f.ty->base)->sd) {
                 Expr* t = materialize(fi);
@@ -9023,7 +9043,7 @@ void Parser::extend_il_arrays(Vec<Var*> arrays, usize tmark) {
             if (temps_[ti] == a) {
                 temps_.erase(temps_.begin() + ti);
                 register_live(a);
-                if (exc_active_) il_extended_.push_back(a);
+                if (exc_active_ || objc_native_cleanup()) il_extended_.push_back(a);
                 break;
             }
 }
@@ -9115,6 +9135,7 @@ Func* Parser::array_helper(Type* cls, bool destroy_it, bool fwd) {
         + (destroy_it ? "::__dtor_array" : fwd ? "::__ctor_array_fwd" : "::__ctor_array");
     HelperFn h(*this, n, void_type, {ptr(cls), long_type}, {"p", "n"});
     if (!h.made) return h.f;
+    ObjCCleanupScope cleanup(*this, true);
     h.f->is_noexcept = destroy_it ? !cls->is_class() || !dtor_may_throw(cls, true) : cxx() && nothrow_special(cls, 0);
     Var *p = h[0], *cnt = h[1];
     SrcLoc loc{};
@@ -9127,7 +9148,8 @@ Func* Parser::array_helper(Type* cls, bool destroy_it, bool fwd) {
         loop->step = nullptr;
         Stmt* dec = expr_stmt(incdec(var_ref(i, loc), false, false, loc), loc);
         usize mark = live_.size();
-        if (has_exc_ && cxx() && cls->is_class() && dtor_may_throw(cls, true)) live_.push_back({p, depth(), true, false, false, i});
+        if ((has_exc_ || objc_native_cleanup()) && cxx() && cls->is_class() && dtor_may_throw(cls, true))
+            live_.push_back({p, depth(), true, false, false, i});
         loop->body = block_of({dec, expr_stmt(cls->is_class() ? destroy(elem, false) : destroy_any(elem), loc)}, loc);
         live_.resize(mark);
     } else if (zero_default_ctor(cls)) {
@@ -9138,9 +9160,9 @@ Func* Parser::array_helper(Type* cls, bool destroy_it, bool fwd) {
     } else {
         usize tm = temps_.size();
         usize mark = live_.size();
-        if (has_exc_ && cxx() && elem_needs_dtor(cls)) {
+        if ((has_exc_ || objc_native_cleanup()) && cxx() && elem_needs_dtor(cls)) {
             array_helper(cls, true);
-            live_.push_back({p, depth(), true, false, fwd, i});
+            live_.push_back({p, depth(), true, false, fwd && !objc_native_cleanup(), i});
         }
         loop->step = nullptr;
         Vec<Expr*> none;
@@ -9151,6 +9173,7 @@ Func* Parser::array_helper(Type* cls, bool destroy_it, bool fwd) {
         live_.resize(mark);
     }
     h.f->body = block_of({loop}, loc);
+    objc_finish_cleanup(h.f->body);
     return h.f;
 }
 
@@ -9161,13 +9184,14 @@ Func* Parser::copy_array_helper(Type* cls, bool construct, bool move, bool src_c
     Type* st = src_const ? Types::qual(cls, Type::cv_const) : cls;
     HelperFn h(*this, n, void_type, {ptr(cls), ptr(st), long_type}, {"d", "s", "n"});
     if (!h.made) return h.f;
+    ObjCCleanupScope cleanup(*this, construct);
     Var *d = h[0], *sv = h[1];
     SrcLoc loc{};
     Var* i = new_temp(long_type, loc);
     Stmt* loop = count_loop(i, h[2], loc);
     usize tm = temps_.size();
     usize mark = live_.size();
-    if (construct && has_exc_ && elem_needs_dtor(cls)) {
+    if (construct && (has_exc_ || objc_native_cleanup()) && elem_needs_dtor(cls)) {
         array_helper(cls, true);
         live_.push_back({d, depth(), true, false, false, i});
     }
@@ -9177,6 +9201,7 @@ Func* Parser::copy_array_helper(Type* cls, bool construct, bool move, bool src_c
     loop->body = expr_stmt(with_temps(tm, cast(copy_into(de, se, loc, construct), void_type)), loc);
     live_.resize(mark);
     h.f->body = block_of({loop}, loc);
+    objc_finish_cleanup(h.f->body);
     return h.f;
 }
 
@@ -9369,7 +9394,12 @@ Func* Parser::placement_delete(Type* t, bool global, Func* alloc, const char* op
 Expr* Parser::new_unwind_release(Type* t, Expr* mem, Expr* size, const char* op, bool global, SrcLoc loc,
                                  bool nothrow, bool sized_first) {
     mem = cast(mem, ptr(void_type));
-    if (!alloc_ops_) return rt_call("free", {mem}, loc);
+    auto fallback = [&] {
+        if (parse_setup.apple_itanium && !in_runtime() && !nothrow && t->align <= 16)
+            return native_alloc_call(false, op[15] == '[', {mem}, loc);
+        return rt_call("free", {mem}, loc);
+    };
+    if (!alloc_ops_) return fallback();
     if (t->align > 16) {
         for (const char* aop : {op, "operator delete"}) {
             if (Expr* u = user_alloc_aligned(t, aop, {mem}, loc, global)) return u;
@@ -9379,7 +9409,7 @@ Expr* Parser::new_unwind_release(Type* t, Expr* mem, Expr* size, const char* op,
     }
     Vec<Func*> cands;
     dealloc_cands(t, global, op, cands);
-    if (cands.empty() && op[15] == '[')
+    if (cands.empty() && op[15] == '[' && !parse_setup.apple_itanium)
         sized_first = false, dealloc_cands(t, true, "operator delete", cands);
     if (nothrow) {
         for (Func* f : cands) {
@@ -9397,7 +9427,7 @@ Expr* Parser::new_unwind_release(Type* t, Expr* mem, Expr* size, const char* op,
         }
         return rt_call("free", {mem}, loc);
     }
-    if (cands.empty()) return rt_call("free", {mem}, loc);
+    if (cands.empty()) return fallback();
     Func* sized = nullptr;
     Func* unsized = nullptr;
     for (Func* f : cands) {
@@ -9629,7 +9659,8 @@ Expr* Parser::new_expr(SrcLoc loc) {
             check_func_access(t, alloc_fn, loc);
             for (usize i = pargs.size(); i < alloc_fn->defaults.size() && alloc_fn->defaults[i]; ++i)
                 pargs.push_back(default_arg(alloc_fn, alloc_fn->defaults[i], loc));
-            del_fn =exc_active_ && fn_ ? placement_delete(t, global, alloc_fn, arr ? "operator delete[]" : "operator delete", pargs) : nullptr;
+            if ((exc_active_ || objc_native_cleanup()) && fn_)
+                del_fn = placement_delete(t, global, alloc_fn, arr ? "operator delete[]" : "operator delete", pargs);
             for (usize i = 1; del_fn && i < pargs.size(); ++i) {
                 Expr*& a = pargs[i];
                 usize pi = (alloc_fn->cls ? alloc_fn->hidden : 0) + i;
@@ -9809,7 +9840,7 @@ Expr* Parser::new_expr(SrcLoc loc) {
                 if (k && t->is_class()) track_constructed(seq, elem(k - 1), t, loc);
                 Expr* el = elem(k);
                 Expr* a = list->args()[k];
-                if (exc_active_ && fn_ && !no_exc_check_)
+                if ((exc_active_ || objc_native_cleanup()) && fn_ && !no_exc_check_)
                     add_elem_cleanup(a, el_mark);
                 seq = comma(seq, new_list_elem(t, el, a, list, loc, false));
             }
@@ -9858,8 +9889,12 @@ Expr* Parser::new_expr(SrcLoc loc) {
             place = v, null_ok = via = true;
         if (!place && t->align > 16)
             place = alloc_mark(rt_call("aligned_alloc", {int_lit(t->align, ulong_type, loc), int_lit(t->size ? t->size : 1, ulong_type, loc)}, loc), 1);
+        // A failed constructor must return storage to the matching C++
+        // allocator, including replacements supplied by a linked peer.
+        if (!place && !nothrow && parse_setup.apple_itanium && !in_runtime())
+            place = alloc_mark(native_alloc_call(true, false, {int_lit(t->size ? t->size : 1, ulong_type, loc)}, loc), 1);
         p = new_temp(ptr(t), loc);
-        if (exc_active_ && fn_ && (!placed || del_fn)) {
+        if ((exc_active_ || objc_native_cleanup()) && fn_ && (!placed || del_fn)) {
             push_release({.t = t, .p = p, .del = del_fn, .args = std::move(del_args), .op = "operator delete", .loc = loc, .global = global, .nothrow = nothrow && !del_fn});
             if (!temps_.empty()) live_.back().after_temp = temps_.back();
         }
@@ -10112,6 +10147,8 @@ Expr* Parser::array_new(Type* t, Expr* n, SrcLoc loc, Expr* list, bool zero, boo
     Expr* u = align ? nullptr : user_alloc_aligned(t, "operator new[]", {cast(bytes, ulong_type)}, loc, global);
     if (!u && !align) u = user_alloc_aligned(t, "operator new", {cast(bytes, ulong_type)}, loc, global);
     if (!u && !align) u = user_alloc(t, "operator new[]", {cast(bytes, ulong_type)}, loc, global);
+    if (!u && !over && !nothrow_new_ && parse_setup.apple_itanium && !in_runtime())
+        u = native_alloc_call(true, true, {bytes}, loc);
     if (!u && !align) u = user_alloc(t, "operator new", {cast(bytes, ulong_type)}, loc, true);
     if (u) alloc_mark(u, 2);
     if (u && throws)
@@ -10160,7 +10197,7 @@ Expr* Parser::array_new(Type* t, Expr* n, SrcLoc loc, Expr* list, bool zero, boo
         seq = comma(seq, assign(var_ref(p, loc), cast(raw, ptr(t))));
     }
     usize rel_mark = live_.size();
-    if (exc_active_ && fn_ && (cls || list)) {
+    if ((exc_active_ || objc_native_cleanup()) && fn_ && (cls || list)) {
         push_release({.t = t, .p = p, .del = nullptr, .args = {}, .op = "operator delete[]", .raw = h, .cnt = cnt, .loc = loc, .elem = sz, .header = cookie, .global = global, .nothrow = nothrow_new_});
     }
     auto elem = [&](usize k) {
@@ -10170,7 +10207,7 @@ Expr* Parser::array_new(Type* t, Expr* n, SrcLoc loc, Expr* list, bool zero, boo
         if (k && cls) track_constructed(seq, elem(k - 1), t, loc);
         Expr* el = elem(k);
         Expr* a = list->args()[k];
-        if (exc_active_ && fn_ && !no_exc_check_)
+        if ((exc_active_ || objc_native_cleanup()) && fn_ && !no_exc_check_)
             add_elem_cleanup(a, rel_mark);
         seq = comma(seq, new_list_elem(t, el, a, list, loc, true));
     }
@@ -10221,7 +10258,7 @@ Expr* Parser::null_or(Expr* c, Expr* made, SrcLoc loc) {
 
 Expr* Parser::destroy_releasing(Var* pv, Var* raw, bool global, SrcLoc loc, Expr* rel) {
     Type* t = pv->ty->base;
-    if (!exc_active_ || !fn_) return destroy(deref(var_ref(pv, loc), loc), true);
+    if ((!exc_active_ && !objc_native_cleanup()) || !fn_) return destroy(deref(var_ref(pv, loc), loc), true);
     push_release({.t = t, .p = pv, .del = nullptr, .args = {}, .op = "operator delete", .raw = raw, .loc = loc, .global = global, .rel = rel});
     Expr* d = destroy(deref(var_ref(pv, loc), loc), true);
     live_.pop_back();
@@ -10321,7 +10358,7 @@ Expr* Parser::delete_expr(SrcLoc loc) {
                                                     int_lit(cookie, long_type), loc), ptr(long_type)));
         Expr* count = array_cookie_count(var_ref(pv, loc), cookie, loc);
         if (array_needs_dtor(t)) {
-            bool track = exc_active_ && fn_;
+            bool track = (exc_active_ || objc_native_cleanup()) && fn_;
             if (track) {
                 push_release({.t = t, .p = pv, .del = nullptr, .args = {}, .op = "operator delete[]", .raw = hv, .loc = loc, .global = global});
             }

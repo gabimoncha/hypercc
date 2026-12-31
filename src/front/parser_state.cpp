@@ -7,7 +7,7 @@ namespace Ftl {
 namespace {
 
 void Parser::track_constructed(Expr*& seq, Expr* obj, Type* t, SrcLoc loc, bool sub) {
-    if (!has_exc_ || !cxx() || !fn_) return;
+    if ((!has_exc_ && !objc_native_cleanup()) || !cxx() || !fn_) return;
     if (t->kind == TypeKind::Array) {
         Type* et = t->elem();
         if (!elem_needs_dtor(et) || !et->size || t->count <= 0) return;
@@ -20,7 +20,7 @@ void Parser::track_constructed(Expr*& seq, Expr* obj, Type* t, SrcLoc loc, bool 
         live_.push_back(lo);
         return;
     }
-    if (!elem_needs_dtor(t)) return;
+    if (!elem_needs_dtor(t) && !(objc_native_cleanup() && objc_strong_field(t))) return;
     Var* pv = new_temp(ptr(t), loc);
     seq = comma(seq, assign(var_ref(pv, loc), addr_of(obj)));
     live_.push_back({pv, depth(), true});
@@ -29,7 +29,7 @@ void Parser::track_constructed(Expr*& seq, Expr* obj, Type* t, SrcLoc loc, bool 
 
 Vec<usize> Parser::elem_temp_starts(const Vec<Expr*>& args) {
     Vec<usize> starts(args.size() + 1, temps_.size());
-    if (!has_exc_ || args.size() < 2) return starts;
+    if ((!has_exc_ && !objc_native_cleanup()) || args.size() < 2) return starts;
     UnorderedMap<Var*, usize> at;
     for (usize i = stmt_temp_mark_; i < temps_.size(); ++i) at[temps_[i]] = i;
     for (usize k = args.size(); k-- > 0;) {
@@ -71,7 +71,9 @@ Expr* Parser::build_before_later_temps(usize later, Vec<usize>& starts, const Fu
 
 void Parser::calls_in(Expr* e, Vec<Expr*>& out) {
     if (!e) return;
-    if (e->kind == ExprKind::Call && e->b) out.push_back(e);
+    // A native call parsed before its preceding initializer can have no
+    // cleanup yet. It still needs to unwind any completed subobjects.
+    if (e->kind == ExprKind::Call && (e->b || objc_native_cleanup())) out.push_back(e);
     calls_in(e->a, out);
     if (e->kind != ExprKind::Call) calls_in(e->b, out);
     calls_in(e->third(), out);

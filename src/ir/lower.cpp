@@ -464,8 +464,10 @@ class Lowerer {
             }
 #endif
 #if defined(HYPERCC_ELF_OBJECT) || defined(FTL_OS_MACOS)
-            for (const auto& [fn, in, at] : prog.native_pointers)
-                mod.globals[in->id].relocs.push_back({at, -1, -1, 0, l.func_of(fn)});
+            for (const auto& [fn, in, at] : prog.native_pointers) {
+                Function* target = l.func_of(fn);
+                if (!prog.native) mod.globals[in->id].relocs.push_back({at, -1, -1, 0, target});
+            }
             // Apple C++ first discovers reachable code slots below, then
             // lower_itanium redirects each relocation to its ABI adapter.
             if (!prog.native && native_function_addresses() && !prog.weak_addrs.empty()) {
@@ -512,10 +514,14 @@ class Lowerer {
                 for (i32 g : r.globals) global(g);
                 for (u32 n : r.nodes) {
                     if (node_seen.size() < sh.node.size()) node_seen.resize(sh.node.size(), 0);
-                    if (!exchange(node_seen[n], 1)) nodes.push_back(n);
+                    // A code slot can discover a new function partway through
+                    // this walk. Its references arrive in the next lowering wave.
+                    if (sh.node[n].refs && !exchange(node_seen[n], 1)) nodes.push_back(n);
                 }
             };
             for (const auto& x : prog.native->variables) if (x.link > 1) global(x.var->id);
+            for (const auto& [v, h] : prog.host_vars)
+                if (h.keep || h.exported) global(v->id);
             Lowerer l(sh, top);
             scan(top);
             for (bool more = true; more;) {
@@ -550,6 +556,10 @@ class Lowerer {
             sh.helpers.store(nullptr, std::memory_order_relaxed);
             done = dynamic ? sh.created.size() : done + wave.size();
         }
+        if (prog.native)
+            for (const auto& [v, name] : prog.native->unshareable)
+                if (v->id < 0 || global_seen[v->id])
+                    fatal(v->loc, "--abi=itanium cannot share the variable '{}' with the host. Define it once behind a function", name);
         Vec<u8> seen(sh.node.size(), 0);
         Vec<u32> work;
         Vec<Pair<Func*, Func*>> undefined;
@@ -589,9 +599,12 @@ class Lowerer {
 #endif
         if (prog.native) {
             Vec<Func*> native;
-            for (auto [g, u] : undefined)
-                if (g->dispatcher || !g->runtime) native.push_back(g);
-            erase_if(undefined, [](const auto& x) { return x.first->dispatcher || !x.first->runtime; });
+            erase_if(undefined, [&](const auto& x) {
+                Func* g = x.first;
+                if (!g->dispatcher && (g->runtime || prog.host_names.contains(g) || prog.native_thunks.contains(g))) return false;
+                native.push_back(g);
+                return true;
+            });
             lower_itanium(prog, mod, native, sh.variadic, [](const Func* f) { return LowerShared::node_of(f).irf; });
         }
         for (auto [address, f] : prog.callbacks)
@@ -1396,7 +1409,8 @@ class Lowerer {
             alloca_mark->callee = func_of(prog_.alloca_mark);
         }
         dbg_body_ = dbg_;
-        stmt(src->body);
+        if (Stmt* scope = src->rare.get().objc_unwind) objc_try_stmt(scope, src->body);
+        else stmt(src->body);
         const Pair<i64, SrcLoc>* missing = nullptr;
         for (const Pair<i64, SrcLoc>& u : label_uses_)
             if (!labels_defined_.contains(u.first)
@@ -1791,6 +1805,16 @@ class Lowerer {
                 break;
             }
             case StmtKind::Try: try_stmt(s); break;
+            case StmtKind::ObjCTry: objc_try_stmt(s); break;
+            case StmtKind::ObjCFinally: {
+                ObjCFrame* saved = objc_frame_;
+                while (objc_frame_ && objc_frame_->scope->expr != s->expr) objc_frame_ = objc_frame_->outer;
+                if (!objc_frame_) fatal(s->loc, "unsupported jump across @finally");
+                objc_frame_ = objc_frame_->outer;
+                stmt(s->body);
+                objc_frame_ = saved;
+                break;
+            }
             case StmtKind::Goto:
                 saw_goto_ = true;
                 if (s->expr) {
@@ -2142,7 +2166,96 @@ class Lowerer {
         br(landing());
         set_block(cont);
     }
+    struct ObjCFrame {
+        ObjCFrame* outer;
+        Stmt* scope;
+        Block* landing;
+        Inst* selector;
+        u8 actions;
+    };
+    ObjCFrame* objc_frame_ = nullptr;
+
+    void objc_dispatch(ObjCFrame* frame, Inst* exception, Inst* selector) {
+        store(frame->scope->expr->ty, var_slot(frame->scope->expr->var), exception);
+        store(Types::int_type, frame->selector, selector);
+        br(frame->landing);
+    }
+
+    // Both successors are ordinary CFG edges. The backend materializes the
+    // unwinder's x0/x1 at the call site before restoring caller-saved values.
+    void objc_invoke(Inst* call, Expr* cleanup) {
+        ObjCFrame* frame = objc_frame_;
+        // These stateless intrinsics may turn into loads, stores or tests
+        // before code generation. They cannot transfer control to a handler.
+        if (call->callee->is_runtime && !call->callee->user_body) {
+            StringView n = call->callee->name;
+            if (inlined_c_function(n) || n == "strchr" || n == "strcmp" || n == "strncmp"
+                || n == "memcmp" || n == "strcpy" || n == "stpcpy") return;
+        }
+        // A cleanup-only function boundary needs no landing pad at a call
+        // where no object has been constructed yet.
+        if (frame->scope == src_->rare.get().objc_unwind && !src_->strict_noexcept
+            && (!cleanup || cleanup->kind == ExprKind::Int)) return;
+        call->objc_actions = frame->actions;
+        Inst* exception = emit(Op::Syscall, ptr_ty);
+        exception->imm = asm_imm(AsmOp::ObjCException);
+        Block *failed = new_block(), *normal = new_block();
+        cond_br(zero_test(exception), failed, normal);
+        set_block(failed);
+        failed->hint_cold = true;
+        Inst* selector = emit(Op::Syscall, Ty::I32);
+        selector->imm = asm_imm(AsmOp::ObjCException, 1);
+        objc_frame_ = nullptr;
+        if (cleanup && cleanup->kind != ExprKind::Int) value(cleanup);
+        objc_frame_ = frame;
+        objc_dispatch(frame, exception, selector);
+        set_block(normal);
+    }
+
+    void objc_try_stmt(Stmt* s, Stmt* function_body = nullptr) {
+        if (!landings_.empty()) fatal(s->loc, "mixing C++ try and @try is not supported in a native object");
+        f_->attrs |= FnAttr::NoInline;
+        ObjCFrame frame{objc_frame_, s, new_block(), new_alloca(4, 4), AppleEH::bit(AppleEH::Cleanup)};
+        if (function_body && src_->strict_noexcept) frame.actions |= AppleEH::bit(AppleEH::Any);
+        for (Stmt* h : s->clist()) frame.actions |= u8(1 << h->expr->ival);
+        if (frame.outer && !(frame.actions & AppleEH::bit(AppleEH::Any))) {
+            // An inner id shadows outer Objective-C types. C++ exceptions
+            // can still reach a std::exception handler or catch-all.
+            u8 inherited = frame.outer->actions;
+            if (frame.actions & AppleEH::bit(AppleEH::Id)) inherited &= ~AppleEH::bit(AppleEH::NSException);
+            frame.actions |= inherited;
+        }
+        objc_frame_ = &frame;
+        stmt(function_body ? function_body : s->body);
+        objc_frame_ = frame.outer;
+        Block* after = new_block();
+        br(after);
+        set_block(frame.landing);
+        frame.landing->hint_cold = true;
+        Inst* selector = load(Types::int_type, frame.selector);
+        for (Stmt* h : s->clist()) {
+            Block *match = new_block(), *next = new_block();
+            cond_br(emit(Op::Eq, Ty::I32, {selector, value(h->expr)}), match, next);
+            set_block(match);
+            stmt(h);
+            br(after);
+            set_block(next);
+        }
+        objc_frame_ = nullptr;
+        stmt(s->init);
+        if (frame.outer) objc_dispatch(frame.outer, value(s->expr), selector);
+        else {
+            stmt(s->init->body);
+            emit(Op::Unreachable, Ty::None);
+        }
+        objc_frame_ = frame.outer;
+        set_block(after);
+    }
+
     void try_stmt(Stmt* s) {
+        if (lex_options.objc && !src_->runtime)
+            fatal(s->loc, "Objective-C++ objects do not support the private C++ exception runtime (C++ try)");
+        if (objc_frame_) fatal(s->loc, "mixing C++ try and @try is not supported in a native object");
         Block* handler = new_block();
         Block* after = new_block();
         landings_.push_back(handler);
@@ -3411,6 +3524,23 @@ class Lowerer {
                 return e->kind == ExprKind::PreInc ? nv : old;
             }
             case ExprKind::Call: {
+                // Native Apple objects cannot share the executable runtime's
+                // fallback locks with other compilers or translation units.
+                if (target_os_macos && lex_options.objc && e->fn->runtime && !e->fn->user_def
+                    && !e->fn->link && !e->fn->cls && e->ty->kind == TypeKind::Void) {
+                    StringView name = interner().name(e->fn->name);
+                    const auto& args = e->cargs();
+                    if (name == "__ftl_atomic_load16" && args.size() == 2)
+                        return asm_op(AsmOp::AtomicLoad16, 0, {value(args[0]), value(args[1])}, Ty::None);
+                    if (name == "__ftl_atomic_rmw16" && args.size() == 4) {
+                        Inst* p = value(args[0]);
+                        Inst* v = value(args[1]);
+                        // Only the replacement operation with no result is a store.
+                        if (!value(args[2])->is_const(0) || !value(args[3])->is_const(6))
+                            fatal(e->loc, "native objects do not support 16-byte atomic read-modify-write operations");
+                        return asm_op(AsmOp::AtomicStore16, 0, {p, v}, Ty::None);
+                    }
+                }
                 // Same hardware round-toward-zero as the arm64 runtime's
                 // trunc, without retaining its out-of-line body at -O0.
                 if (opts_.freestanding_cxx && e->fn->runtime && !e->fn->user_def && !e->fn->link && !e->fn->cls
@@ -3449,6 +3579,8 @@ class Lowerer {
                 if (raw_call)
                     c->ty = e->ty->kind == TypeKind::Void ? Ty::None : abi_ty(e->ty);
                 bool checked = e->b && prog_.exc_active && e->fn->may_throw && handlers();
+                if (checked && objc_frame_)
+                    fatal(e->loc, "a private C++ exception cannot unwind through @try in a native object");
                 Inst *ret_dst = nullptr, *ret_tmp = nullptr;
                 const Vec<Expr*>& args = e->cargs();
                 Vec<Inst*> early;
@@ -3529,6 +3661,7 @@ class Lowerer {
                 }
                 c->block = cur_;
                 cur_->insts.push_back(c);
+                if (objc_frame_) objc_invoke(c, e->b);
                 if (sj_slot) {
                     Inst* top = emit(Op::Load, Ty::I64, {sj_slot});
                     top->mem = Ty::I64;

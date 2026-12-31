@@ -15,6 +15,8 @@
 
 namespace Ftl {
 
+class ItaniumMangler;
+
 using TBound = SmallVec<bool, 16>;
 using CtadFixed = Vec<Pair<usize, TArg>>;
 
@@ -618,7 +620,11 @@ class Parser : TokenCursor, ParseState, SoftState {
                 sym_r = interner().intern("co_return");
             usize co_words = 0;
             Vec<usize> co_drop;
-            bool lib_words = lx.exc_coro_words != 3;
+            // Native Apple objects cannot use the private C++ exception
+            // runtime. A library name in an uninstantiated header template
+            // must not enable its TLS in unrelated container operations.
+            // Actual exception_ptr operations call init_exceptions directly.
+            bool lib_words = lx.exc_coro_words != 3 && !lex_options.objc;
             const u8 words = lx.exc_coro_words == 1 ? 0 : lx.marks.words;
             const bool exc_words = words & (LexResult::WordThrow | (lib_words ? LexResult::WordExcLib : 0));
             const bool every_word = (words & LexResult::WordCoro)
@@ -629,6 +635,13 @@ class Parser : TokenCursor, ParseState, SoftState {
             };
             for (usize i = settled() ? toks_.size() : user_start; i < toks_.size(); ++i) {
                 if (toks_[i].kind != Tok::Ident) continue;
+                if (lex_options.objc) {
+                    if (i && toks_[i - 1].kind == Tok::At) continue;
+                    if (parse_setup.apple_itanium && parse_setup.sdk_library && toks_[i].sym == S_try) continue;
+                    // A legacy throw() declaration is a nonthrowing specification.
+                    if (toks_[i].sym == S_throw && i + 2 < toks_.size()
+                        && toks_[i + 1].kind == Tok::LParen && toks_[i + 2].kind == Tok::RParen) continue;
+                }
                 if (toks_[i].sym == S_throw || toks_[i].sym == S_try
                     || (lib_words && !has_exc_ && !parse_setup.apple_itanium && exc_library_word(toks_[i].sym)))
                     has_exc_ = true;
@@ -997,7 +1010,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     Expr* itanium_delete(Type* t, Expr* object, SrcLoc loc);
     Expr* itanium_dynamic_cast(Expr* p, Type* target, SrcLoc loc);
     Expr* itanium_alloc(const char* op, const Vec<Expr*>& args, Expr* align, SrcLoc loc);
-    friend class ItaniumMangler;
+    friend class ::Ftl::ItaniumMangler;
     // Definitions of this file and the symbols of --abi=itanium.
     Vec<Func*> native_defs_;
     Vec<Var*> native_var_defs_;

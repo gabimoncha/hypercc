@@ -92,6 +92,7 @@ bool Parser::coroutine_body(usize* resume) {
             coro = true;
     }
     if (!coro) return false;
+    if (parse_setup.sdk_library) fatal(peek().loc(), "-stdlib=libc++ does not support coroutines");
     prog_.has_coroutines = true;
     if (fn_->cls && fn_->cls->is_struct() && fn_->cls->sd && fn_->cls->sd->is_closure) fn_->cls->sd->coro_closure = true;
     SrcLoc loc = peek().loc();

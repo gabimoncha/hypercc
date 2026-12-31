@@ -10406,7 +10406,7 @@ bool Parser::trivially_destructible(Type* t) {
     for (const BaseSpec& b : sd->bases)
         if (!trivially_destructible(b.ty)) return false;
     for (const Field& f : sd->fields)
-        if (!f.variant && !trivially_destructible(f.ty)) return false;
+        if (f.arc_strong || (!f.variant && !trivially_destructible(f.ty))) return false;
     return sd->vbases.empty();
 }
 
@@ -10455,7 +10455,7 @@ bool Parser::trivially_default_constructible(Type* t, bool deleted_ok, bool with
     for (const BaseSpec& b : sd->bases)
         if (!trivially_default_constructible(b.ty, deleted_ok, with_dtor)) return false;
     for (const Field& f : sd->fields) {
-        if (f.init || f.init_pos) return false;
+        if (f.arc_strong || f.init || f.init_pos) return false;
         if (f.variant) continue;
         if (!f.ty || (f.ty->kind == TypeKind::Ref ? !deleted_ok : !trivially_default_constructible(f.ty, deleted_ok, with_dtor)))
             return false;

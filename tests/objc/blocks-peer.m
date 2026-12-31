@@ -2,6 +2,10 @@
 #import <Foundation/Foundation.h>
 typedef int (^Op)(int);
 typedef struct { double x, y, z; } Point3;
+typedef struct { id top, left, bottom, right; } Edges;
+typedef struct { id a; } Small;
+Edges peer_edges(Edges e, Edges (*rotate)(Edges)) { return rotate(e); }
+Small peer_small(Small s, Small (*same)(Small)) { return same(s); }
 #ifdef __cplusplus
 extern "C" {
 #endif

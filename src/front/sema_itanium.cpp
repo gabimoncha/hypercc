@@ -110,6 +110,12 @@ void Parser::itanium_merged_vars() {
                   || (f->cls && unnamed(f->cls->sd->ns))))
             continue;
         StringView n = vtmpl_names_.contains(v) ? StringView(vtmpl_names_.at(v)) : interner().name(v->name);
+        // Header definitions can reference each other without being emitted.
+        // Apple object lowering checks shared storage before optimization.
+        if (prog_.native) {
+            prog_.native->unshareable.push_back({v, String(n.substr(0, n.find('.')))});
+            continue;
+        }
         fatal(v->loc, "--abi=itanium cannot share the variable '{}' with the host. Define it once behind a function",
               n.substr(0, n.find('.')));
     }

@@ -5,7 +5,7 @@ hc=$(cd "$(dirname "${1:?pass hypercc}")" && pwd)/$(basename "$1")
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT; cd "$work"
 SDK=$(xcrun --sdk macosx --show-sdk-path)
 export hc SDK
-echo 'struct S { __strong id obj; };' > held.h
+echo 'struct S { __weak id obj; };' > held.h
 n=0
 reject() { # extension, flags, expected text, source
     n=$((n + 1))
@@ -35,11 +35,38 @@ reject m $A "does not match its declaration" '@implementation T - (double)go:(in
 reject m $A "jump to case label into the scope of the object variable" 'int f(int k) { switch (k) { case 1:; T *t = [T make]; case 2: return 1; } return 0; }'
 reject m $A "into the scope of the object variable" 'int f(int k) { if (k) goto in; T *t = [T make]; in: return t != nil; }'
 reject m $A "cannot assign to 'self'" '@implementation T - (int)go:(int)n { self = nil; return 1; } @end'
-reject m $A "struct or C++ class field is not supported" 'struct S { T *t; };'
-reject mm $A "struct or C++ class field is not supported" 'struct S { T *t; };'
+reject m $A "struct or C++ class field is not supported" 'union S { T *t; };'
+reject mm $A "struct or C++ class field is not supported" 'struct S { __weak T *t; };'
+reject mm $A "struct or C++ class field is not supported" 'struct S { T *t[2]; };'
+reject m $A "holds an object in 't'" 'struct S { T *t; }; void f(void) { struct S a[2]; }'
+reject m $A "holds an object in 't'" 'struct S { T *t; }; struct U { struct S s; }; void f(void) { struct U u; }'
+reject m $A "'__block' struct with strong fields" 'struct S { T *t; }; void f(void) { __block struct S s; }'
+reject m $A "as a message argument" 'struct S { T *t; }; @interface U : NSObject - (void)take:(struct S)s; @end
+void f(U *u, struct S s) { [u take:s]; }'
 reject m $A "local array of objects is not supported" 'void f(T *t) { T *a[2]; a[0] = t; }'
-reject mm $A "capturing the object 't' by value" 'int f(T *t) { auto g = [t] { return t == nil; }; return g(); }'
-reject m $A "'@try' is not supported yet" 'void f(void) { @try { } @finally { } }'
+reject mm $A "capturing the object 't' by value" 'int f(__weak T *t) { auto g = [t] { return t == nil; }; return g(); }'
+reject mm $A "taking the address of std::exchange" '#include <utility>
+void f(void) { auto p = &std::exchange<id, id &>; }'
+reject m $A "@try needs @catch or @finally" 'void f(void) { @try { } }'
+reject m $A "needs an enclosing @catch" 'void f(void) { @throw; }'
+reject m $A "@throw needs an object" 'void f(void) { @throw 123; }'
+reject m $A "@catch supports NSException" 'void f(void) { @try { } @catch (int e) { } }'
+reject m $A "@catch supports NSException" 'void f(void) { @try { } @catch (T *e) { } }'
+reject m $A "duplicate or unreachable @catch" 'void f(void) { @try { } @catch (...) { } @catch (id e) { } }'
+reject m $A "unsupported control transfer in @finally" 'void f(void) { @try { } @finally { return; } }'
+reject mm $A "mixing C++ try and @try" 'void f() { try { @try { } @finally { } } catch (...) { } }'
+reject mm $A "C++ throw inside @try" 'void f() { @try { throw 1; } @catch (...) { } }'
+reject mm $A "mixing C++ try and @throw" 'void f() { try { @throw @""; } catch (...) { } }'
+reject mm $A "private C++ exception runtime" '#include <exception>
+extern "C" void f() { std::rethrow_exception(std::make_exception_ptr(1)); }'
+reject mm $A "private C++ exception runtime" 'extern "C" int f() { try { throw 7; } catch(int e) { return e; } }'
+reject mm $A "private C++ exception runtime" 'extern "C" int f() { try { [NSException raise:@"A" format:@"B"]; } catch (...) { return 1; } return 0; }'
+reject mm $A "Objective-C objects do not support TLS" 'extern "C" int f() { static thread_local int n; return ++n; }'
+reject mm $A "'Root::~Root()' is declared but never defined" 'struct Root { virtual ~Root(); };
+struct Child : Root { ~Child() override; };
+void mark();
+Child::~Child() { mark(); }
+extern "C" void drop(Child *c) { delete c; }'
 reject m $A "pass the address of a variable" 'BOOL f(NSString *s, NSError **__strong e, NSError *__strong *p) { return [s writeToFile:s atomically:YES encoding:4 error:p]; }'
 reject m $A "cannot take the address of a property" 'void f(T *t) { T **p = &t.next; }'
 reject m $A "only a forward declaration" '@protocol Fwd; Protocol *f(void) { return @protocol(Fwd); }'

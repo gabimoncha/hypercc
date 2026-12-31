@@ -246,7 +246,13 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
     e->fn = f;
     if (f == fn_) [[unlikely]]
         self_called_.push_back(f);
-    if (exc_active_ && fn_ && !no_exc_check_ && !(f->strict_noexcept && !f->nx_defer && !has_coro_)
+    if (objc_try_fn_ && objc_try_fn_ == fn_ && !no_exc_check_ && !unevaluated())
+        e->b = exc_cleanup();
+    else if (objc_cleanup_fn_ && objc_cleanup_fn_ == fn_ && !no_exc_check_ && !unevaluated()
+             && (live_.size() > exc_boundary_ || temps_.size() > stmt_temp_mark_)) {
+        e->b = exc_cleanup();
+        objc_needs_cleanup_ = true;
+    } else if (exc_active_ && fn_ && !no_exc_check_ && !(f->strict_noexcept && !f->nx_defer && !has_coro_)
         && !(decltype_depth_ && no_odr_use_fn_ == fn_))
         e->b = exc_cleanup();
     const auto& ps = f->ty->params;
@@ -332,7 +338,8 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
             if (parse_setup.apple_itanium) e->ival = vararg_slots_;
         }
     }
-    if (e->b && !temps_.empty()) {
+    // A call parsed before the first ARC temporary may run after it.
+    if ((e->b && !temps_.empty()) || (objc_protected_temps() && !no_exc_check_ && !unevaluated())) {
         note_exc_first();
         usize outer = 0, from = 0;
         for (usize i = exc_boundary_; i < live_.size(); ++i)
@@ -850,6 +857,7 @@ bool Parser::distinct_pointees(Type* a, Type* b) {
     auto plain = [](Type* t) { return t->kind == TypeKind::Ptr && !t->nullp && !t->mem_of && t->base; };
     a = Types::unqual(a), b = Types::unqual(b);
     if (!plain(a) || !plain(b)) return false;
+    if (objc_ready_ && objc_same_slot(a->base, b->base)) return false;
     do a = Types::unqual(a->base), b = Types::unqual(b->base);
     while (plain(a) && plain(b));
     while (a->kind == TypeKind::Array && b->kind == TypeKind::Array && a->count == b->count)
@@ -2489,6 +2497,7 @@ Expr* Parser::unchecked(Expr* e) {
 
 void Parser::check_ptr_arith(Type* p, SrcLoc loc) {
     Type* t = p->base;
+    if (objc_ready_ && cxx()) objc_note_layout(t);
     if (cxx() && (t->kind == TypeKind::Void || t->kind == TypeKind::Func) && sfinae_fails()) return;
     if (!t->is_class() || !t->sd || t->sd->complete) return;
     complete_lazy(t);
@@ -2705,7 +2714,12 @@ Expr* Parser::assign(Expr* l, Expr* r, bool user) {
             temp_dtor(t);
             return comma(init, copy_into(l, as_xvalue(var_ref(t, r->loc)), r->loc));
         }
-        if (vec_differs_in_sign(l->ty, r->ty) || vec_mask_to(l->ty, r))
+        // Apple SDK C inlines can return the same integer vector bits in
+        // a different lane shape. C++ vectors have a conversion operator.
+        if (vec_differs_in_sign(l->ty, r->ty) || vec_mask_to(l->ty, r)
+            || (lex_options.objc && !cxx() && is_gnu_vector(l->ty) && is_gnu_vector(r->ty)
+                && l->ty->sd != r->ty->sd && l->ty->size == r->ty->size
+                && l->ty->base->is_integer() && r->ty->base->is_integer()))
             return copy_into(l, reinterpret128(r, unqual(l->ty)), l->loc);
         if (cxx() && r->ty->is_struct() && r->ty->sd != l->ty->sd && !is_base_of(l->ty, r->ty, nullptr))
             for (const auto& u : l->ty->sd->using_from)
@@ -3083,7 +3097,7 @@ bool Parser::index_moves(const Expr* base, const Expr* idx) {
 Expr* Parser::index(Expr* base, Expr* idx, SrcLoc loc) {
     if (in_pattern_ && (reads_dependent(base) || unref(base->ty)->kind == TypeKind::Dep || unref(base->ty)->kind == TypeKind::TParam))
         return dependent_value_ref(loc);
-    if (is_gnu_vector(base->ty)
+    if ((is_intrinsic(base->ty) && !is_cxx_gvec(base->ty))
         || (is_vector_like(base->ty) && !base->ty->sd->fields.empty() && base->ty->sd->fields[0].ty->kind == TypeKind::Array))
         return index(vec_lanes(base), idx, loc);
     if (cxx() && base->ty->is_class()) {
@@ -3168,6 +3182,7 @@ Expr* Parser::pun(Expr* e) {
 }
 
 Expr* Parser::member(Expr* base, u32 offset, Type* ty) {
+    if (objc_ready_ && cxx()) objc_note_layout(base->ty);
     if (!cxx() && base->ty->vol && (ty->elem()->is_scalar() || ty->elem()->is_struct())) ty = qualified_type(ty, false);
     if (u8 cv = cxx() ? base->ty->cv & (Type::cv_const | Type::cv_volatile) : 0) ty = Types::qual(ty, cv);
     Expr* e = un(ExprKind::Member, ty, base);

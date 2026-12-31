@@ -38,8 +38,8 @@ c_headers.hpp
 apple.hpp macos
 cmath.hpp
 intrinsics.hpp
-arm_neon.hpp
 posix.hpp
+arm_neon.hpp
 alloc_containers.hpp
 alloc_nodes.hpp
 regex_wide.hpp

@@ -51,14 +51,13 @@ class ItaniumMangler {
         if (t->mem_of && !t->nullp) return member_pointer(t);
         switch (t->kind) {
             case TypeKind::Ptr: {
-                Type* b = Types::pointee(t);
-                return unit("P" + key(b), [&] { return "P" + type(b); });
+                if (const ObjCType* o = p_.objc_pointer(t); o && o->kind == ObjCType::Block) {
+                    String q = "U13block_pointer";
+                    return unit(q + key(o->sig), [&] { return q + type(o->sig); });
+                }
+                return indirect_type(t, "P");
             }
-            case TypeKind::Ref: {
-                Type* b = Types::pointee(t);
-                String q = t->rref ? "O" : "R";
-                return unit(q + key(b), [&] { return q + type(b); });
-            }
+            case TypeKind::Ref: return indirect_type(t, t->rref ? "O" : "R");
             case TypeKind::Array: {
                 String n = "A" + (t->count < 0 ? String() : std::to_string(t->count)) + "_";
                 return unit(n + key(t->base), [&] { return n + type(t->base); });
@@ -67,6 +66,9 @@ class ItaniumMangler {
             case TypeKind::Struct:
                 if (t->sd->is_closure || t->sd->local_fn || t->sd->local_class) return bad = internal = true, String();
                 if (t->sd->std_vector || t->sd->std_string) return bad = true, String();
+                if (lex_options.objc)
+                    if (const ObjCType* o = p_.objc_info(t); o && (!o->args.empty() || !o->protocols.empty()))
+                        return objc_type(*o);
                 return named(class_parts(t));
             default: return bad = true, String();
         }
@@ -110,6 +112,66 @@ class ItaniumMangler {
     }
 
   private:
+    String objc_type(const ObjCType& o) {
+        // Apple encodes the sorted protocol list as one vendor qualifier.
+        // A named interface also contributes its unqualified name to the
+        // substitution table. Qualified id and Class have no such interface.
+        Vec<StringView> protocols;
+        for (const ObjCClass* p : o.protocols) protocols.push_back(interner().name(p->name));
+        std::ranges::sort(protocols);
+        String q;
+        if (!protocols.empty()) {
+            String names = "objcproto";
+            StringView previous;
+            for (StringView n : protocols)
+                if (n != previous) names += source_name(n), previous = n;
+            q = "U" + source_name(names);
+        }
+        if (!o.cls) {
+            if (o.kind != ObjCType::Id && o.kind != ObjCType::Class) return bad = true, String();
+            String k = q + source_name(o.kind == ObjCType::Id ? "objc_object" : "objc_class");
+            return unit(k, [&] { return k; });
+        }
+        String name = source_name(interner().name(o.cls->name));
+        String k = name;
+        if (!o.args.empty()) {
+            k += 'I';
+            for (Type* arg : o.args) k += key(arg);
+            k += 'E';
+        }
+        auto interface = [&] {
+            String s = unit(name, [&] { return name; });
+            if (o.args.empty()) return s;
+            s += 'I';
+            for (Type* arg : o.args) s += type(arg);
+            return s + 'E';
+        };
+        return unit(q + k, [&] { return q + interface(); });
+    }
+
+    String indirect_type(Type* t, const String& prefix) {
+        Type* b = Types::pointee(t);
+        // ARC ownership qualifies the object slot behind the pointer or
+        // reference. Direct object arguments carry no ownership in the name.
+        String q;
+        if (lex_options.objc_arc && b->kind == TypeKind::Ptr)
+            if (const ObjCType* o = p_.objc_pointer(b)) {
+                if (o->own == Parser::ObjCStrong) q = "U8__strong";
+                else if (o->own == Parser::ObjCWeak) q = "U6__weak";
+                else if (o->own != Parser::ObjCUnretained && o->kind != ObjCType::Class) q = "U15__autoreleasing";
+            }
+        // Ownership and cv form a single qualified substitution candidate.
+        if (!q.empty() && b->cv) {
+            if (b->cv & Type::cv_volatile) q += 'V';
+            if (b->cv & Type::cv_const) q += 'K';
+            b = Types::unqual(b);
+        }
+        String k = q + key(b);
+        return unit(prefix + k, [&] {
+            return prefix + (q.empty() ? type(b) : unit(k, [&] { return q + type(b); }));
+        });
+    }
+
     template <class F> String unit(String k, F make) {
         if (plain_) return k;
         for (usize i = 0; i < table_.size(); ++i)
@@ -348,6 +410,30 @@ class ItaniumMangler {
     static bool is_ident_char(char c) { return c == '_' || (c >= '0' && c <= '9') || (c | 32) >= 'a' && (c | 32) <= 'z'; }
 };
 
+// A block is an Apple ABI value. Let the host's libc++ construct, copy and
+// destroy its own std::function. The bundled wrapper never crosses this call.
+Expr* Parser::objc_block_import(Func* f, Expr* block, const Type* sig, SrcLoc loc) {
+    Type* wrapper = f->ty->params.front()->base;
+    auto action = [](const Type* t) {
+        return t->base->kind == TypeKind::Void && t->params.empty() && !t->variadic && !t->nx
+            && !t->fn_const && !t->fn_vol && !t->mref;
+    };
+    if (f->ty->base->kind != TypeKind::Void || f->ty->variadic || !action(sig) || !action(wrapper->base)
+        || move_only_wrappers_.contains(wrapper->sd) || !native_external(f) || f->body || f->lazy || f->link)
+        fatal(loc, "a block can only initialize std::function<void()> for a direct void host import");
+    // The sole argument has no substitution in common with an ordinary
+    // free function outside std. Apple's libc++ uses inline namespace __1.
+    ItaniumMangler m(*this);
+    String name = "_Z" + m.entity(f, {});
+    if (m.bad || m.internal || name.starts_with("_ZSt") || name.starts_with("_ZNSt"))
+        fatal(loc, "cannot name the Objective-C++ block import '{}'", signature(f));
+    name += "NSt3__18functionI" + m.type(wrapper->base) + "EE";
+    objc_block_imports_.insert(f);
+    Func* target = native_import(name, void_type, {});
+    Expr* address = cast(var_ref(native_slot(target), loc), ptr(void_type), true);
+    return objc_rt("hypercc_macho_call_block", void_type, {address, block}, loc);
+}
+
 static const char* private_library_hint() {
     return parse_setup.sdk_library ? "" : " (standard classes need -stdlib=libc++: the bundled ones have a private layout)";
 }
@@ -417,7 +503,7 @@ bool Parser::native_trivial_dtor(Type* t) {
     if (t->is_owning() || !t->sd->vbases.empty()) return false;
     if (const Func* d = t->sd->dtor; d && !d->implicit && (d->is_virtual || user_provided(d))) return false;
     return std::ranges::all_of(t->sd->bases, [&](const BaseSpec& b) { return native_trivial_dtor(b.ty); })
-        && std::ranges::all_of(t->sd->fields, [&](const Field& f) { return native_trivial_dtor(f.ty); });
+        && std::ranges::all_of(t->sd->fields, [&](const Field& f) { return !f.arc_strong && native_trivial_dtor(f.ty); });
 }
 
 Parser::CopyState Parser::copy_state(Type* t, bool move) {
@@ -464,11 +550,22 @@ bool Parser::native_copies(Type* t) {
         || any_of(sd->fields, [&](const Field& f) { return native_copies(f.ty); });
 }
 
+// Clang can pass an ARC-only record in registers and give its destructor
+// to the callee. Neither ordinary C++ convention carries that ownership.
+static bool native_arc_fields(Type* t) {
+    t = t->elem();
+    if (!t->is_struct() || !t->sd) return false;
+    return any_of(t->sd->bases, [](const BaseSpec& b) { return native_arc_fields(b.ty); })
+        || any_of(t->sd->fields, [](const Field& f) { return f.arc_strong || (f.ty && native_arc_fields(f.ty)); });
+}
+
 // Section 3.1.1: a class is trivial for calls when its destructor and every
 // copy and move constructor that is not deleted are trivial, and one is left.
 // Apple platforms keep the rule from before C++11, without move constructors:
 // Clang passes a class there by address only for its destructor or copies.
 bool Parser::passed_by_address(Type* t) {
+    if (lex_options.objc_arc && native_arc_fields(t))
+        fatal("--abi=itanium cannot pass a class with strong ARC fields by value");
     if (!native_trivial_dtor(t)) return true;
     if (target_os_macos) return native_copies(t);
     CopyState copy = copy_state(t, false), move = copy_state(t, true);
@@ -476,8 +573,8 @@ bool Parser::passed_by_address(Type* t) {
 }
 
 void Parser::finish_native() {
-    itanium_merged_vars();
     prog_.native = std::make_unique<NativeProgram>();
+    itanium_merged_vars();
     NativeProgram& n = *prog_.native;
     n.dtor_name = S_dtor;
     n.name = [this](Func* f) { return native_symbol(f); };
@@ -659,6 +756,9 @@ void Parser::build_native_dispatcher(Func* f, Func* d, bool deleting) {
 Func* Parser::native_variant(Func* f, StringView suffix) {
     Func* d = arena().make<Func>();
     *d = *f;
+    // The original body's landing pad refers to its own locals. The variant
+    // calls that body and has a fresh set of parameters and locals.
+    if (d->rare.get().objc_unwind) d->rare.own().objc_unwind = nullptr;
     d->name = interner().intern(String(interner().name(f->name)) + String(suffix) + "." + std::to_string(native_variants_++));
     d->inst_of = nullptr, d->lazy = nullptr, d->body = nullptr, d->link = nullptr, d->next_overload = nullptr;
     d->is_virtual = d->referenced = d->queued = d->extern_c = false;

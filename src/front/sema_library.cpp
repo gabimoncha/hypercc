@@ -2752,6 +2752,20 @@ Expr* Parser::c_atomic(StringView name, SrcLoc loc) {
     };
     auto as_t = [&](Expr* e) { return vt == t ? cast(e, t) : bits(cast(e, t), vt); };
     if (w == 16) {
+        if (lex_options.objc && (kind == Load || kind == Store)) {
+            if (kind == Store && points_to_const(p))
+                fatal(loc, "{} cannot write to a const object", name);
+            if (by_ptr) {
+                Expr* buf = rvalue(arg_at(a, 1));
+                if (!buf->ty->is_ptr() || !same_type(Types::unqual(buf->ty->base), t)
+                    || (kind == Load && points_to_const(buf)))
+                    fatal(loc, "{} requires a matching value buffer", name);
+            }
+            // These hooks provide seq_cst even for a dynamic order, but the
+            // order expression itself can still have side effects.
+            usize at = kind == Load && !by_ptr ? 1 : 2;
+            if (a.size() > at) seq = comma(seq, cast(rvalue(a[at]), void_type));
+        }
         Type* vp = ptr(void_type);
         Expr* at = cast(var_ref(pv, loc), vp);
         auto tmp = [&](Expr* e) {

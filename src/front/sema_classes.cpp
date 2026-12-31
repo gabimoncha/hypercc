@@ -3158,7 +3158,7 @@ Type* Parser::class_body(Type* st, u32 name) {
                 f->strict_noexcept = last_noexcept_strict_ && !in_runtime();
                 if (nx_at) defer_nx(f, st, nx_at, params);
                 declaration_attrs(f, member_from);
-                if (ds.is_inline) f->declared_inline = true;
+                if (is_inline || ds.is_inline) f->declared_inline = true;
                 if (!in_runtime())
                     f->constexpr_kind = max<u8>(
                         f->constexpr_kind, is_consteval || ds.is_consteval ? 3 : is_constexpr || ds.is_constexpr ? 2 : 1
@@ -3664,7 +3664,8 @@ Type* Parser::class_body(Type* st, u32 name) {
             if (cxx() && laid_out_early(sd, ft))
                 laid_out_with_[ft->elem()->sd].push_back(st);
             if (decl_from >= user_start_ && !in_runtime()) dup_member(fname, dloc);
-            if (objc_ready_ && objc_retainable(ft->elem()) && !diag_line_in_header(dloc.line)) [[unlikely]]
+            bool strong = objc_ready_ && !sd->is_union && objc_strong_field(ft);
+            if (objc_ready_ && !strong && objc_retainable(ft->elem()) && !diag_line_in_header(dloc.line)) [[unlikely]]
                 fatal(dloc, "an object in a struct or C++ class field is not supported with -fobjc-arc yet: mark it __unsafe_unretained");
             if (sd->is_union && cxx() && (dflt || dflt_pos) && !in_runtime()
                 && any_of(sd->fields, [](const Field& f) { return f.init || f.init_pos; }))
@@ -3675,6 +3676,7 @@ Type* Parser::class_body(Type* st, u32 name) {
             if (fn_ && has_vla(ft)) [[unlikely]]
                 error(dloc, "hypercc does not support a variable-length array in a struct");
             sd->fields.push_back({fname, ft, off, dflt});
+            sd->fields.back().arc_strong = cxx() && strong;
             if (fal < max(ft->align, ds.align)) sd->fields.back().packed_align = u16(fal);
             mark_member_name(fname);
             if (w_ufield_ && decl_from >= user_start_ && !in_runtime()) [[unlikely]]
@@ -5107,6 +5109,8 @@ bool Parser::init_fields(Type* cls, Expr* obj, Expr*& seq, SrcLoc loc, Vec<Expr*
         } flush{*this, tm, seq};
         if (Expr* fi = f.uses_this && fn_ ? field_init_on(f, cls, obj, seq, loc) : field_init(f, cls)) {
             seq = comma(seq, init_member(m, fi, loc));
+        } else if (f.arc_strong) {
+            seq = comma(seq, assign(m, scalar_zero(f.ty, loc)));
         } else if (f.variant) {
         } else if (f.ty->is_class()) {
             Vec<Expr*> none;
@@ -5119,6 +5123,7 @@ bool Parser::init_fields(Type* cls, Expr* obj, Expr*& seq, SrcLoc loc, Vec<Expr*
 }
 
 Expr* Parser::init_member(Expr* m, Expr* init, SrcLoc loc) {
+    if (objc_ready_ && objc_strong_field(m->ty)) return objc_copy_field(m, init, true, false, loc);
     if (m->ty->kind == TypeKind::Ref) {
         if (init->kind == ExprKind::InitList && init->args().size() == 1) init = init->args()[0];
         if (m->ty->base->kind == TypeKind::Func) return bin(ExprKind::Assign, m->ty, m, addr_of(bind_fn_ref(init, m->ty)));
@@ -5329,7 +5334,7 @@ bool Parser::needs_construction(Type* cls) {
     bool outer_unsure = exchange(unsure, !sd->complete || sd->lazy);
     bool needs = any_of(cls->sd->bases, [&](const BaseSpec& b) { return needs_construction(b.ty); })
         || any_of(cls->sd->fields, [&](const Field& f) {
-               return f.init || f.init_pos || (!f.variant && needs_construction(f.ty))
+               return f.arc_strong || f.init || f.init_pos || (!f.variant && needs_construction(f.ty))
                    || (f.ty->kind == TypeKind::Array && needs_construction(f.ty->elem()));
            });
     --nesting;
@@ -5351,7 +5356,7 @@ Expr* Parser::make_init_list(Type* il_ty, Expr* list, SrcLoc loc) {
     bool dtor = cxx() && elem_needs_dtor(et);
     usize elems_mark = live_.size(), il_mark = il_elems_.size();
     usize first_call = exc_calls_.size();
-    if (exc_active_ && dtor) {
+    if ((exc_active_ || objc_native_cleanup()) && dtor) {
         Vec<Expr*> cs;
         calls_in(list, cs);
         for (usize k = exc_calls_.size(), lo = fn_exc_from(0); k-- > lo;)
@@ -5392,7 +5397,7 @@ Expr* Parser::make_init_list(Type* il_ty, Expr* list, SrcLoc loc) {
             } else if (Expr* m = elide_into(el, a)) {
                 if (i && dtor && live_.size() > elems_mark) add_elem_cleanup(a, elems_mark);
                 seq = comma(seq, m);
-                if (exc_active_ && dtor) il_elems_.push_back({arr, a->b->var, i, first_call});
+                if ((exc_active_ || objc_native_cleanup()) && dtor) il_elems_.push_back({arr, a->b->var, i, first_call});
             } else {
                 seq = comma(seq, copy_into(el, a, loc, true));
             }
@@ -6301,7 +6306,7 @@ static bool trivial_copy_parts(StructDef* sd, Vec<const StructDef*>& open, Speci
         if (ok && (!b.ty->sd->complete || !trivial_copy_class(b.ty->sd, open, want)))
             ok = false, tc_unsure |= !b.ty->sd->complete;
     for (const Field& f : sd->fields)
-        if (ok && !trivial_copy(f.ty, open, want)) ok = false;
+        if (ok && (f.arc_strong || !trivial_copy(f.ty, open, want))) ok = false;
     open.pop_back();
     return ok;
 }
@@ -6338,6 +6343,7 @@ Func* Parser::elem_copy_helper(Type* et, bool construct, Type* whole, const Expr
                {ptr(et), ptr(et), long_type, long_type}, {"d", "s", "n", "step"});
     Func* f = h.f;
     if (!h.made) return f;
+    ObjCCleanupScope cleanup(*this, construct);
     Override<u32> uneval(decltype_depth_, 0);
     SrcLoc loc{};
     Var* i = new_temp(long_type, loc);
@@ -6348,8 +6354,8 @@ Func* Parser::elem_copy_helper(Type* et, bool construct, Type* whole, const Expr
     );
     usize tm = temps_.size();
     usize mark = live_.size();
-    if (construct && has_exc_ && cxx() && et->is_struct() && elem_needs_dtor(et)) {
-        live_.push_back({f->params[0], depth(), true, false, true, i});
+    if (construct && (has_exc_ || objc_native_cleanup()) && cxx() && et->is_struct() && elem_needs_dtor(et)) {
+        live_.push_back({f->params[0], depth(), true, false, !objc_native_cleanup(), i});
     }
     ElemCopyUse saved_use = elem_copy_use_;
     elem_copy_use_ = {whole, use, construct, h.saved_fn};
@@ -6359,6 +6365,7 @@ Func* Parser::elem_copy_helper(Type* et, bool construct, Type* whole, const Expr
     live_.resize(mark);
     Stmt* b = block_of({loop}, loc);
     f->body = b;
+    objc_finish_cleanup(b);
     return f;
 }
 
@@ -6883,7 +6890,7 @@ Expr* Parser::copy_into(Expr* dst, Expr* src, SrcLoc loc, bool construct, InitKi
     usize live_mark = live_.size();
     Vec<Pair<Expr*, bool>> done;
     auto copied = [&](Expr* part_obj, bool sub) {
-        if (!construct || !cxx() || !has_exc_) return;
+        if (!construct || !cxx() || (!has_exc_ && !objc_native_cleanup())) return;
         Type* pt = part_obj->ty->elem();
         if (!trivial_copy(pt)) {
             for (auto& [d, dsub] : done) {
@@ -6965,6 +6972,12 @@ Expr* Parser::copy_into(Expr* dst, Expr* src, SrcLoc loc, bool construct, InitKi
         if (f.bit_width && ut->size <= 8)
             d->bit_width = v->bit_width = f.bit_width, d->bit_offset = v->bit_offset = f.bit_offset;
         v->xvalue = (src->xvalue || moving) && !f.is_const && !no_move;
+        if (f.arc_strong) {
+            bool move = v->xvalue && !src_const;
+            v->xvalue = false;
+            seq = comma(seq, objc_copy_field(d, v, construct, move, loc));
+            continue;
+        }
         if (construct && !f.ty->is_class() && f.ty->kind != TypeKind::Array && f.ty->needs_zero_init())
             seq = comma(seq, bin(ExprKind::Assign, f.ty, member(dst, f.offset, f.ty), mk(ExprKind::InitList, f.ty, loc)));
         if (f.ty->is_class() || f.ty->kind == TypeKind::Array) copied(d, false);
@@ -7011,6 +7024,7 @@ Func* Parser::full_dtor_slow(Type* cls) {
     for (const Field& f : sd->fields) {
         if (f.variant) continue;
         Type* t = f.ty->elem();
+        if (f.arc_strong) needs = observable = true;
         if (full_dtor(t)) needs = true, observable |= t->sd->dtor_observable;
         if (t->is_owning()) needs = true, observable |= t->is_vector() && destroy_runs_code(t);
     }
@@ -7062,7 +7076,9 @@ void Parser::destroy_member_parts(Type* cls, Expr* obj, SrcLoc loc, Vec<Pair<Exp
     for (usize i = fs.size(); i-- > 0;) {
         const Field& f = fs[i];
         if (f.variant) continue;
-        if (f.ty->is_class()) {
+        if (f.arc_strong) {
+            seq = comma(seq, objc_drop(member(obj, f), HeldStrong, loc));
+        } else if (f.ty->is_class()) {
             if (full_dtor(f.ty)) seq = comma(seq, destroy(member(obj, f.offset, f.ty), false));
             flush(f.ty);
         } else if (f.ty->is_owning()) {
@@ -7264,6 +7280,7 @@ void Parser::method_body(Func* f, Vec<Var*>& params, Type* cls) {
     bool fn_try_ctor = false;
     usize live_mark = live_.size(), saved_boundary = exc_boundary_;
     exc_boundary_ = live_mark;
+    ObjCCleanupScope initializers(*this, f->is_ctor && !f->runtime && (synthesized || !in_runtime()));
     bool track_members = false;
     Var* sv_dtor_sub = dtor_sub_;
     dtor_sub_ = nullptr;
@@ -7282,7 +7299,8 @@ void Parser::method_body(Func* f, Vec<Var*>& params, Type* cls) {
     if (checked && (f->is_ctor || synthesized)) contract_checks(ContractKind::Pre, outer->list());
     auto track = [&](Expr* obj, Type* t, bool sub = false, Var* vb_cond = nullptr) {
         Type* et = t->elem();
-        if ((f->is_ctor && !track_members) || !elem_needs_dtor(et) || !et->size
+        if ((f->is_ctor && !track_members) || !et->size
+            || (!elem_needs_dtor(et) && !(objc_native_cleanup() && objc_strong_field(t)))
             || (t->kind == TypeKind::Array && (t->count <= 0 || (f->is_ctor && !et->is_struct()))))
             return;
         Var* pv = new_temp(ptr(et), loc);
@@ -7548,7 +7566,7 @@ void Parser::method_body(Func* f, Vec<Var*>& params, Type* cls) {
         bool delegating = any_of(base_inits, [](const auto& b) { return !b.first; });
         if (delegating && base_inits.size() + inits.size() > 1)
             fatal(loc, "a delegating constructor's mem-initializer must be its only one");
-        track_members = cxx() && has_exc_ && (!delegating || full_dtor(cls));
+        track_members = cxx() && (has_exc_ || objc_native_cleanup()) && (!delegating || full_dtor(cls));
         if (track_members) exc_boundary_ = live_mark;
         if (track_members && delegating) {
             Var* pv = new_temp(ptr(cls), loc);
@@ -7571,7 +7589,7 @@ void Parser::method_body(Func* f, Vec<Var*>& params, Type* cls) {
                 Expr* e = stack.back();
                 stack.pop_back();
                 if (!e) continue;
-                if (e->kind == ExprKind::Call && e->b) e->b = arm_cleanup(e->b, live_mark);
+                if (e->kind == ExprKind::Call && (e->b || objc_native_cleanup())) e->b = arm_cleanup(e->b, live_mark);
                 else if (e->b) stack.push_back(e->b);
                 stack.push_back(e->a);
                 if (Expr* c = e->third()) stack.push_back(c);
@@ -7706,7 +7724,12 @@ void Parser::method_body(Func* f, Vec<Var*>& params, Type* cls) {
                                 ? (*args)[0]->args()[0] : (*args)[0];
                             fd.ty->is_scalar() && args->size() == 1 && x->ty->is_class())
                             x = explicit_cast(x, fd.ty);
-                        init = args->size() == 1 && char_array_from_string(fd.ty, (*args)[0])
+                        if (fd.arc_strong) {
+                            Expr* source = (*args)[0];
+                            bool move = synthesized && source->xvalue && !fd.is_const;
+                            if (move) source->xvalue = false;
+                            init = objc_copy_field(target, source, true, move, loc);
+                        } else init = args->size() == 1 && char_array_from_string(fd.ty, (*args)[0])
                             ? init_member(target, (*args)[0], loc)
                             : fd.ty->kind == TypeKind::Array
                             ? copy_array(target, (*args)[0], loc, true)
@@ -7716,6 +7739,8 @@ void Parser::method_body(Func* f, Vec<Var*>& params, Type* cls) {
                     }
                 } else if (Expr* fi = sibling_given(fd) ? nullptr : field_init(fd)) {
                     init = init_member(target, fi, loc);
+                } else if (fd.arc_strong) {
+                    init = assign(target, scalar_zero(fd.ty, loc));
                 } else if (fd.variant) {
                 } else if (fd.ty->is_class()) {
                     Vec<Expr*> none;
@@ -7799,6 +7824,7 @@ void Parser::method_body(Func* f, Vec<Var*>& params, Type* cls) {
     Func* sv_dtor_fn = exchange(dtor_fn_, f->method == S_dtor && !synthesized ? f : nullptr);
     if (f->attrs & FnAttr::Naked) fatal(f->loc, "naked member functions are not supported by hypercc yet");
     if (!synthesized) outer->list().push_back(function_block(fn_depth));
+    objc_finish_cleanup(outer);
     dtor_fn_ = sv_dtor_fn;
     dtor_live_mark_ = SIZE_MAX;
     if (!self_called_.empty() && !synthesized && !f->is_ctor && !in_runtime() && soft_depth == 0) [[unlikely]]
@@ -7962,6 +7988,7 @@ Func* Parser::dispatcher_of(Func* f) {
         *d = *f;
         d->name = interner().intern(String(interner().name(f->name)) + ".dispatch");
         d->rare.own().dispatch_of = f;
+        d->rare.own().objc_unwind = nullptr; // The original body owns its landing pad.
         d->inst_of = nullptr;
         d->constexpr_kind = 0;
         d->lazy = nullptr;
@@ -9320,7 +9347,7 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
     if (cxx() && braced && last_il_array_ && is_init_list(Types::unqual(unref(ty))))
         for (Var* a : with_nested_lists({last_il_array_})) {
             to_static(a, fn_, "__il"), c = register_static_dtor(a, c, loc);
-            if (exc_active_) il_extended_.push_back(a);
+            if (exc_active_ || objc_native_cleanup()) il_extended_.push_back(a);
         }
     Type* et = ty->elem();
     bool observable_dtor = destroy_runs_code(ty);

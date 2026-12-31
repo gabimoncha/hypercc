@@ -345,7 +345,7 @@ void Parser::objc_implementation() {
     std::ranges::stable_sort(made, [](const ObjCIvar& a, const ObjCIvar& b) { return a.ty->size < b.ty->size; });
     c->ivars.insert(c->ivars.end(), made.begin(), made.end());
     for (ObjCIvar& v : c->ivars)
-        if (v.ty->elem()->kind == TypeKind::Struct) objc_check_fields(v.ty->elem(), v.loc.line ? v.loc : loc);
+        if (v.ty->elem()->kind == TypeKind::Struct) objc_check_fields(v.ty->elem(), v.loc.line ? v.loc : loc, false);
     objc_code_.properties = std::move(all);
     objc_layout(c);
 }

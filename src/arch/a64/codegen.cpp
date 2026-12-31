@@ -95,10 +95,12 @@ struct CallFix {
 };
 struct FuncCode {
     A64Asm a;
+    ObjCUnwind unwind;
     Vec<DataFix> data;
     Vec<CallFix> calls;
     Vec<Pair<u32, u32>> code_words;
     RegMask clobbers = 0;
+    bool objc = false;
     bool tables = false;
     usize pool = SIZE_MAX;
 };
@@ -689,7 +691,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     bool needs_record() const { return !bare_ && (needs_fp_ || lr_temp_ || align_ > 16); }
     bool stack_params() { return frame_facts(), stack_params_ != 0; }
     bool frame_can_move() { return frame_facts(), has_call_ && wrappable(); }
-    bool wrappable() const { return opt_ && !stack_params_ && !needs_fp_ && !lr_temp_ && !f_.calls_setjmp; }
+    bool wrappable() const { return opt_ && !out_.objc && !stack_params_ && !needs_fp_ && !lr_temp_ && !f_.calls_setjmp; }
     bool reads_frame(const Inst* i) const {
         return any_of(i->ops, [&](const Inst* o) {
             return o->op == Op::Alloca || (o != i && reads_operands(skip_[o->id]) && reads_frame(o));
@@ -2217,20 +2219,47 @@ class FuncGen : public FuncAlloc<FuncGen> {
         build_intervals(compute_live_out());
     }
 
+    i32 exception_off_ = 0;
     void layout_frame() {
         u64 out_area = 0;
         frame_facts();
+        const Block* pending = nullptr;
         for (Inst* i : insts_of(f_)) {
             if (i->dead) continue;
+            if (out_.objc) {
+                if (is_asm(i, AsmOp::ObjCException) && !asm_arg(i)) {
+                    if (pending != i->block) fatal("unpaired Objective-C landing pad in '{}'", codegen_fn);
+                    pending = nullptr;
+                }
+                if (i->op == Op::Call) {
+                    if (pending) fatal("missing Objective-C landing pad in '{}'", codegen_fn);
+                    if (i->objc_actions) pending = i->block;
+                }
+            }
             if (i->op == Op::Call && !tail_call(i)) {
+                if (i->objc_actions) exception_off_ = -16;
                 u32 n[3] = {};
                 for (usize k = 0; k < i->ops.size(); ++k) call_arg(i, k, n);
                 out_area = max<u64>(out_area, 8 * n[2]);
             }
         }
+        if (pending) fatal("missing Objective-C landing pad in '{}'", codegen_fn);
         record_ = !bare_ && (has_call_ || needs_record());
+        bool compact = record_ && out_.objc;
+        if (compact) out_.unwind.encoding = 0x04000000; // UNWIND_ARM64_MODE_FRAME
         if (bare_ && (has_call_ || lr_temp_)) used_mask_ |= RegMask{1} << LR;
         for (bool fp : {false, true}) {
+            if (compact) {
+                // Darwin restores fixed pairs starting at fp-8, descending
+                // through x19..x28 and then d8..d15.
+                u32 first = fp ? 8 : 19;
+                for (u32 r = first; r <= (fp ? 14u : 27u); r += 2)
+                    if (used_mask_ >> (fp ? V + r : r) & 3) {
+                        out_.unwind.encoding |= (fp ? 256u : 1u) << ((r - first) / 2);
+                        saved_.push_back({fp, r + 1, r, 0});
+                    }
+                continue;
+            }
             Vec<u32> regs;
             for (u32 r = fp ? 8 : 19; r <= (fp ? 15u : bare_ ? LR : 28u); ++r)
                 if (used_mask_ >> (fp ? V + r : r) & 1) regs.push_back(r);
@@ -2238,11 +2267,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 saved_.push_back({fp, regs[k], k + 1 < regs.size() ? regs[k + 1] : no_pair, 0});
         }
         std::ranges::stable_partition(saved_, [](const SavedPair& p) { return p.b != no_pair; });
-        for (usize k = 0; k < saved_.size(); ++k) saved_[k].at = i32(16 * k);
+        for (usize k = 0; k < saved_.size(); ++k) saved_[k].at = compact ? -i32(16 * (k + 1)) : i32(16 * k);
         u64 saved = 16 * saved_.size();
         out_area = (out_area + 15) & ~u64{15};
         u64 rec = record_ ? 16 : 0;
-        u64 base = align_ > 16 ? out_area : out_area + rec + saved, off = 0;
+        u64 base = compact || align_ > 16 ? out_area : out_area + rec + saved, off = 0;
         for (Inst* i : insts_of(f_)) {
             if (i->dead || i->op != Op::Alloca) continue;
             u64 al = max<u64>(i->align(), 8);
@@ -2256,6 +2285,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (locals >= u64{1} << 31) fatal("stack frame of '{}' exceeds 2 GiB", codegen_fn);
         upper_ = rec + saved + (align_ > 16 ? 0 : locals);
         lower_ = out_area + (align_ > 16 ? locals + align_ : 0);
+        if (compact) {
+            upper_ = 16;
+            lower_ = out_area + locals + saved + (align_ > 16 ? align_ : 0);
+            if (exception_off_) lower_ += 16, exception_off_ -= i32(saved);
+        }
         frame_ = record_ || locals > 0 || saved > 0 || out_area > 0;
     }
     void sp_down(u64 n) {
@@ -2315,8 +2349,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
             a_.ins(ldstp(false, false, 3, FP, LR, SP, -16));
         }
         a_.ins(mov_sp(FP, SP));
-        save_regs(false, FP, 16);
+        if (!out_.objc) save_regs(false, FP, 16);
         sp_down(lower_);
+        if (out_.objc) save_regs(false, FP, 0);
         if (align_ > 16) {
             a_.ins(mov_sp(S1, SP));
             a_.ins(logic_imm(Logic::And, 1, S1, S1, u32(bitmask_imm(~(u64{align_} - 1), 1))));
@@ -2339,8 +2374,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 add_off(SP, SP, upper_);
             }
         } else if (framed_) {
+            if (out_.objc) save_regs(true, FP, 0);
             if (lower_) a_.ins(mov_sp(SP, FP));
-            save_regs(true, FP, 16);
+            if (!out_.objc) save_regs(true, FP, 16);
             if (upper_ <= 504) {
                 a_.ins(ldstp(true, false, 1, FP, LR, SP, i32(upper_)));
             } else {
@@ -3788,6 +3824,15 @@ class FuncGen : public FuncAlloc<FuncGen> {
             out_.calls.push_back({u32(a_.pos()), i->callee});
             a_.ins(bl(0));
         }
+        if (i->objc_actions) {
+            // Both paths rejoin before register allocation's result moves
+            // and spill reloads. A null exception denotes normal completion.
+            u32 site = u32(a_.pos()) - 4;
+            a_.ins(ldstp(false, false, 2, ZR, ZR, FP, exception_off_));
+            a_.ins(b(8));
+            out_.unwind.sites.push_back({site, u32(a_.pos()), i->objc_actions});
+            a_.ins(ldstp(false, false, 2, X0, 1, FP, exception_off_));
+        }
         if (abi && abi->ret_count) {
             // The last stack word written holds the destination.
             mem_access(3, 1, false, S0, SP, landing);
@@ -3997,6 +4042,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case AsmOp::A64Word: a_.ins(u32(asm_arg(i))); break;
             case AsmOp::ClearCache: clear_cache(); break;
             case AsmOp::FrameAddr: a_.ins(mov_sp(X0, FP)); break;
+            case AsmOp::ObjCException:
+                if (!exception_off_) fatal("lost Objective-C exception call in '{}'", codegen_fn);
+                a_.ins(ldst_unscaled(arg ? 2 : 3, 1, false, X0, FP, exception_off_ + (arg ? 8 : 0)));
+                break;
             case AsmOp::ThreadPtr: target_os_macos ? thread_ptr(X0, S1) : a_.ins(mrs_tpidr(X0)); break;
             case AsmOp::ReturnAddr: a_.ins(ldst_uimm(3, 1, false, X0, FP, 8)); break;
             case AsmOp::AtomicCas: {
@@ -4034,6 +4083,25 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 a_.ins(stlxr(size, T1, T0, 1));
                 a_.ins(cbnz(0, T1, i64(loop) - i64(a_.pos())));
                 a_.ins(dmb_ish());
+                break;
+            }
+            case AsmOp::AtomicLoad16:
+            case AsmOp::AtomicStore16: {
+                // Apple silicon Macs and arm64 Simulator have FEAT_LSE2:
+                // a naturally aligned 64-bit register pair is single-copy
+                // atomic. A load must also work on read-only storage.
+                if (!target_os_macos || n != 2 || arg || i->ty != Ty::None)
+                    fatal("invalid 16-byte atomic access in '{}'", codegen_fn);
+                bool load = k == AsmOp::AtomicLoad16;
+                // x0 = atomic object, x1 = ordinary input or output buffer.
+                a_.ins(logic_imm(Logic::Ands, 1, ZR, X0, u32(bitmask_imm(15, 1))));
+                a_.ins(b_cond(EQ, 8));
+                a_.ins(brk0() | 1000u << 5);
+                a_.ins(ldstp(true, false, 2, T0, T1, load ? X0 : 1, 0));
+                // The runtime hooks erase the requested order. Use seq_cst.
+                a_.ins(dmb_ish());
+                a_.ins(ldstp(false, false, 2, T0, T1, load ? 1 : X0, 0));
+                if (!load) a_.ins(dmb_ish());
                 break;
             }
             case AsmOp::AtomicCas16:
@@ -5332,8 +5400,10 @@ void emit_native_thunk(const Module::Thunk& t, FuncCode& out) {
         case NativeThunk::CallStore:
         case NativeThunk::EnterStore: break;
     }
-    a.ins(ldstp(false, false, 3, FP, LR, SP, -i32(frame)));
+    out.unwind.encoding = 0x04000000;
+    a.ins(ldstp(false, false, 3, FP, LR, SP, -16));
     a.ins(mov_sp(FP, SP));
+    a.ins(sub_imm(1, SP, SP, frame - 16));
     if (h.kind == NativeThunk::CallStore) {
         fetch(9, h.buffer, frame);
         a.ins(ldst_uimm(3, 0, false, 9, SP, home));
@@ -5346,7 +5416,8 @@ void emit_native_thunk(const Module::Thunk& t, FuncCode& out) {
         emit_call(out, t.target);
         results(true, SP, i32(buffer));
     }
-    a.ins(ldstp(true, false, 1, FP, LR, SP, i32(frame)));
+    a.ins(mov_sp(SP, FP));
+    a.ins(ldstp(true, false, 1, FP, LR, SP, 16));
     a.ins(ret());
 }
 
@@ -5534,6 +5605,7 @@ void generate(Function* f, const Module& m, FuncCode& out, bool optimized, bool 
         g.run();
         if (!g.out_of_range) return;
         out.a.code.clear(), out.data.clear(), out.calls.clear(), out.code_words.clear();
+        out.unwind = {};
     }
     fatal("internal: a64: branches of {} do not reach", codegen_fn);
 }
@@ -5756,6 +5828,7 @@ static RegMask clobbers(const IR::Function& f, const FuncCode& c) {
 
 void Executable::take(IR::Function& f) {
     auto* code = new FuncCode;
+    code->objc = opts_.objc;
     f.code = code;
     generate(&f, *m_, *code, opts_.optimize, target_os_macos || opts_.debug || opts_.frame_pointer);
     code->clobbers = bottom_up ? clobbers(f, *code) : all_clobbers;
@@ -5839,6 +5912,11 @@ void Executable::write(const char* path) {
                 if (u32 n = split_loops(fc.a.code, start + to); n < least) least = n, base = to;
         while (text.size() * 4 < base) text.push_back(nop());
         m.funcs[k]->text_pos = i64(base);
+        if (opts_.objc && fc.unwind.encoding) {
+            fc.unwind.func = m.funcs[k];
+            fc.unwind.size = u32(fc.a.pos());
+            link.objc_unwind.push_back(std::move(fc.unwind));
+        }
         text.insert(text.end(), fc.a.code.begin(), fc.a.code.end());
         add(base, fc.data, fc.calls, m.funcs[k]);
         for (auto [at, to] : fc.code_words)

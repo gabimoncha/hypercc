@@ -1233,6 +1233,8 @@ bool Parser::ref_binds_converted(Type* b, Expr* init) {
 
 Expr* Parser::bind_reference(Type* rt, Expr* init, bool direct) {
     Type* b = rt->base;
+    if (objc_ready_)
+        if (Expr* p = objc_bind_slot(rt, init)) return p;
     if (b->kind == TypeKind::Func) return addr_of(bind_fn_ref(init, rt));
     if (Expr* p = ref_user_conversion(init, rt, false)) return p;
     if (Expr* x = init->kind == ExprKind::InitList && init->args().size() == 1 ? init->args()[0] : nullptr;
@@ -1503,6 +1505,10 @@ ConvSeq Parser::conv_seq(Func* f, Type* p, Expr* a, bool is_this, bool std_only,
     bool byref = p->kind == TypeKind::Ref && !p->copy_in;
     Type* t = unref(p);
     Type *ua = Types::unqual(uat), *ut = Types::unqual(t);
+    // Keep conversion ranking and reference viability in agreement about
+    // implicit versus explicitly strong object storage.
+    bool same_slot = objc_ready_ && byref && ua != ut && objc_same_slot(ua, ut);
+    if (same_slot) ua = ut;
     if (Expr* x = a->kind == ExprKind::InitList ? list_ref_elem(p, a) : nullptr)
         return conv_seq(f, p, x, is_this, std_only, strict);
     if (a->kind != ExprKind::InitList && a->kind != ExprKind::FuncRef && a->kind != ExprKind::Desig && !p->mem_of
@@ -2097,6 +2103,7 @@ class_ref:
         if (cxx() && q->rref && !q->copy_in && at->kind == TypeKind::Array && b->kind == TypeKind::Array && !a->xvalue && !comma_last(a)->xvalue
             && (a->kind == ExprKind::Str || !is_rvalue(a)))
             return bad;
+        if (same_slot) at = ua;
         if (cxx() && q->rref && !q->copy_in && at->is_scalar() && comma_last(a)->kind != ExprKind::Int
             && same_type(Types::unqual(at), Types::unqual(b)) && !is_rvalue(a))
             return bad;
@@ -3191,6 +3198,7 @@ Expr* Parser::floatn_call(StringView name, SrcLoc loc) {
 
 Expr* Parser::call_func(Func* f, Vec<Expr*> args, SrcLoc loc, bool obj_first) {
     if (lex_options.objc_arc && !exchange(objc_plain_call_, false) && !in_runtime() && !unevaluated()) [[unlikely]] {
+        if (args.size() == 2 && objc_exchange_target(f)) return objc_exchange(args[0], args[1], loc);
         Expr *pre = nullptr, *post = nullptr;
         objc_writeback(f->ty->params, f->hidden - usize(obj_first && f->hidden), args, pre, post, loc);
         if (auto it = objc_consumed_fn_.find(f); it != objc_consumed_fn_.end()) {
@@ -3208,6 +3216,7 @@ Expr* Parser::call_func(Func* f, Vec<Expr*> args, SrcLoc loc, bool obj_first) {
             objc_plain_call_ = true;
             Expr* e = call_func(f, std::move(args), loc, obj_first);
             if (pre) e = objc_sequence(pre, e, post, loc);
+            if (f->ty->base->kind == TypeKind::Ref) return e;
             return owned ? objc_own(e, loc) : objc_claim(e, loc);
         }
     }
@@ -3301,7 +3310,7 @@ Expr* Parser::call_func(Func* f, Vec<Expr*> args, SrcLoc loc, bool obj_first) {
             const Type* p = ps[sret + i];
             Expr* x = args[i + sk];
             if (p->kind != TypeKind::Ref || !p->rref || p->copy_in || !x->ty->is_scalar() || is_rvalue(x)
-                || !same_type(Types::unqual(x->ty), Types::unqual(p->base)))
+                || !(same_type(Types::unqual(x->ty), Types::unqual(p->base)) || (objc_ready_ && objc_same_slot(x->ty, p->base))))
                 continue;
             if (sfinae_fails()) return int_lit(0, int_type, loc);
             if (!diag_quiet()) diag_note_at(f->loc, "candidate '{}'", candidate_sig(f));
@@ -3387,6 +3396,11 @@ Expr* Parser::call_func(Func* f, Vec<Expr*> args, SrcLoc loc, bool obj_first) {
         fatal(
             loc, "wrong number of arguments to '{}'", interner().name(f->name));
     }
+    if (lex_options.objc && cxx() && !f->cls && !f->extern_c && !f->runtime && !unevaluated() && !in_runtime()
+        && args.size() == 1 && ps.size() == 1 && ps[0]->copy_in && is_function_wrapper(ps[0]->base)) {
+        const ObjCType* block = objc_pointer(args[0]->ty);
+        if (block && block->kind == ObjCType::Block) return objc_block_import(f, args[0], block->sig, loc);
+    }
     Expr* r = call_func_args(f, args, sret, loc);
     if (obj_side) {
         bool lv = r->is_lvalue();
@@ -3445,7 +3459,9 @@ Vec<Expr*> Parser::noproto_fit(Func* callee, ListRef<Type*> ps, const Vec<Expr*>
 }
 
 void Parser::link_alloc_ops() {
-    if (!alloc_ops_ || !cxx()) return;
+    // SDK declarations name the host's replaceable operators. Binding these
+    // to the bundled heap would pair a Clang new with a private free.
+    if (!alloc_ops_ || !cxx() || parse_setup.sdk_library) return;
     auto chain = [&](StringView n) -> Func* {
         const Entry* e = lookup(interner().intern(n));
         return e && e->kind == EntryKind::Func ? static_cast<Func*>(e->p)
@@ -3529,6 +3545,7 @@ Expr* Parser::call_func_args(Func* f, Vec<Expr*>& args, usize sret, SrcLoc loc) 
     args.insert(args.begin(), addr_of(var_ref(t, loc)));
     Expr* c = call(f, std::move(args), loc);
     c->ty = void_type;
+    if (objc_ready_ && objc_record(rt)) c = objc_record_temp(t, c);
     temp_dtor(t);
     return comma(c, var_ref(t, loc));
 }

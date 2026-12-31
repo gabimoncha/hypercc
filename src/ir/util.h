@@ -40,12 +40,12 @@ inline usize uses_in(const Function& f, const Inst* v) {
 }
 
 inline bool pure_call(const Inst* i) {
-    return i->op == Op::Call && i->callee && (i->callee->attrs & (FnAttr::Pure | FnAttr::Const))
+    return i->op == Op::Call && !i->objc_actions && i->callee && (i->callee->attrs & (FnAttr::Pure | FnAttr::Const))
         && i->callee->ret_ty != Ty::None && i->ty != Ty::None;
 }
 
 inline bool readonly_call(const Inst* i) {
-    const Function* g = i->op == Op::Call ? i->callee : nullptr;
+    const Function* g = i->op == Op::Call && !i->objc_actions ? i->callee : nullptr;
     return g && !g->writes_other && g->written_params == 0 && !g->reg_ret && g->ret_ty != Ty::None
         && i->ty != Ty::None;
 }

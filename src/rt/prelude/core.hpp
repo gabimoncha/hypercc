@@ -110,6 +110,7 @@ template <class T> bool __ftl_aeq(const T& a, const T& b) {
 template <class T> T __ftl_aload(const T* p __FTL_ORDER(int m = 5)) {
   if constexpr (__ftl_lock_free<T>) return __ftl_frombits<T>(__builtin_ftl_asm(11 | sizeof(T) << 8, 0, p __FTL_ORDER(m)));
   else if constexpr (sizeof(T) == 16) {
+    static_assert(is_trivially_copyable_v<T>, "atomic loads require a trivially copyable type");
     alignas(16) unsigned char b[16];
     __ftl_atomic_load16(p, b);
     return *(T*)b;
@@ -128,8 +129,10 @@ template <class T> void __ftl_astore(T* p, T v, int o) {
     if (o == 5) __builtin_ftl_asm(13 | sizeof(T) << 8, 0, p, __ftl_tobits(v));
     else __builtin_ftl_asm(12 | sizeof(T) << 8, 0, p, __ftl_tobits(v));
 #endif
-  } else if constexpr (sizeof(T) == 16) __ftl_atomic_rmw16(p, &v, nullptr, 6);
-  else {
+  } else if constexpr (sizeof(T) == 16) {
+    static_assert(is_trivially_copyable_v<T>, "atomic stores require a trivially copyable type");
+    __ftl_atomic_rmw16(p, &v, nullptr, 6);
+  } else {
     __ftl_atomic_lock(p);
     *p = v;
     __ftl_atomic_unlock(p);
@@ -225,12 +228,18 @@ template <int Op, class T, class D> T __ftl_afetch(T* p, D d __FTL_ORDER(int m =
 }
 inline void* __ftl_cas_null(void** p, void* d) { return (void*)__builtin_ftl_asm(15 | sizeof(void*) << 8, 0, p, (long)d); }
 template <class T> T __atomic_load_n(const T* p, int m) { return __ftl_aload(p __FTL_ORDER(m)); }
-template <class T, class U> void __atomic_load(const volatile T* p, U* r, int m) { *(T*)r = __ftl_aload((const T*)p __FTL_ORDER(m)); }
+template <class T, class U> void __atomic_load(const volatile T* p, U* r, int m) {
+  static_assert(sizeof(T) != 16 || is_same_v<T, U>, "__atomic_load requires a matching value buffer");
+  *(T*)r = __ftl_aload((const T*)p __FTL_ORDER(m));
+}
 template <class T, class U> void __atomic_store_n(T* p, U v, int o) {
   using N = remove_volatile_t<T>;
   __ftl_astore((N*)p, (N)v, o);
 }
-template <class T, class U> void __atomic_store(volatile T* p, U* v, int o) { __ftl_astore((T*)p, *(T*)v, o); }
+template <class T, class U> void __atomic_store(volatile T* p, U* v, int o) {
+  static_assert(sizeof(T) != 16 || (is_same_v<T, U> && !is_const_v<T>), "__atomic_store requires a matching value buffer");
+  __ftl_astore((T*)p, *(T*)v, o);
+}
 template <class T, class U> T __atomic_exchange_n(T* p, U v, int m) {
   using N = remove_volatile_t<T>;
   return __ftl_axchg((N*)p, (N)v __FTL_ORDER(m));

@@ -32,18 +32,136 @@ Type* Parser::objc_qualified(Type* t, u8 own) {
 }
 
 // Marks the pointer type that a parsed qualifier applies to. __strong is the
-// default of a variable, so it stays visible only behind another pointer.
+// default of a variable, so keep it explicit behind pointers and references.
 Type* Parser::objc_applied(Type* t) {
     if (!objc_pointer(t)) return t;
     u8 own = exchange(objc_pending_, 0);
-    bool implied = own == ObjCStrong && !is(Tok::Star) && objc_pointer(t)->kind != ObjCType::Class;
+    bool implied = own == ObjCStrong && !is(Tok::Star) && !is(Tok::Amp) && !is(Tok::AmpAmp)
+        && objc_pointer(t)->kind != ObjCType::Class;
     return objc_qualified(t, implied ? u8(ObjCNone) : own);
 }
 
 bool Parser::objc_retainable(const Type* t) {
+    // A reference borrows a slot. Only the object stored there can be retained.
+    if (!t || t->kind == TypeKind::Ref) return false;
     const ObjCType* o = lex_options.objc_arc ? objc_pointer(t) : nullptr;
     // A class object is only kept where the source or a property asks for it.
     return o && o->own != ObjCUnretained && (o->own || o->kind != ObjCType::Class);
+}
+
+bool Parser::objc_strong_field(Type* t) {
+    if (t->kind != TypeKind::Ptr || !objc_retainable(t)) return false;
+    u8 own = objc_type_own(t);
+    return own == ObjCNone || own == ObjCStrong;
+}
+
+// Ordinary object variables omit the strong marker. References keep it for
+// the ABI, but must still bind directly to the variable's storage.
+bool Parser::objc_same_slot(Type* a, Type* b) {
+    return objc_strong_field(a) && objc_strong_field(b)
+        && same_type(objc_qualified(Types::unqual(a), ObjCNone), objc_qualified(Types::unqual(b), ObjCNone));
+}
+
+Expr* Parser::objc_bind_slot(Type* rt, Expr* init, bool local) {
+    if (!lex_options.objc_arc || rt->copy_in || !objc_pointer(rt->base) || in_pattern_) return nullptr;
+    const ObjCRef* r = objc_ref(init);
+    Expr* slot = r && r->place ? r->place : init;
+    if (!slot->is_lvalue() && !designates_lvalue(slot)) {
+        // A prvalue really does need its own slot. The callee may replace
+        // its contents, so cleanup must release whatever remains there.
+        if (!rt->rref || !objc_strong_field(rt->base) || !fn_ || unevaluated()
+            || (!objc_pointer(slot->ty) && !null_ptr_const(slot))) return nullptr;
+        SrcLoc loc = init->loc;
+        Type* t = Types::unqual(rt->base);
+        Var* tmp = new_temp(t, loc);
+        Expr* set = assign(var_ref(tmp, loc), objc_retained(objc_converted(init, t), loc));
+        if (local) objc_live(tmp, ObjCStrong, depth());
+        else {
+            objc_cleanups_[tmp] = ObjCStrong;
+            set = objc_arm_temp(tmp, set);
+            temps_.push_back(tmp);
+        }
+        return comma(set, addr_of(var_ref(tmp, loc)));
+    }
+    if (!objc_pointer(slot->ty)) return nullptr;
+    if (!((rt->pcv | rt->base->cv) & Type::cv_const) && obj_const(slot)) {
+        if (sfinae_fails()) return init;
+        fatal(init->loc, "cannot bind a mutable object reference to a const slot");
+    }
+    if (!same_type(slot->ty, rt->base) && !objc_same_slot(slot->ty, rt->base)) {
+        if ((rt->pcv | rt->base->cv) & Type::cv_const) return nullptr;
+        if (sfinae_fails()) return init;
+        fatal(init->loc, "cannot bind a mutable object reference to a slot with different ownership or object type");
+    }
+    if (r && r->place) slot = objc_address(init, init->loc);
+    return cast(ref_bind_addr(slot, rt), ptr(Types::pointee(rt)), true);
+}
+
+// Flat C records of strong pointers keep the ordinary arm64 aggregate ABI.
+// C++ classes instead use their generated special members.
+bool Parser::objc_record(const Type* t) {
+    if (!lex_options.objc_arc || cxx() || !t->is_struct() || !t->sd || t->sd->is_union || t->sd->is_closure
+        || t->sd->fields.empty() || t->atomic || t->sd->has_volatile) return false;
+    for (const Field& f : t->sd->fields)
+        if (f.anon_of || f.packed_align || !objc_strong_field(f.ty)) return false;
+    return true;
+}
+
+Expr* Parser::objc_record_drop(Expr* object, SrcLoc loc) {
+    Expr* seq = nullptr;
+    for (const Field& f : object->ty->sd->fields)
+        seq = comma(seq, objc_drop(member(object, f), HeldStrong, loc));
+    return seq;
+}
+
+// Take all references before any release can run user code. Evaluating
+// both operands once also handles assignment through an aliased pointer.
+Expr* Parser::objc_record_copy(Expr* dst, Expr* src, bool init, SrcLoc loc) {
+    Type* t = Types::unqual(dst->ty);
+    bool list = src->kind == ExprKind::InitList;
+    if (list) {
+        // Take each initializer before evaluating a later one that might
+        // overwrite its last owner.
+        for (usize i = 0; i < src->args().size(); ++i) {
+            Expr*& value = src->args()[i];
+            if (value->kind == ExprKind::InitList && value->args().empty()) continue;
+            value = objc_retained(objc_converted(value, t->sd->fields[i].ty), loc);
+        }
+        if (init) return bin(ExprKind::Assign, t, dst, src);
+    }
+    Var* value = new_temp(t, loc);
+    Expr* seq = list ? bin(ExprKind::Assign, t, var_ref(value, loc), src) : assign(var_ref(value, loc), src);
+    if (!list) {
+        for (const Field& f : t->sd->fields) {
+            Expr* m = member(var_ref(value, loc), f);
+            seq = comma(seq, assign(m, objc_retained(m, loc)));
+        }
+    }
+    if (init) return comma(seq, assign(dst, var_ref(value, loc)));
+    seq = comma(seq, pin_address(dst, t, loc));
+    Var* old = new_temp(t, loc);
+    seq = comma(seq, assign(var_ref(old, loc), dst));
+    seq = comma(seq, assign(dst, var_ref(value, loc)));
+    seq = comma(seq, objc_record_drop(var_ref(old, loc), loc));
+    return comma(seq, var_ref(value, loc));
+}
+
+// Evaluation order can differ from parse order. Only a completed value
+// owns a cleanup, even when a loop reuses its storage after an exception.
+Expr* Parser::objc_arm_temp(Var* v, Expr* init) {
+    if (!objc_protected_temps() || unevaluated()) return init;
+    SrcLoc loc = v->loc;
+    Var* flag = new_temp(int_type, loc);
+    objc_temp_flags_[v] = flag;
+    objc_prologue_->push_back(expr_stmt(assign(var_ref(flag, loc), int_lit(0, int_type, loc)), loc));
+    return comma(init, assign(var_ref(flag, loc), int_lit(1, int_type, loc)));
+}
+
+Expr* Parser::objc_record_temp(Var* v, Expr* init) {
+    if (unevaluated() || objc_forwarding_) return init;
+    objc_cleanups_[v] = objc_record_cleanup;
+    temps_.push_back(v);
+    return objc_arm_temp(v, init);
 }
 
 // Two related objects meet as their common class, or as id. `split` ends the
@@ -84,7 +202,8 @@ void Parser::objc_unify(Expr*& a, Expr*& b, usize* split) {
 Type* Parser::objc_param_type(Type* t) {
     if (!lex_options.objc_arc || !t || t->kind != TypeKind::Ptr || t->mem_of || objc_pointer(t)) return t;
     const ObjCType* o = objc_pointer(t->base);
-    return o && !o->own && o->kind != ObjCType::Class ? ptr(objc_qualified(t->base, ObjCAutoreleasing)) : t;
+    return o && !o->own && o->kind != ObjCType::Class
+        ? ptr(Types::qual(objc_qualified(t->base, ObjCAutoreleasing), t->pcv)) : t;
 }
 
 u8 Parser::objc_lvalue_own(const Expr* l) {
@@ -100,6 +219,8 @@ u8 Parser::objc_lvalue_own(const Expr* l) {
         StringView n = sd ? interner().name(sd->name) : StringView();
         if (n.starts_with("__objc_byref.")) return ObjCStrong;
         if (n.starts_with("__objc_block.")) fatal(l->loc, "a captured variable is not assignable: declare it with __block");
+        if (objc_record(l->a->ty)) return ObjCStrong;
+        if (sd && any_of(sd->fields, [&](const Field& f) { return f.arc_strong && f.offset == l->ival; })) return ObjCStrong;
         fatal(l->loc, "an object in a struct or C++ class field is not supported with -fobjc-arc yet: mark it __unsafe_unretained");
     }
     return ObjCStrong;
@@ -133,7 +254,7 @@ Expr* Parser::objc_own(Expr* e, SrcLoc loc) {
     if (!lex_options.objc_arc || !fn_ || unevaluated() || !objc_retainable(e->ty)) return e;
     Var* t = new_temp(objc_qualified(Types::unqual(e->ty), ObjCNone), loc);
     objc_cleanups_[t] = ObjCStrong;
-    Expr* r = comma(assign(var_ref(t, loc), e), un(ExprKind::Cast, t->ty, var_ref(t, loc)));
+    Expr* r = comma(objc_arm_temp(t, assign(var_ref(t, loc), e)), un(ExprKind::Cast, t->ty, var_ref(t, loc)));
     temps_.push_back(t);
     objc_owned_[r] = {e, t};
     return r;
@@ -208,16 +329,72 @@ Expr* Parser::objc_store(Expr* l, Expr* r, SrcLoc loc) {
     auto place = [&] { return l; };
     if (l->kind != ExprKind::Var) {
         Var* at = new_temp(ptr(t), loc);
+        // Computing the address can throw after we acquired the new +1.
+        if (objc_protected_temps() && !unevaluated() && !is_pure(l)) {
+            seq = objc_arm_temp(fresh, seq);
+            objc_cleanups_[fresh] = ObjCStrong;
+            temps_.push_back(fresh);
+        }
         seq = comma(seq, assign(var_ref(at, loc), cast(addr_of(l), ptr(t), true)));
         l = nullptr;
         seq = comma(seq, assign(var_ref(old, loc), deref(var_ref(at, loc), loc)));
         seq = comma(seq, assign(deref(var_ref(at, loc), loc), var_ref(fresh, loc)));
+        if (auto it = objc_temp_flags_.find(fresh); it != objc_temp_flags_.end())
+            seq = comma(seq, assign(var_ref(it->second, loc), int_lit(0, int_type, loc)));
     } else {
         seq = comma(seq, assign(var_ref(old, loc), var_ref(place()->var, loc)));
         seq = comma(seq, assign(var_ref(l->var, loc), var_ref(fresh, loc)));
     }
     seq = comma(seq, objc_rt("objc_release", void_type, {var_ref(old, loc)}, loc));
     return comma(seq, un(ExprKind::Cast, t, var_ref(fresh, loc)));
+}
+
+bool Parser::objc_exchange_target(const Func* f) {
+    return library_instance(f) && interner().name(f->inst_of->name) == "exchange" && !f->cls
+        && f->ty->params.size() == 2 && f->ty->params[0]->kind == TypeKind::Ref
+        && objc_retainable(f->ty->params[0]->base);
+}
+
+// The bundled template performs raw pointer moves. Bind both arguments
+// before moving the old +1 out. A reference aliasing the slot then sees nil.
+Expr* Parser::objc_exchange(Expr* place, Expr* value, SrcLoc loc) {
+    if (!place->is_lvalue() || objc_ref(place) || objc_lvalue_own(place) != ObjCStrong)
+        fatal(loc, "std::exchange requires a strong object variable");
+    check_read_only(place);
+    Type* t = Types::unqual(place->ty);
+    Expr* seq = pin_address(place, t, loc);
+    Var* old = new_temp(t, loc);
+    if (objc_strong_field(value->ty) && (value->is_lvalue() || value->xvalue) && !objc_ref(value)) {
+        bool move = value->xvalue && !obj_const(value);
+        value->xvalue = false;
+        seq = comma(seq, pin_address(value, Types::unqual(value->ty), loc));
+        seq = comma(seq, assign(var_ref(old, loc), place));
+        seq = comma(seq, assign(place, scalar_zero(t, loc)));
+        seq = comma(seq, objc_copy_field(place, value, true, move, loc));
+    } else {
+        Var* fresh = new_temp(t, loc);
+        seq = comma(seq, assign(var_ref(fresh, loc), objc_retained(objc_converted(value, t), loc)));
+        seq = comma(seq, assign(var_ref(old, loc), place));
+        seq = comma(seq, assign(place, var_ref(fresh, loc)));
+    }
+    return objc_own(comma(seq, var_ref(old, loc)), loc);
+}
+
+// A moved field transfers its +1. Clear the source before reading the old
+// destination so self-move assignment keeps the reference alive.
+Expr* Parser::objc_copy_field(Expr* dst, Expr* src, bool construct, bool move, SrcLoc loc) {
+    if (!move) {
+        if (!construct) return objc_store(dst, src, loc);
+        return assign(dst, objc_retained(objc_converted(src, dst->ty), loc));
+    }
+    Type* t = Types::unqual(dst->ty);
+    Var* value = new_temp(t, loc);
+    Expr* seq = comma(assign(var_ref(value, loc), src), assign(src, scalar_zero(t, loc)));
+    if (construct) return comma(seq, assign(dst, var_ref(value, loc)));
+    Var* old = new_temp(t, loc);
+    seq = comma(seq, assign(var_ref(old, loc), dst));
+    seq = comma(seq, assign(dst, var_ref(value, loc)));
+    return comma(seq, objc_drop(var_ref(old, loc), HeldStrong, loc));
 }
 
 // Ends the lifetime of a local, a temporary or an open scope.
@@ -227,6 +404,13 @@ Expr* Parser::objc_destroy(Var* v) {
     SrcLoc loc = v->loc;
     Expr* e = nullptr;
     switch (it->second) {
+        case objc_record_cleanup: e = objc_record_drop(var_ref(v, loc), loc); break;
+        case objc_compound:
+            e = comma(objc_record_drop(var_ref(v, loc), loc),
+                      bin(ExprKind::Assign, v->ty, var_ref(v, loc), mk(ExprKind::InitList, v->ty, loc)));
+            break;
+        case objc_catch: e = objc_rt("objc_end_catch", void_type, {}, loc); break;
+        case objc_cxx_catch: e = objc_rt("__cxa_end_catch", void_type, {}, loc); break;
         case ObjCWeak: e = objc_rt("objc_destroyWeak", void_type, {addr_of(var_ref(v, loc))}, loc); break;
         case objc_pool: e = objc_rt("objc_autoreleasePoolPop", void_type, {var_ref(v, loc)}, loc); break;
         case objc_lock:
@@ -248,6 +432,10 @@ Expr* Parser::objc_destroy(Var* v) {
         }
         default: e = objc_rt("objc_release", void_type, {var_ref(v, loc)}, loc);
     }
+    if (auto flag = objc_temp_flags_.find(v); flag != objc_temp_flags_.end()) {
+        Expr* clear = assign(var_ref(flag->second, loc), int_lit(0, int_type, loc));
+        return if_flag(flag->second, comma(clear, e), loc);
+    }
     return v->dtor_flag() ? if_flag(v->dtor_flag(), e, loc) : e;
 }
 
@@ -263,7 +451,19 @@ bool Parser::objc_local(const LocalDeclarator& ld) {
     if (!lex_options.objc_arc || in_runtime() || in_pattern_ || !fn_) return false;
     if (ty->kind == TypeKind::Array && objc_retainable(ty->elem()))
         fatal(ld.loc, "a local array of objects is not supported with -fobjc-arc yet: mark the elements __unsafe_unretained");
+    if (ty->kind == TypeKind::Array && ty->elem()->is_struct()) objc_check_fields(ty->elem(), ld.loc, false);
     if (ty->kind == TypeKind::Struct) objc_check_fields(ty, ld.loc);
+    if (objc_record(ty)) {
+        Var* v = ld.early ? ld.early : add_local(ld.name, ty, ld.loc);
+        v->is_const = ld.c_const;
+        Stmt* d = mk_stmt(StmtKind::Decl, ld.loc);
+        d->var = v;
+        Expr* init = ld.init ? check_init(ty, ld.init) : mk(ExprKind::InitList, ty, ld.loc);
+        d->expr = objc_record_copy(var_ref(v, ld.loc), init, true, ld.loc);
+        ld.group->list().push_back(d);
+        objc_live(v, objc_record_cleanup, depth());
+        return true;
+    }
     if (!objc_retainable(ty)) return false;
     Expr* init = ld.paren ? ld.args.empty() ? nullptr : ld.args[0] : ld.init;
     u8 own = objc_type_own(ty);
@@ -317,7 +517,10 @@ void Parser::objc_enter(u32 at, Vec<Stmt*>& pre) {
     else if (auto it = objc_consumed_fn_.find(fn_); it != objc_consumed_fn_.end()) consumed = it->second;
     for (usize i = fn_->hidden; i < fn_->params.size(); ++i) {
         Var* p = fn_->params[i];
-        if (p->ty->kind == TypeKind::Ref && p->ty->copy_in) objc_check_fields(p->ty->base, fn_->loc);
+        if (p->ty->kind == TypeKind::Ref && p->ty->copy_in) {
+            objc_check_fields(p->ty->base, fn_->loc);
+            if (objc_record(p->ty->base)) objc_live(p, objc_record_cleanup, at + 1);
+        }
         bool receiver = method && p->name == self && i == fn_->hidden;
         usize k = method ? (i >= fn_->hidden + 2 ? i - fn_->hidden - 2 : ~usize(0)) : (i - fn_->hidden);
         if (k < 64 && ((consumed >> k) & 1) && objc_pointer(p->ty)) {
@@ -370,15 +573,16 @@ void Parser::objc_check_template(const TemplateDef* td, const Vec<TArg>& args) {
           "or an Objective-C collection", String(n));
 }
 
-// Fields of C++ classes need generated copies and destructors that do not exist yet.
-void Parser::objc_check_fields(const Type* t, SrcLoc loc) {
+// Header declarations can name unsupported fields. Diagnose their use here.
+void Parser::objc_check_fields(const Type* t, SrcLoc loc, bool allow_record) {
     t = Types::unqual(const_cast<Type*>(t));
     if (!lex_options.objc_arc || t->kind != TypeKind::Struct || !t->sd || objc_types_.contains(t->sd) || in_runtime()) return;
+    if (allow_record && objc_record(t)) return;
     for (const Field& f : t->sd->fields) {
-        if (objc_retainable(f.ty->elem()))
+        if (!f.arc_strong && objc_retainable(f.ty->elem()))
             fatal(loc, "'{}' holds an object in '{}': struct and C++ class fields are not supported with -fobjc-arc yet",
                   Types::display(const_cast<Type*>(t)), String(interner().name(f.name)));
-        if (f.ty->elem() != t && f.ty->elem()->kind == TypeKind::Struct) objc_check_fields(f.ty->elem(), loc);
+        if (f.ty->elem() != t && f.ty->elem()->kind == TypeKind::Struct) objc_check_fields(f.ty->elem(), loc, false);
     }
 }
 
@@ -529,6 +733,10 @@ Expr* Parser::objc_assignment(Expr* l, SrcLoc loc) {
     if (l->kind == ExprKind::Var && l->var->name == self && objc_method_ && !objc_method_->consumes_self)
         fatal(loc, "cannot assign to 'self' outside a method in the init family");
     objc_lvalue_own(l);
+    if (l->kind == ExprKind::Member) {
+        if (cxx()) check_read_only(l);
+        else c_check_read_only(l, "assignment");
+    }
     next();
     Expr* value = is(Tok::LBrace) && cxx() ? initializer() : assignment();
     return objc_store(l, value, loc);
@@ -559,7 +767,186 @@ Expr* Parser::objc_address(Expr* e, SrcLoc loc) {
 
 // ---- Statements
 
-// @autoreleasepool, @synchronized, @throw and fast enumeration.
+// Each protected scope has a raw unwind pointer, its cleanup for propagation
+// to the enclosing scope and, at the function boundary, a resume call. Keep
+// this separate from the private C++ exception flag and type IDs.
+Stmt* Parser::objc_region(Expr* cleanup, SrcLoc loc) {
+    Override no_check(no_exc_check_, true);
+    Stmt* s = mk_stmt(StmtKind::ObjCTry, loc);
+    s->expr = var_ref(new_temp(ptr(void_type), loc), loc);
+    s->init = expr_stmt(cleanup, loc);
+    s->init->body = expr_stmt(objc_rt("_Unwind_Resume", void_type, {s->expr}, loc), loc);
+    return s;
+}
+
+void Parser::objc_finish_cleanup(Stmt* block) {
+    if (!objc_prologue_->empty())
+        block->list().insert(block->list().begin(), objc_prologue_->begin(), objc_prologue_->end());
+    if (!objc_cleanup_fn_ || (!objc_needs_cleanup_ && !fn_->strict_noexcept) || fn_->rare.get().objc_unwind) return;
+    Override no_check(no_exc_check_, true);
+    SrcLoc loc = fn_->loc;
+    Stmt* scope = objc_region(nullptr, loc);
+    if (fn_->strict_noexcept) {
+        // A catch-all forces phase two even with no handler in the caller.
+        Expr* begin = objc_rt("objc_begin_catch", ptr(void_type), {scope->expr}, loc);
+        scope->init->body = expr_stmt(comma(begin, objc_rt("objc_terminate", void_type, {}, loc)), loc);
+    }
+    fn_->rare.own().objc_unwind = scope;
+}
+
+Stmt* Parser::objc_try(SrcLoc loc, bool cpp) {
+    if (try_fn_ == fn_) fatal(loc, "mixing C++ try and @try is not supported in a native object");
+    if (!cpp) next();
+    next();
+    auto clause = [&](usize at, StringView name) {
+        if (toks_[at].kind != Tok::At) return false;
+        u32 word = objc_word(at + 1 - pos_);
+        return word != objc_no_word && interner().name(word) == name;
+    };
+    if (!is(Tok::LBrace)) fatal(loc, "expected a block after try");
+    bool finally = false;
+    if (!cpp) {
+        usize end = closer(pos_) + 1;
+        if (!clause(end, "catch") && !clause(end, "finally")) fatal(loc, "@try needs @catch or @finally");
+        while (clause(end, "catch") && toks_[end + 2].kind == Tok::LParen) {
+            usize b = closer(end + 2) + 1;
+            if (toks_[b].kind != Tok::LBrace) break;
+            end = closer(b) + 1;
+        }
+        finally = clause(end, "finally");
+    }
+    Override active(objc_try_fn_, fn_);
+    Stmt* outer = objc_region(exc_cleanup(), loc);
+    Stmt* t = outer;
+    Stmt* leave = nullptr;
+    if (finally) {
+        // The ordinary scope-exit machinery already covers return, break,
+        // continue and goto. Fill its shared body after parsing the handlers.
+        leave = mk_stmt(StmtKind::ObjCFinally, loc);
+        leave->expr = outer->expr;
+        push_scope();
+        Var* marker = new_temp(int_type, loc);
+        objc_exits_[marker] = leave;
+        live_.push_back({marker, depth(), false, true});
+        outer->body = t = objc_region(nullptr, loc);
+    }
+    {
+        Override boundary(exc_boundary_, live_.size());
+        t->body = block();
+    }
+    // Selector numbers are the one-based type table indices in the LSDA.
+    // A catch body is itself a cleanup scope: a throw or rethrow must end
+    // the current catch before reaching the next handler.
+    auto handler = [&](Stmt* parent, AppleEH::Selector selector, Type* ty, u32 name, bool unwind) {
+        Stmt* h = mk_stmt(StmtKind::Block, loc);
+        h->expr = int_lit(selector, int_type, loc);
+        parent->list().push_back(h);
+        Stmt* guard;
+        {
+            Override no_check(no_exc_check_, true);
+            Expr* end = objc_rt(cpp ? "__cxa_end_catch" : "objc_end_catch", void_type, {}, loc);
+            guard = objc_region(comma(end, parent->init->expr), loc);
+        }
+        h->list().push_back(guard);
+        Stmt* b = guard->body = mk_stmt(StmtKind::Block, loc);
+        push_scope();
+        objc_live(new_temp(int_type, loc), cpp ? objc_cxx_catch : objc_catch, depth());
+        // Exclude the end-catch marker from per-call cleanup. The guard
+        // handles it once, including calls inside an exceptional @finally.
+        Override boundary(exc_boundary_, live_.size());
+        Expr* obj = cpp ? objc_rt("__cxa_begin_catch", ptr(void_type), {parent->expr}, loc)
+                        : objc_rt("objc_begin_catch", ty ? ty : objc_id(), {parent->expr}, loc);
+        if (cpp && name) {
+            // __cxa_begin_catch already adjusts to the requested base.
+            Var* v = add_local(name, ty, loc);
+            v->cv |= Var::obj_const;
+            Stmt* decl = decl_stmt(v, loc);
+            decl->expr = bin(ExprKind::Assign, ty, var_node(v, ty, loc), cast(obj, ptr(ty->base), true));
+            b->list().push_back(decl);
+        } else if (name) {
+            Var* v = add_local(name, ty, loc);
+            if (lex_options.objc_arc) obj = objc_retained(obj, loc);
+            b->list().push_back(expr_stmt(assign(var_ref(v, loc), obj), loc));
+            if (lex_options.objc_arc) objc_live(v, ObjCStrong, depth());
+        } else b->list().push_back(expr_stmt(obj, loc));
+        if (unwind) {
+            b->list().push_back(leave->body);
+            b->list().push_back(expr_stmt(objc_rt("objc_exception_rethrow", void_type, {}, loc), loc));
+        } else {
+            Override caught(objc_catch_fn_, cpp ? nullptr : fn_);
+            b->list().push_back(cpp ? body_block() : block());
+        }
+        emit_destroys(depth() - 1, true, b->list());
+        pop_scope();
+    };
+    AppleEH::Selector last = AppleEH::Cleanup;
+    if (cpp && !is_ident(S_catch)) fatal(loc, "try needs a catch handler");
+    while (cpp ? is_ident(S_catch) : clause(pos_, "catch")) {
+        if (!cpp) next();
+        next();
+        expect(Tok::LParen);
+        AppleEH::Selector selector = AppleEH::Any;
+        Type* ty = nullptr;
+        u32 name = 0;
+        if (!accept(Tok::Ellipsis)) {
+            DeclSpec ds = decl_spec();
+            ty = declarator(ds, &name, nullptr);
+            if (cpp) {
+                if (ty->kind != TypeKind::Ref || ty->rref || !(ds.is_const || (ty->pcv & Type::cv_const))
+                    || ((ty->pcv | ty->base->cv) & Type::cv_volatile)
+                    || Types::unqual(ty->base) != sdk_class("exception"))
+                    fatal(loc, "native C++ catch supports const std::exception& or ...");
+                selector = AppleEH::StdException;
+            } else {
+                const ObjCType* o = objc_pointer(ty);
+                if (!o || ty->kind != TypeKind::Ptr || !o->protocols.empty()
+                    || (o->kind != ObjCType::Id && !(o->kind == ObjCType::Object && interner().name(o->cls->name) == "NSException")))
+                    fatal(loc, "@catch supports NSException *, id or ... in a native object");
+                if (o->own && o->own != ObjCStrong) fatal(loc, "unsupported ownership qualifier on @catch parameter");
+                selector = o->kind == ObjCType::Id ? AppleEH::Id : AppleEH::NSException;
+            }
+        }
+        expect(Tok::RParen);
+        if (selector <= last) fatal(loc, "duplicate or unreachable {} handler", cpp ? "catch" : "@catch");
+        last = selector;
+        handler(t, selector, ty, name, false);
+    }
+    if (!finally) return t;
+    live_.pop_back();
+    pop_scope();
+    if (!clause(pos_, "finally")) fatal(loc, "expected @finally");
+    next(), next();
+    {
+        Override boundary(exc_boundary_, live_.size());
+        // On the exceptional path the runtime has a different active catch.
+        // Only a catch nested in the finally can safely use a bare rethrow.
+        Override caught(objc_catch_fn_, nullptr);
+        leave->body = block();
+    }
+    // The block can appear on multiple exits. Do not duplicate labels or
+    // let a transfer out of a finally leave a pending catch on the stack.
+    auto validate = [&](auto& self, Stmt* s, bool brk, bool cont) -> void {
+        if (!s) return;
+        StmtKind k = s->kind;
+        if (k == StmtKind::Return || k == StmtKind::Goto || k == StmtKind::Label
+            || (k == StmtKind::Break && brk) || (k == StmtKind::Continue && cont))
+            fatal(s->loc, "unsupported control transfer in @finally");
+        if (k == StmtKind::For || k == StmtKind::While || k == StmtKind::DoWhile) brk = cont = false;
+        if (k == StmtKind::Switch) brk = false;
+        self(self, s->body, brk, cont);
+        self(self, s->else_stmt(), brk, cont);
+        for (Stmt* item : s->clist()) self(self, item, brk, cont);
+    };
+    validate(validate, leave->body, true, true);
+    handler(outer, AppleEH::Any, nullptr, 0, true);
+    if (outer->init->expr->kind != ExprKind::Int) {
+        Stmt* normal = objc_region(outer->init->expr, loc);
+        normal->body = leave->body;
+        leave->body = normal;
+    }
+    return block_of({outer, leave->body}, loc);
+}
+
 Stmt* Parser::objc_statement(SrcLoc loc) {
     if (is(Tok::KwFor)) return objc_for_in(loc);
     u32 word = objc_word(1);
@@ -584,21 +971,40 @@ Stmt* Parser::objc_statement(SrcLoc loc) {
         } else set = assign(var_ref(v, loc), objc_rt("objc_autoreleasePoolPush", ptr(void_type), {}, loc));
         b->list().push_back(expr_stmt(set, loc));
         objc_live(v, lock ? objc_lock : objc_pool, depth());
-        b->list().push_back(block());
+        if (lock && objc_try_fn_ != fn_) {
+            // Register only after sync_enter. The per-call cleanup captures
+            // the lock and releases it before propagating to the caller.
+            Override active(objc_try_fn_, fn_);
+            Stmt* scope = objc_region(nullptr, loc);
+            scope->body = block();
+            b->list().push_back(scope);
+        } else b->list().push_back(block());
         emit_destroys(depth() - 1, true, b->list());
         pop_scope();
         return b;
     }
     if (w == "throw") {
+        if (try_fn_ == fn_) fatal(loc, "mixing C++ try and @throw is not supported in a native object");
         next(), next();
-        if (is(Tok::Semi)) fatal(loc, "'@throw;' needs @catch, which is not supported yet");
+        if (accept(Tok::Semi)) {
+            if (objc_catch_fn_ != fn_) fatal(loc, "'@throw;' needs an enclosing @catch");
+            return expr_stmt(objc_rt("objc_exception_rethrow", void_type, {}, loc), loc);
+        }
+        bool standalone = objc_try_fn_ != fn_;
+        Override active(objc_try_fn_, fn_);
+        usize mark = temps_.size();
         Expr* e = rvalue(decay(expression()));
         expect(Tok::Semi);
         if (!objc_pointer(e->ty)) fatal(loc, "@throw needs an object, not '{}'", Types::display(e->ty));
         if (lex_options.objc_arc) e = objc_autoreleased(e, loc);
-        return expr_stmt(objc_rt("objc_exception_throw", void_type, {e}, loc), loc);
+        Stmt* raise = expr_stmt(with_temps(mark, objc_rt("objc_exception_throw", void_type, {e}, loc)), loc);
+        if (!standalone) return raise;
+        Stmt* scope = objc_region(nullptr, loc);
+        scope->body = raise;
+        return scope;
     }
-    if (w == "try") fatal(loc, "'@try' is not supported yet: a native object has no unwind tables");
+    if (w == "try") return objc_try(loc);
+    if (w == "catch" || w == "finally") fatal(loc, "unexpected @{} without @try", w);
     return nullptr;
 }
 

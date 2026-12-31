@@ -1238,10 +1238,14 @@ Expr* Parser::flush_temps_slow(usize mark) {
     for (usize k = first; k < exc_calls_.size(); ++k) {
         ExcCall r = exc_calls_[k];
         if (r.fn == fn_) {
-            if (r.temps > mark || r.inner) {
+            if (r.temps > mark || r.inner || (!objc_temp_flags_.empty() && temps_.size() > mark)) {
                 Override no_check(no_exc_check_, true);
                 Expr* d = r.inner;
-                usize end = min(r.temps, temps_.size()), split = std::clamp(r.outer, mark, end);
+                usize end = std::clamp(r.temps, mark, temps_.size()), split = std::clamp(r.outer, mark, end);
+                // A later-parsed ARC operand may already have run.
+                if (!objc_temp_flags_.empty())
+                    for (usize i = temps_.size(); i-- > end;)
+                        if (objc_temp_flags_.contains(temps_[i])) d = comma(d, exc_temp(i));
                 for (usize i = end; i-- > split;) d = comma(d, exc_temp(i));
                 Expr* after = nullptr;
                 for (usize i = split; i-- > mark;) after = comma(after, exc_temp(i));
@@ -1259,7 +1263,10 @@ Expr* Parser::flush_temps_slow(usize mark) {
                             d, destroy_any(index(var_ref(x.arr, x.arr->loc), int_lit(x.k, long_type), x.arr->loc))
                         );
                 }
-                if (d) r.call->b = comma(d, r.call->b);
+                if (d) {
+                    if (!r.call->b && objc_cleanup_fn_ == fn_) objc_needs_cleanup_ = true;
+                    r.call->b = r.call->b ? comma(d, r.call->b) : d;
+                }
                 if (after && r.slot) *r.slot = *after;
             }
             exc_calls_[k].fn = nullptr;
@@ -1282,15 +1289,16 @@ Expr* Parser::flush_inner_temps(usize mark) {
     exc_calls_.resize(n_calls);
     for (usize k = fn_exc_from(exc_calls_.size()); k < exc_calls_.size(); ++k) {
         ExcCall& r = exc_calls_[k];
-        if (r.fn != fn_ || r.temps <= mark) continue;
+        if (r.fn != fn_ || (r.temps <= mark && objc_temp_flags_.empty())) continue;
         Expr* d = nullptr;
         Override no_check(no_exc_check_, true);
-        for (usize i = min(r.temps, temps_.size()); i-- > mark;) {
+        for (usize i = temps_.size(); i-- > mark;) {
+            if (i >= r.temps && !objc_temp_flags_.contains(temps_[i])) continue;
             Override owns(temps_[i]->no_dtor, exc_no_dtor(temps_[i], fn_));
             d = comma(d, temp_destroy(temps_[i]));
         }
         r.inner = comma(r.inner, d);
-        r.temps = mark;
+        r.temps = min(r.temps, mark);
     }
     temps_.resize(mark);
     return seq;
@@ -1443,6 +1451,8 @@ Expr* Parser::vla_elems_call(Var* v, bool destroy, SrcLoc loc) {
 }
 
 Stmt* Parser::destroy_live(const LiveObj& o) {
+    if (o.cleanup && !objc_exits_.empty())
+        if (auto it = objc_exits_.find(o.v); it != objc_exits_.end()) return it->second;
     if (o.cleanup && !objc_cleanups_.empty()) [[unlikely]]
         if (Expr* e = objc_destroy(o.v)) return expr_stmt(e, o.v->loc);
     if (!o.cleanup && o.v->dtor_flag() && o.v->is_temp) {
@@ -2558,7 +2568,9 @@ void Parser::finish_local(const LocalDeclarator& ld) {
         check_ref_init(ty, init, rcv == Type::cv_const, dloc);
         Expr* target = init;
         Expr* p;
-        if (ty->base->kind == TypeKind::Func) {
+        if (objc_ready_ && (p = objc_bind_slot(ty, init, true))) {
+            target = comma_last(init);
+        } else if (ty->base->kind == TypeKind::Func) {
             if (init->kind == ExprKind::InitList && init->args().size() == 1) init = init->args()[0];
             p = addr_of(bind_fn_ref(init, ty));
             target = init;
@@ -3376,6 +3388,7 @@ Stmt* Parser::stmt_expr_tail(Stmt* s, usize mark, Var** keep) {
         objc_cleanups_[t] = ObjCStrong, *keep = t;
     }
     s->expr = assign(var_ref(t, loc), e);
+    if (objc_ready_ && objc_cleanups_.contains(t)) s->expr = objc_arm_temp(t, s->expr);
     stmt_expr_value_ = var_ref(t, loc);
     return s;
 }
@@ -3603,7 +3616,7 @@ Stmt* Parser::finish_return(Expr* e, const ReturnSyntax& syntax) {
                     for (u32 off = 0; off < 24; off += 8)
                         val = comma(val, assign(member(e, off, long_type), int_lit(0, long_type)));
                 } else {
-                    val = copy_owning(slot, e, loc, true);
+                    val = objc_ready_ && objc_record(rt) ? objc_record_copy(slot, e, true, loc) : copy_owning(slot, e, loc, true);
                 }
                 value_stmt = expr_stmt(un(ExprKind::Cast, void_type, val), loc);
             }
@@ -4359,6 +4372,9 @@ Stmt* Parser::statement_inner() {
             return cxx() ? not_constant(s, loc) : s;
         }
     }
+    if (stmt_word && lex_options.objc && parse_setup.apple_itanium && parse_setup.sdk_library
+        && !in_runtime() && is_ident(S_try) && peek(1).kind == Tok::LBrace)
+        return objc_try(loc, true);
     if (stmt_word && exc_active_ && (has_exc_ || !in_runtime()) && is_ident(S_try) && peek(1).kind == Tok::LBrace) {
         next();
         return try_stmt(loc);

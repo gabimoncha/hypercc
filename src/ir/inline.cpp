@@ -313,6 +313,7 @@ static bool inlining_callee(const Function* g) {
     return may_copy_body(*g) && (!never_returns(g) || g->always_inline);
 }
 static bool inlining_edge(const Inst* call, const Function* caller = nullptr) {
+    if (call->objc_actions) return false;
     const Function* g = call->callee;
     if (call->ops.size() < g->params.size() || call->musttail) return false;
     if (caller && !g->fnptr_table.empty() && !call->ops[g->dispatch_arg]->is_const()) return false;

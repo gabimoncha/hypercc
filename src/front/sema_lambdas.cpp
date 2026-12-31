@@ -503,6 +503,7 @@ Expr* Parser::lambda_expr(SrcLoc loc) {
 
 Expr* Parser::capture_init(Expr* m, Expr* src, bool by_ref, SrcLoc loc) {
     if (by_ref) return assign(m, addr_of(src));
+    if (objc_ready_ && objc_strong_field(m->ty)) return objc_copy_field(m, src, true, false, loc);
     if (m->ty->is_class()) {
         Expr* el = elide_into(m, src);
         return el ? el : copy_into(m, src, loc, true);
@@ -512,12 +513,14 @@ Expr* Parser::capture_init(Expr* m, Expr* src, bool by_ref, SrcLoc loc) {
 }
 
 const Field& Parser::closure_field(LambdaCtx* L, u32 name, Type* ft, bool is_const, bool vol) {
-    if (objc_ready_ && !L->block && name && objc_retainable(ft)) [[unlikely]]
+    bool strong = objc_ready_ && !L->block && objc_strong_field(ft);
+    if (objc_ready_ && !L->block && !strong && objc_retainable(ft->elem())) [[unlikely]]
         fatal(peek().loc(), "capturing the object '{}' by value is not supported with -fobjc-arc yet", String(interner().name(name)));
     StructDef* sd = L->cls->sd;
     complete_lazy(ft);
     L->off = (L->off + ft->align - 1) & ~(ft->align - 1);
     sd->fields.push_back({name, ft, L->off, nullptr});
+    sd->fields.back().arc_strong = strong;
     mark_member_name(name);
     sd->fields.back().is_const = is_const;
     sd->fields.back().is_volatile = vol;

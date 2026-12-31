@@ -48,7 +48,38 @@
     };
     UnorderedMap<const Expr*, ObjCRef> objc_refs_;
     UnorderedMap<const Expr*, Pair<Expr*, Var*>> objc_owned_;
-    enum : u8 { objc_pool = 64, objc_lock, objc_literal, objc_shared };
+    enum : u8 { objc_pool = 64, objc_lock, objc_literal, objc_shared, objc_catch, objc_record_cleanup, objc_compound, objc_cxx_catch };
+    Vec<Stmt*>* objc_prologue_ = nullptr;
+    UnorderedMap<const Var*, Var*> objc_temp_flags_;
+    Expr* objc_arm_temp(Var* v, Expr* init);
+    bool objc_exchange_target(const Func* f);
+    Expr* objc_exchange(Expr* place, Expr* value, SrcLoc loc);
+    bool objc_forwarding_ = false;
+    Func *objc_try_fn_ = nullptr, *objc_catch_fn_ = nullptr;
+    Func* objc_cleanup_fn_ = nullptr;
+    bool objc_needs_cleanup_ = false;
+    bool objc_native_cleanup() const {
+        return fn_ && (objc_try_fn_ == fn_ || objc_cleanup_fn_ == fn_);
+    }
+    // Constructor initializers precede function_block. Array helpers have
+    // their own frame and can be generated during another function's parse.
+    struct ObjCCleanupScope {
+        Vec<Stmt*> pre;
+        Override<Vec<Stmt*>*> prologue;
+        Override<Func*> function;
+        Override<bool> needed;
+        ObjCCleanupScope(Parser& p, bool enabled)
+            : prologue(p.objc_prologue_, &pre),
+              function(p.objc_cleanup_fn_, enabled && lex_options.objc && p.cxx() ? p.fn_ : nullptr),
+              needed(p.objc_needs_cleanup_, false) {}
+    };
+    void objc_finish_cleanup(Stmt* block);
+    bool objc_protected_temps() const {
+        return lex_options.objc_arc && objc_native_cleanup() && objc_prologue_;
+    }
+    UnorderedMap<const Var*, Stmt*> objc_exits_;
+    Stmt* objc_region(Expr* cleanup, SrcLoc loc);
+    Stmt* objc_try(SrcLoc loc, bool cpp = false);
     // The fields that a block on the stack releases.
     UnorderedMap<const Var*, Vec<Pair<u32, u8>>> objc_block_fields_;
     enum : u8 { HeldPlain, HeldStrong, HeldWeak, HeldObject, HeldBlock, HeldByref, HeldClass };
@@ -84,6 +115,14 @@
     UnorderedMap<String, Func*> native_imports_;
     UnorderedMap<const Func*, Func*> native_entries_;
     UnorderedSet<const Func*> objc_internal_, objc_raw_entries_, objc_weak_cxx_;
+    UnorderedSet<const Func*> objc_block_imports_;
+    Expr* objc_block_import(Func* f, Expr* block, const Type* sig, SrcLoc loc);
+    // A reference to a class with private, host-only storage must stay opaque.
+    UnorderedSet<const StructDef*> objc_layout_uses_;
+    void objc_note_layout(const Type* t) {
+        t = t->elem();
+        if (t->is_struct() && t->sd && t->sd->user_class) objc_layout_uses_.insert(t->sd);
+    }
     Vec<Pair<Var*, bool>> objc_external_vars_;
     struct ObjCParams;
     struct NativeCall {
@@ -159,6 +198,14 @@
     Type* objc_qualified(Type* t, u8 own);
     Type* objc_applied(Type* t);
     bool objc_retainable(const Type* t);
+    bool objc_strong_field(Type* t);
+    bool objc_same_slot(Type* a, Type* b);
+    Expr* objc_bind_slot(Type* rt, Expr* init, bool local = false);
+    bool objc_record(const Type* t);
+    Expr* objc_record_copy(Expr* dst, Expr* src, bool init, SrcLoc loc);
+    Expr* objc_record_drop(Expr* object, SrcLoc loc);
+    Expr* objc_record_temp(Var* v, Expr* init);
+    Expr* objc_copy_field(Expr* dst, Expr* src, bool construct, bool move, SrcLoc loc);
     void objc_unify(Expr*& a, Expr*& b, usize* split = nullptr);
     Type* objc_param_type(Type* t);
     u8 objc_lvalue_own(const Expr* l);
@@ -178,7 +225,7 @@
     Expr* objc_returned(Expr* e, Type* to, bool& later, SrcLoc loc);
     Expr* objc_claim(Expr* e, SrcLoc loc);
     void objc_check_template(const TemplateDef* td, const Vec<TArg>& args);
-    void objc_check_fields(const Type* t, SrcLoc loc);
+    void objc_check_fields(const Type* t, SrcLoc loc, bool allow_record = true);
     Expr* objc_bridge(Expr* e, Type* to, u8 how, SrcLoc loc);
     void objc_writeback(const ThinVec<Type*>& params, usize hidden, Vec<Expr*>& args, Expr*& pre, Expr*& post, SrcLoc loc);
     Expr* objc_sequence(Expr* pre, Expr* value, Expr* post, SrcLoc loc);

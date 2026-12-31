@@ -148,3 +148,17 @@ int kevent(int kq, const struct kevent* in, int n, struct kevent* out, int room,
   return __ftl_mac_kevent(kq, in, n, out, room, wait);
 }
 #endif
+
+//@section-c simd/vector_types.h
+// The SDK guards these declarations behind Clang's ext_vector_type and
+// overloadable attributes. Three-float columns have a 16-byte stride.
+typedef struct __ftl_simd_float3 { _Alignas(16) float __ftl_v[3]; } simd_float3;
+typedef simd_float3 vector_float3;
+//@section-c simd/types.h
+typedef struct { simd_float3 columns[2]; } simd_float2x3;
+typedef struct { simd_float3 columns[3]; } simd_float3x3;
+typedef struct { simd_float3 columns[4]; } simd_float4x3;
+//@section-c simd/matrix_types.h
+typedef simd_float2x3 matrix_float2x3;
+typedef simd_float3x3 matrix_float3x3;
+typedef simd_float4x3 matrix_float4x3;

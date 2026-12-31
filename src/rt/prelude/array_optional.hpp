@@ -998,9 +998,10 @@ struct __ftl_ignore_t {
 inline constexpr __ftl_ignore_t ignore{};
 template <class... Ts> constexpr tuple<Ts&...> tie(Ts&... __x) noexcept { return tuple<Ts&...>(__x...); }
 
-//@section tuple functional memory memory_resource scoped_allocator map unordered_map ranges mutex thread future
+// The subrange specialization is also visible through algorithm and numeric.
 template <class... Ts> struct __ftl_tc_list {};
 template <class T> struct __ftl_tc_el;
+//@section tuple functional memory memory_resource scoped_allocator map unordered_map ranges mutex thread future
 template <class... Ts> struct __ftl_tc_el<tuple<Ts...>> { using type = __ftl_tc_list<Ts...>; };
 template <class X, class Y> struct __ftl_tc_el<pair<X, Y>> { using type = __ftl_tc_list<X, Y>; };
 template <class T> class complex;

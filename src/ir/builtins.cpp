@@ -21,7 +21,7 @@ static bool on_cycle(Block* b);
 static bool combine_sincos_f64(Function& f, Block* b, Function* both, Replacer& rep) {
     Vec<Inst*> sins, coss;
     for (Inst* i : b->insts)
-        if (i->op == Op::Call && i->callee && i->callee->is_runtime && !i->callee->user_body && i->ops.size() == 1
+        if (i->op == Op::Call && !i->objc_actions && i->callee && i->callee->is_runtime && !i->callee->user_body && i->ops.size() == 1
             && i->ty == Ty::F64) {
             if (i->callee->name == "sin") sins.push_back(i);
             else if (i->callee->name == "cos") coss.push_back(i);
@@ -65,7 +65,7 @@ bool combine_sincos(Function& f, Function* const* both) {
         if (!both[0]) continue;
         Vec<Inst*> sins, coss;
         for (Inst* i : b->insts)
-            if (i->op == Op::Call && i->callee && i->callee->is_runtime && !i->callee->user_body
+            if (i->op == Op::Call && !i->objc_actions && i->callee && i->callee->is_runtime && !i->callee->user_body
                 && i->ops.size() == 1) {
                 if (i->callee->name == "sinf") sins.push_back(i);
                 else if (i->callee->name == "cosf") coss.push_back(i);
@@ -593,7 +593,7 @@ bool lower_mem_builtins(Function& f) {
     Replacer rep(f);
     for (Block* b : f.blocks)
         for (usize k = 0; k < b->insts.size(); ++k)
-            if (Inst* i = b->insts[k]; i->op == Op::Call && i->callee && i->callee->is_runtime)
+            if (Inst* i = b->insts[k]; i->op == Op::Call && !i->objc_actions && i->callee && i->callee->is_runtime)
                 any |= fold_pow(f, b, k, i, rep) || lower_mem_call(f, b, k, i, rep, false);
     if (any) rep.apply(f);
     return any;
@@ -613,7 +613,8 @@ bool lower_builtin_calls(const Module& m, Function& f) {
                 if (k >= n) break;
             }
             Inst* i = b->insts[k];
-            if (!i->callee || !i->callee->is_runtime) continue;
+            // Protected calls and their exception reads form a pair.
+            if (i->objc_actions || !i->callee || !i->callee->is_runtime) continue;
             const String& n = i->callee->name;
             if (i->ops.size() == 3 && n == "memcmp") {
                 memcmps.push_back(i);

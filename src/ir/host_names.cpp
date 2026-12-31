@@ -185,8 +185,9 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
             irf->android_abi.variadic = f->sysv_variadic_import;
         }
 #endif
-        auto number = [](const Type* t) {
-            return (t->is_scalar() || (parse_setup.itanium && t->kind == TypeKind::Ref)) && t->size <= 8;
+        auto number = [f](const Type* t) {
+            bool ref = t->kind == TypeKind::Ref && (parse_setup.itanium || (f->objc_cxx_import && !t->copy_in));
+            return (t->is_scalar() || ref) && t->size <= 8;
         };
         bool numbers =
             (f->ty->base->kind == TypeKind::Void || number(f->ty->base)) && std::ranges::all_of(f->ty->params, number);

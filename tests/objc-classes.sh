@@ -40,6 +40,9 @@ simulator() { # A dylib link by Apple's linker resolves every class and selector
 export -f run matches simulator
 {
     for opt in -O0 -O3; do
+        echo "run records.m $opt -fobjc-arc"
+        echo "run arc-unwind.m $opt -fobjc-arc"
+        echo "run fields.mm $opt -fobjc-arc"
         for f in blocks.m blocks-cxx.mm patterns.m patterns-cxx.mm classes.m classes-cxx.mm calls.m libc.m libc-cxx.mm cxx.mm; do echo "run $f $opt"; done
         for f in lifetimes.m lifetimes-cxx.mm blocks.m blocks-cxx.mm patterns.m patterns-cxx.mm arc.m arc-cxx.mm cxx.mm statics.mm; do echo "run $f $opt -fobjc-arc"; done
     done

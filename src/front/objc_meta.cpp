@@ -78,7 +78,12 @@ void Parser::objc_encode_type(String& s, Type* t, u8 names, bool expand, int lev
             if (!u->sd || is_gnu_vector(u)) return void(s += '?');
             StringView n = interner().name(u->sd->name);
             bool unnamed = n.empty() || !(std::isalpha(u8(n[0])) || n[0] == '_') || n.starts_with("__anon") || n.contains('<') || n.contains(' ');
-            s += u->sd->is_union ? '(' : '{', s += unnamed ? StringView("?") : n;
+            s += u->sd->is_union ? '(' : '{';
+            if (parse_setup.apple_itanium && u->sd->tmpl) {
+                String name = display_canonical(u);
+                usize pos = name.rfind("::", name.find('<'));
+                s += pos == String::npos ? name : name.substr(pos + 2);
+            } else s += unnamed ? StringView("?") : n;
             if (expand) {
                 s += '=';
                 if (u->sd->complete) {

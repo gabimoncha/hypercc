@@ -254,7 +254,10 @@ struct Adapter {
         raw->undefined = true;
         raw->native = abi;
         abi->indirect = indirect;
-        if (symbol) mod.host_imports[raw] = {"env", *symbol};
+        if (symbol) {
+            mod.host_imports[raw] = {"env", *symbol};
+            raw->weak_import = !prog.weak_imports.empty() && prog.weak_imports.contains(interner().intern(*symbol));
+        }
         Vec<Inst*> ops = gp;
         ops.insert(ops.end(), fp.begin(), fp.end());
         if (image) {
@@ -273,9 +276,10 @@ struct Adapter {
         bool scalar = s.returns && s.result.kind == Passing::Scalar;
         raw->ret_ty = scalar ? value_of(scalar_mem(s.result.type)) : Ty::None;
         for (Inst* o : ops) raw->params.push_back(o->ty);
-        Inst* c = b.make(Op::Call, raw->ret_ty);
+        Inst* c = f->new_inst(Op::Call, raw->ret_ty);
         c->callee = raw;
         for (Inst* o : ops) c->ops.push_back(o);
+        b.put(c);
         if (landing && landing != in[0]) copy(b, in[0], landing, s.result.type->size);
         if (scalar) {
             c = extend(b, c, s.result.type);
@@ -375,9 +379,10 @@ struct Adapter {
                 fatal(loc, "--abi=itanium needs a free integer register and no fixed stack arguments for a variadic definition");
             args.push_back(varargs);
         }
-        Inst* c = b.make(Op::Call, f->ret_ty);
+        Inst* c = w->new_inst(Op::Call, f->ret_ty);
         c->callee = f;
         for (Inst* a : args) c->ops.push_back(a);
+        b.put(c);
         if (returns_this) {
             w->ret_ty = Ty::I64;
             b.make(Op::Ret, Ty::None, {args[0]});
@@ -385,8 +390,9 @@ struct Adapter {
             abi->ret_count = u8(s.result.pieces.size()), abi->ret_mem = s.result.pieces[0].mem;
             Vec<Inst*> loaded;
             for (const AbiPiece& q : s.result.pieces) loaded.push_back(b.load(q.mem, q.mem, b.offset(result, q.offset)));
-            Inst* r = b.make(Op::Ret, Ty::None);
+            Inst* r = w->new_inst(Op::Ret, Ty::None);
             for (Inst* v : loaded) r->ops.push_back(v);
+            b.put(r);
         } else if (s.returns && !s.sret) {
             w->ret_ty = f->ret_ty;
             b.make(Op::Ret, Ty::None, {extend(b, c, s.result.type)});
@@ -411,6 +417,13 @@ void lower_itanium(const Program& prog, Module& mod, const Vec<Func*>& undefined
                    Function* (*irf_of)(const Func*)) {
     Adapter a{prog, mod};
     mod.apple_itanium = true;
+    // The parser moved the program into lowering. Consult the live import
+    // bindings here, including when a trampoline takes a native address.
+    auto symbol_of = [&](Func* f) {
+        if (auto it = prog.host_names.find(f); it != prog.host_names.end() && it->second[1])
+            return String(interner().name(it->second[1] - 1));
+        return prog.native->name(f);
+    };
     auto returns_this = [&](const Func* f) { return target_os_macos && (f->is_ctor || f->method == prog.native->dtor_name); };
     UnorderedMap<const Func*, Function*> entries, raws;
     // The address of a function is that of its platform entry.
@@ -422,7 +435,9 @@ void lower_itanium(const Program& prog, Module& mod, const Vec<Func*>& undefined
         if (!f->body) {
             e = a.fresh("__ftl_native." + irf->name);
             e->undefined = true;
-            mod.host_imports[e] = {"env", prog.native->name(f)};
+            String symbol = symbol_of(f);
+            mod.host_imports[e] = {"env", symbol};
+            e->weak_import = !prog.weak_imports.empty() && prog.weak_imports.contains(interner().intern(symbol));
             return e;
         }
         e = a.entry(irf, f->ty, returns_this(f), "__ftl_entry." + irf->name, f->loc, f->va != nullptr);
@@ -434,16 +449,18 @@ void lower_itanium(const Program& prog, Module& mod, const Vec<Func*>& undefined
         bool pointer = f->dispatcher;
         if (f->va || f->ty->variadic || (pointer && f->fp_id + 1u != f->ty->params.size()))
             fatal(f->loc, "--abi=itanium does not support this variadic call to '{}'", irf->name);
-        String symbol = pointer ? String() : prog.native->name(f);
+        String symbol = pointer ? String() : symbol_of(f);
         a.import(irf, f->ty, pointer ? nullptr : &symbol, f->loc);
         mod.funcs.push_back(irf);
     }
     for (const VariadicCall& v : variadic) {
-        String symbol = prog.native->name(v.fn);
+        String symbol = symbol_of(v.fn);
         a.import(v.adapter, v.fn->ty, &symbol, v.fn->loc, v.slots);
         mod.funcs.push_back(v.adapter);
     }
     for (const auto& x : prog.native->exports) mod.host_exports.push_back({entry(x.fn), x.symbol});
+    for (const auto& [fn, in, at] : prog.native_pointers)
+        mod.globals[in->id].relocs.push_back({at, -1, -1, 0, entry(fn)});
     if (prog.native->initializer) mod.initializer = entry(prog.native->initializer);
     UnorderedMap<i32, Function*> code;
     for (auto [f, slot] : prog.weak_addrs) {

@@ -36,9 +36,10 @@ for opt in -O0 -O3; do
         FTLC_VERIFY_IR=1 "$hc" --cache=off -j2 "$opt" --emit-macho=arm64-macos \
             -isysroot "$sdk" "$unit.mm" -o "$unit.o"
     done
-    # Catch a recursive branch to the exported entry before executing it.
+    # Only a branch to _scale would recurse. The ABI wrapper must be
+    # free to branch to its local l_scale implementation.
     xcrun otool -rv pair.o > relocs
-    if grep -E 'BR26.*_scale$' relocs; then exit 1; fi
+    if grep -E 'BR26.*[[:space:]]_scale$' relocs; then exit 1; fi
     xcrun --sdk macosx clang "$opt" host.c view.o pair.o -o host
     ./host
 done

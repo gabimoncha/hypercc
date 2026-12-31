@@ -18,6 +18,7 @@ u8 Parser::objc_held(Type* t, SrcLoc loc) {
         return o->kind == ObjCType::Class ? HeldPlain : o->kind == ObjCType::Block ? HeldBlock : HeldObject;
     }
     objc_check_fields(t, loc);
+    if (objc_record(t)) return HeldClass;
     if (!cxx() || t->is_scalar() || t->kind == TypeKind::Array) return HeldPlain;
     return trivially_copyable(t) && !elem_needs_dtor(t) ? HeldPlain : HeldClass;
 }
@@ -47,7 +48,9 @@ Expr* Parser::objc_hold(Expr* to, Expr* from, u8 held, bool move, SrcLoc loc) {
         case HeldObject: return move ? assign(to, from) : objc_block_assign(to, from, block_field_object, loc);
         case HeldBlock: return move ? assign(to, from) : objc_block_assign(to, from, block_field_block, loc);
         case HeldByref: return objc_block_assign(to, from, block_field_byref, loc);
-        case HeldClass: return cast(capture_init(to, from, false, loc), void_type);
+        case HeldClass:
+            if (objc_record(to->ty)) return objc_record_copy(to, from, true, loc);
+            return cast(capture_init(to, from, false, loc), void_type);
         default: return assign(to, from);
     }
 }
@@ -59,7 +62,7 @@ Expr* Parser::objc_drop(Expr* e, u8 held, SrcLoc loc) {
         case HeldObject: return objc_block_dispose(e, block_field_object, loc);
         case HeldBlock: return objc_block_dispose(e, block_field_block, loc);
         case HeldByref: return objc_block_dispose(e, block_field_byref, loc);
-        case HeldClass: return destroy_any(e);
+        case HeldClass: return objc_record(e->ty) ? objc_record_drop(e, loc) : destroy_any(e);
         default: return nullptr;
     }
 }
@@ -229,6 +232,7 @@ Expr* Parser::objc_block_literal(SrcLoc loc) {
     if (destroys) {
         objc_block_fields_[tmp] = held;
         objc_cleanups_[tmp] = objc_literal;
+        init = objc_arm_temp(tmp, init);
         temps_.push_back(tmp);
     }
     return comma(init, cast(addr_of(var_ref(tmp, loc)), block, true));
@@ -270,6 +274,7 @@ Var* Parser::objc_byref_declare(u32 name, Type* ty, Stmt* group, SrcLoc loc) {
     complete_lazy(ty);
     Var* v = add_local(name, ty, loc);
     ObjCShared b;
+    if (objc_record(ty)) fatal(loc, "a '__block' struct with strong fields is not supported yet");
     b.held = objc_held(ty, loc);
     LambdaCtx* L = arena().make<LambdaCtx>();
     L->block = true;

@@ -199,7 +199,9 @@ struct alignas(64) Inst {
     bool call_copy : 1 = false;
     bool musttail : 1 = false;
     bool spare : 1 = false;
-    bool fresh = false;
+    bool fresh : 1 = false;
+    // Darwin LSDA action bits. A nonzero value makes this a protected call.
+    u8 objc_actions : 5 = 0;
     bool lifetime = false;
     u8 tbaa = 0;
     bool boolean = false;

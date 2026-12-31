@@ -1017,6 +1017,8 @@ Expr* Parser::objc_send(Expr* recv, const ObjCType& what, Type* self, bool cls, 
         }
     }
     objc_writeback(sig->params, 0, all, pre, post, loc);
+    for (Type* p : sig->params)
+        if (objc_record(objc_value_type(p))) fatal(loc, "a struct with strong fields as a message argument is not supported yet");
     Expr* r = native_call(nullptr, super ? "objc_msgSendSuper2" : "objc_msgSend", sig, std::move(all), loc);
     if ((name == "class" && what.kind == ObjCType::Object && what.cls) || (names_class && what.cls))
         objc_class_values_[r] = what.cls ? what.cls->ty : nullptr;
@@ -1341,7 +1343,9 @@ void Parser::native_arg(NativeCall& c, Expr* e, Type* t, bool vararg, SrcLoc loc
     Var* tmp = new_temp(k.kind == NativeClass::Ints ? array(long_type, k.n) : v, loc);
     Expr* dst = deref(cast(addr_of(var_ref(tmp, loc)), ptr(v), true), loc);
     if (e->kind == ExprKind::InitList) e = check_init(v, e);
-    Expr* set = v->is_class() && cxx() ? copy_into(dst, e, loc, true) : assign(dst, e);
+    if (vararg && objc_record(v)) fatal(loc, "a struct with strong fields cannot be a variadic argument");
+    Expr* set = objc_record(v) ? objc_record_copy(dst, e, true, loc)
+        : v->is_class() && cxx() ? copy_into(dst, e, loc, true) : assign(dst, e);
     c.pre = c.pre ? comma(c.pre, set) : set;
     if (k.kind == NativeClass::Memory) return add(ptr(void_type), cast(addr_of(var_ref(tmp, loc)), ptr(void_type), true));
     Type* piece = k.kind == NativeClass::Floats && !vararg ? k.elem : long_type;
@@ -1388,6 +1392,15 @@ Expr* Parser::native_call(Expr* target, StringView import, Type* sig, Vec<Expr*>
         Expr* a = args[i];
         if (i < fixed) {
             Type* p = sig->params[i];
+            // Itanium passes the caller's constructed parameter by address.
+            // convert_arg also schedules its destruction at the full expression.
+            Type* value = objc_value_type(p);
+            if (parse_setup.apple_itanium && value->is_class() && value->sd && value->sd->complete
+                && !value->is_owning() && passed_by_address(value)) {
+                if (p == value) p = objc_by_value(value);
+                native_arg(c, convert_arg(a, p), ptr(void_type), false, loc);
+                continue;
+            }
             if (p->kind != TypeKind::Ref) {
                 if (a->kind == ExprKind::InitList) a = check_init(p, a);
                 if (p->is_ptr()) check_qual_drop(a, p);
@@ -1430,7 +1443,7 @@ Expr* Parser::native_call(Expr* target, StringView import, Type* sig, Vec<Expr*>
     Var* buf = nullptr;
     if (aggregate) {
         th.buffer = place();
-        buf = new_temp(r.kind == NativeClass::Ints ? array(long_type, r.n) : rt, loc);
+        buf = new_temp(r.kind == NativeClass::Ints && !objc_record(rt) ? array(long_type, r.n) : rt, loc);
         // A message to nil leaves an indirect result untouched. It must read as zero.
         Expr* clear = nullptr;
         for (u32 off = 0; off < buf->ty->size;) {
@@ -1453,6 +1466,7 @@ Expr* Parser::native_call(Expr* target, StringView import, Type* sig, Vec<Expr*>
         return e;
     }
     Expr* value = deref(cast(addr_of(var_ref(buf, loc)), ptr(rt), true), loc);
+    if (objc_record(rt)) e = objc_record_temp(buf, e);
     return comma(e, value);
 }
 
@@ -1577,6 +1591,7 @@ Func* Parser::native_entry(Func* f) {
     entry->is_noexcept = entry->strict_noexcept = true;
     {
         InFunc in(*this, entry);
+        Override forward(objc_forwarding_, true);
         Override outer_class(cur_class_, nullptr);
         Override no_slot(ret_slot_, nullptr);
         auto param = [&](usize k) {
@@ -1674,18 +1689,82 @@ void Parser::objc_finish() {
     if (objc_impl_) fatal(objc_impl_->loc, "missing '@end'");
     objc_finish_metadata();
     drain_lazy();
+    if (prog_.native) {
+        // The Itanium pass binds functions and adapts method and block entries.
+        // Give the Objective-C writer the same variable linkage as the C++ writer.
+        for (const auto& [g, name, link] : prog_.native->variables) {
+            if (prog_.host_vars.contains(g)) continue;
+            HostVar& h = prog_.host_vars[g];
+            h.symbol = interner().intern(name);
+            h.imported = link == 1;
+            h.exported = !h.imported;
+        }
+        for (Func* f : prog_.funcs)
+            if (!f->body && (f->referenced || f->address_used) && objc_weak_cxx_.contains(f))
+                prog_.weak_imports.insert(interner().intern(native_symbol(f)));
+        for (auto& [g, h] : prog_.host_vars)
+            if (h.imported && prog_.weak_imports.contains(h.symbol)) h.weak = true;
+        return;
+    }
     UnorderedSet<const Func*> exported;
-    // Arithmetic arguments (including enums) share Darwin's register ABI.
-    // C++ result types are absent from ordinary non-template function names.
+    auto number = [](const Type* t) {
+        return t->is_arith() && !t->bitw && !t->mem_of && t->size <= 8 && !(t->is_float() && t->alt);
+    };
+    // Both sides read the record behind a reference. Check even the nested
+    // fields: a trivially copyable library type can still have a private ABI.
+    auto record = [&](auto& self, Type* t) -> bool {
+        const StructDef* sd = t->sd;
+        if (!t->is_struct() || !sd || !sd->complete || !sd->user_class || sd->tmpl || sd->spec_of || sd->polymorphic
+            || !sd->bases.empty() || !sd->unnamed_bits.empty() || is_gnu_vector(t) || !trivially_copyable(t)) return false;
+        for (const Field& field : sd->fields) {
+            Type* e = field.ty->elem();
+            if (field.bit_width || field.no_unique || (!number(e) && !self(self, e))) return false;
+        }
+        return true;
+    };
+    // A host-owned singleton need not share its private representation. Only
+    // the host may construct it or access its state; we pass the address
+    // returned by a static accessor straight back as the implicit this.
+    auto receiver = [&](Type* cls) {
+        if (record(record, cls)) return true;
+        const StructDef* sd = cls->sd;
+        if (!sd->user_class || sd->polymorphic || !sd->bases.empty() || !sd->sm.del(SmCopyCtor) || !sd->sm.del(SmCopyAssign)
+            || !sd->member_templates.empty() || !sd->dtor_hidden || sd->friends_unknown || objc_layout_uses_.contains(sd)) return false;
+        for (const Field& field : sd->fields)
+            if (own_access(sd, {field.name, nullptr, nullptr}) != 2) return false;
+        bool private_ctor = false;
+        for (const Func* m : sd->methods) {
+            if (m->body || (m->referenced && m->defaulted)) return false;
+            if (m->is_ctor) {
+                if (m->access != 2) return false;
+                private_ctor = true;
+            }
+        }
+        return private_ctor;
+    };
+    // Arithmetic arguments (including enums), this and true references
+    // share Darwin's register ABI. Never treat a by-value copy as a reference.
     auto direct_cxx = [&](Func* f) {
-        auto number = [](const Type* t) {
-            return t->is_arith() && !t->bitw && !t->mem_of && t->size <= 8 && !(t->is_float() && t->alt);
-        };
         const Type* ty = f->ty;
-        return native_external(f) && !(f->attrs & FnAttr::Weak) && !(f->ns && unnamed_namespace(f->ns))
-            && (!f->cls || f->is_static) && !f->hidden && !ty->variadic && ty->params.size() <= 8
-            && (ty->base->kind == TypeKind::Void || number(ty->base) || objc_pointer(ty->base))
-            && std::ranges::all_of(ty->params, number);
+        bool method = f->cls && !f->is_static;
+        if (!native_external(f) || (f->attrs & FnAttr::Weak) || (f->ns && unnamed_namespace(f->ns))
+            || f->hidden != usize(method) || ty->variadic || ty->params.size() > 8) return false;
+        if (method && (!f->const_method || f->is_virtual || f->vol_method || f->ref_qual || !receiver(f->cls))) return false;
+        Type* r = ty->base;
+        if (r->kind == TypeKind::Ref) {
+            if (!f->cls || !f->is_static || r->copy_in || r->rref || r->base != f->cls || !receiver(f->cls)) return false;
+        } else if (r->kind != TypeKind::Void && !number(r) && !objc_pointer(r)) return false;
+        for (usize i = f->hidden; i < ty->params.size(); ++i) {
+            Type* p = ty->params[i];
+            if (number(p)) continue;
+            if (p->is_ptr()) {
+                const ObjCType* o = objc_pointer(p);
+                if (o && o->kind == ObjCType::Object && o->cls && o->args.empty() && o->protocols.empty() && !o->own) continue;
+            }
+            if (f->body || p->kind != TypeKind::Ref || p->rref || p->copy_in || p->pcv != Type::cv_const
+                || !record(record, p->base)) return false;
+        }
+        return true;
     };
     for (usize i = 0; i < prog_.funcs.size(); ++i) {
         Func* f = prog_.funcs[i];
@@ -1719,6 +1798,14 @@ void Parser::objc_finish() {
     }
     for (auto& p : prog_.native_pointers) p.fn = native_entry(p.fn);
     drain_lazy();
+    // A later definition or explicit binding would make the adapter point
+    // at a different ABI or entry point than the declaration used above.
+    for (const Func* f : objc_block_imports_) {
+        u32 plain = plain_name(f->name);
+        if (f->body || f->link || f->lazy || f->address_used || (f->attrs & FnAttr::Weak) || objc_weak_cxx_.contains(f)
+            || prog_.host_names.contains(f) || any_of(lx_.asm_labels, [&](const auto& a) { return a.first >> 32 == plain; }))
+            fatal(f->loc, "a block requires an ordinary external C++ function without a definition in this file");
+    }
     for (Func* f : prog_.funcs) {
         if (f->runtime || f->body || f->link || prog_.native_thunks.contains(f)) continue;
         if (!f->referenced && !f->address_used) continue;
@@ -1727,6 +1814,7 @@ void Parser::objc_finish() {
             if (!direct_cxx(f)) continue;
             u32 symbol = interner().intern(native_symbol(f));
             if (objc_weak_cxx_.contains(f)) prog_.weak_imports.insert(symbol);
+            f->objc_cxx_import = true;
             prog_.host_names[f][1] = symbol + 1;
         } else if (!f->cls) prog_.host_names[f][1] = objc_symbol(f) + 1;
     }

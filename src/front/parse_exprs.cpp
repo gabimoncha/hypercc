@@ -319,6 +319,7 @@ Expr* Parser::assignment() {
 }
 
 Expr* Parser::assign_expr(Expr* l, Expr* r, SrcLoc loc) {
+    if (objc_ready_ && objc_record(l->ty) && l->is_lvalue()) return objc_record_copy(l, r, false, loc);
     if (sfinae_ && fp_down(unref(r->ty), unref(l->ty))) return sfinae_fails(), l;
     if (cxx() && l->ty->is_string()) r = string_operand(l, r, loc, "operator=");
     if (l->ty->is_struct() && cxx() && !obj_const(l)
@@ -2007,6 +2008,7 @@ Expr* Parser::finish_sizeof(Type* t, SrcLoc loc) {
     }
     if (cxx() && t->kind == TypeKind::Ref) t = t->base;
     complete_lazy(t);
+    if (objc_ready_ && cxx()) objc_note_layout(t);
     if (has_vla(t)) return size_expr(t);
     bool void_fails = t->kind == TypeKind::Void
         && !(fn_ && (fn_->inst_of || (fn_->cls && fn_->cls->sd && fn_->cls->sd->is_closure)));
@@ -2053,6 +2055,21 @@ Expr* Parser::finish_compound_literal(Type* t, Expr* list, const CompoundLiteral
         return var_ref(g, loc);
     }
     Var* tmp = new_temp(t, loc);
+    if (objc_ready_ && objc_record(t) && !unevaluated()) {
+        // A C compound literal lives until its enclosing block exits. Its
+        // site can be skipped or evaluated repeatedly within that scope.
+        if (!objc_prologue_) fatal(loc, "a struct literal with strong fields needs a function body");
+        Expr* zero = bin(ExprKind::Assign, t, var_ref(tmp, loc), mk(ExprKind::InitList, t, loc));
+        objc_prologue_->push_back(expr_stmt(zero, loc));
+        objc_live(tmp, objc_compound, depth());
+        Expr* init = objc_record_copy(var_ref(tmp, loc), check_init(t, list), false, loc);
+        return comma(init, var_ref(tmp, loc));
+    }
+    if (objc_ready_ && cxx() && t->is_struct() && any_of(t->sd->fields, [](const Field& f) { return f.arc_strong; })) {
+        Expr* init = aggregate_init(var_ref(tmp, loc), list);
+        temp_dtor(tmp);
+        return comma(init, var_ref(tmp, loc));
+    }
     Expr* c = check_init(t, list);
     if (c->kind == ExprKind::Str && t->kind == TypeKind::Array && t->base->size == 1) {
         const String& text = lx_.strings[c->ival];
@@ -5290,6 +5307,14 @@ Expr* Parser::finish_named_cast(StringView name, Type* ty, Expr* v, SrcLoc loc) 
     if (cxx() && (ty->kind == TypeKind::Ref || ty->kind == TypeKind::Ptr) && ty->base->is_struct())
         complete_lazy(ty->base);
     if (name == "dynamic_cast") return dynamic_cast_to(v, ty, loc);
+    // SDK forward<T> rebinds its parameter with static_cast<T&&>.
+    if (objc_ready_ && name == "static_cast" && ty->kind == TypeKind::Ref && v->is_lvalue()
+        && objc_same_slot(v->ty, ty->base)) {
+        if (Expr* p = objc_bind_slot(ty, v)) {
+            Expr* slot = deref(p, loc);
+            return ty->rref ? as_xvalue(slot) : slot;
+        }
+    }
     if (cxx() && !in_runtime()) {
         bool ptrs = ty->kind == TypeKind::Ptr && v->ty->kind == TypeKind::Ptr && !ty->mem_of && !v->ty->mem_of;
         const char* bad = nullptr;
@@ -5564,6 +5589,7 @@ Expr* Parser::exception_ptr_call(StringView name, Type* pt, Type* et, Vec<Expr*>
 
 Expr* Parser::finish_alignof(Expr* x, Type* t, SrcLoc loc) {
     if (t->kind == TypeKind::Ref) t = t->base;
+    if (objc_ready_ && cxx()) objc_note_layout(t);
     if (x && x->kind == ExprKind::FuncRef && x->fn) {
         u32 a = target_function_align;
         if (auto it = prog_.fn_align.find(x->fn); it != prog_.fn_align.end()) a = max(a, it->second);

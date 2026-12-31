@@ -1652,7 +1652,7 @@ String build_library_image() {
         }
     {
         UnorderedSet<u32> unsafe;
-        for (const char* b : {"__LINE__", "__FILE__", "__BASE_FILE__", "__COUNTER__", "__DATE__", "__TIME__", "assert",
+        for (const char* b : {"__LINE__", "__FILE__", "__FILE_NAME__", "__BASE_FILE__", "__COUNTER__", "__DATE__", "__TIME__", "assert",
                               "__has_c_attribute", "__has_cpp_attribute", "__has_include", "__has_embed"})
             unsafe.insert(interner().intern(b));
         for (const SegSource& g : layers)

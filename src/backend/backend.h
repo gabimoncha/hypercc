@@ -145,6 +145,16 @@ struct ImportLibrary {
 inline bool windows_gui = false;
 inline u64 windows_stack_reserve = 8 << 20;
 
+struct ObjCUnwind {
+    struct Site {
+        u32 call, landing;
+        u8 actions;
+    };
+    const IR::Function* func = nullptr;
+    u32 size = 0, encoding = 0;
+    Vec<Site> sites;
+};
+
 struct LinkImage {
     u8* code = nullptr;
     usize code_size = 0;
@@ -157,6 +167,7 @@ struct LinkImage {
     bool pie = false;
     const char* input = nullptr;
     Vec<FuncDebug> funcs;
+    Vec<ObjCUnwind> objc_unwind;
 #if defined(FTL_OS_WINDOWS)
     Vec<ImportLibrary> imports;
     Vec<Pair<String, u32>> exports;

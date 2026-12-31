@@ -138,6 +138,8 @@ Expr* Parser::func_address(Func* f, SrcLoc loc) {
         f->used_from = fn_;
     }
     if (lex_options.objc) {
+        if (lex_options.objc_arc && !unevaluated() && objc_exchange_target(f))
+            fatal(loc, "taking the address of std::exchange for object pointers is not supported");
         if (lex_options.objc_arc && !unevaluated() && objc_consumed_fn_.contains(f))
             fatal(loc, "taking the address of '{}' with 'ns_consumed' parameters is not supported yet", String(interner().name(f->name)));
         if (!unevaluated()) f->address_used = f->referenced = true;
@@ -878,6 +880,8 @@ Expr* Parser::closure_to_fn_ptr(Type* cls, Type* fty, SrcLoc loc) {
         if (sret) ps.push_back(ptr(fty->base));
         for (Type* p : fty->params) ps.push_back(p);
         t = internal_func(name, fty->base, ps);
+        // A captureless lambda's conversion thunk has no external C++ name.
+        if (lex_options.objc) objc_internal_.insert(t);
         t->loc = loc;
         t->ty->nx = fty->nx;
         t->hidden = sret ? 1 : 0;

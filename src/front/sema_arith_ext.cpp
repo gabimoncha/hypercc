@@ -1351,6 +1351,12 @@ bool Parser::lvalue_operand(const Expr* e) {
 }
 
 Expr* Parser::convert_arg(Expr* e, Type* to) {
+    if (objc_ready_ && to->kind == TypeKind::Ref && to->copy_in && objc_record(to->base)) {
+        // Native entry arguments already carry the caller's +1.
+        if (objc_forwarding_) return addr_of(e);
+        Var* t = new_temp(to->base, e->loc);
+        return comma(objc_record_copy(var_ref(t, e->loc), e, true, e->loc), addr_of(var_ref(t, e->loc)));
+    }
     if (e->ty == to && to->is_integer() && !to->mem_of && e->kind != ExprKind::InitList) return cast(e, to);
     if (comma_func_ref(e)) [[unlikely]]
         return comma(e->a, convert_arg(e->b, to));
@@ -1435,6 +1441,8 @@ Expr* Parser::convert_arg(Expr* e, Type* to) {
         if (Expr* c = ref_conversion(e, to->base, to)) return addr_of(c);
     if (to->kind == TypeKind::Ref) {
         Type* base = to->base;
+        if (objc_ready_)
+            if (Expr* p = objc_bind_slot(to, e)) return p;
         if (base->is_class()) {
             bool same = e->ty->is_class() && (e->ty->sd == base->sd || is_base_of(base, e->ty, nullptr));
             if (same && e->ty->sd != base->sd) check_base_access(base, e->ty, e->loc);

@@ -20,7 +20,7 @@ bool end_noreturn_blocks(Function& f) {
                 ub = true;
                 break;
             }
-            if (never_returns(i->callee)) break;
+            if (!i->objc_actions && never_returns(i->callee)) break;
         }
         if (k >= n || (!ub && k + 2 == n && b->insts[k + 1]->op == Op::Unreachable)) continue;
         b->truncate(ub ? k : k + 1);
@@ -74,7 +74,7 @@ bool infer_noreturn(Module& m) {
                     bool ends = false;
                     for (const Inst* i : b->insts) {
                         if (i->op == Op::Ret) returns = true;
-                        if (i->op != Op::Call || !i->callee) continue;
+                        if (i->op != Op::Call || !i->callee || i->objc_actions) continue;
                         if (never_returns(i->callee)) {
                             ends = true;
                             break;

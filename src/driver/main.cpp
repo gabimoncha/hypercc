@@ -939,7 +939,11 @@ void objc_options(Options& o) {
     if (o.macho_object == Platform::None && !o.preprocess && !o.syntax_only)
         option_error("Objective-C requires --emit-macho=arm64-macos, arm64-ios-simulator or arm64-ios");
     if (o.inputs.size() != 1) option_error("Objective-C compiles one source per native object");
-    if (o.macho_cxx || o.macho_closed || o.macho_exceptions || !o.macho_exports.empty())
+    if (o.apple_itanium && o.input_langs[0] != Options::Lang::Cxx)
+        option_error("--abi=itanium requires C++ or Objective-C++ input");
+    if (o.apple_itanium && !o.sdk_library)
+        option_error("Objective-C++ with --abi=itanium requires -stdlib=libc++");
+    if ((!o.apple_itanium && (o.macho_cxx || o.macho_closed)) || o.macho_exceptions || !o.macho_exports.empty())
         option_error("Objective-C objects use the platform ABI: --macho-cxx, --macho-closed, --macho-exceptions and "
                      "--export do not apply");
     if (Ftl::sanitize.checks || o.link.ssp || o.link.ssp_strong || o.link.ssp_all || o.link.hardened)
@@ -1698,11 +1702,12 @@ TextScan scan_text(StringView src, bool plugins = true) {
             if (*q == '#') {
                 const char* d = q + 1;
                 while (d < e && (*d == ' ' || *d == '\t')) ++d;
+                // Record the end of the directive. An #import at byte zero
+                // has no preceding byte to compensate for its shorter name.
                 if (usize(e - d) >= 7 && std::memcmp(d, "include", 7) == 0)
-                    r.includes.push_back(usize(d - 1 - b));
-                // Consumers skip eight characters from here to reach the name.
-                else if (Ftl::lex_options.objc && usize(e - d) >= 7 && std::memcmp(d, "import", 6) == 0 && d >= b + 2)
-                    r.includes.push_back(usize(d - 2 - b));
+                    r.includes.push_back(usize(d + 7 - b));
+                else if (Ftl::lex_options.objc && usize(e - d) >= 6 && std::memcmp(d, "import", 6) == 0)
+                    r.includes.push_back(usize(d + 6 - b));
                 else if (StringView(q, usize(e - q)).starts_with("#pragma GCC ")) r.pragmas.push_back(usize(q - b));
                 continue;
             }
@@ -1792,7 +1797,7 @@ bool includes_intrinsics(StringView src, const Vec<usize>& offsets) {
         "tmmintrin.h", "smmintrin.h", "nmmintrin.h", "wmmintrin.h", "cpuid.h", "x86gprintrin.h", "mmintrin.h"};
     usize a = 0;
     for (usize i : offsets) {
-        a = name_open(src, i + 8, a);
+        a = name_open(src, i, a);
         if (a == StringView::npos || src[a] == '\n') continue;
         StringView h = src.substr(a + 1, 32);
         h = h.substr(0, h.find(src[a] == '<' ? '>' : '"'));
@@ -1804,8 +1809,7 @@ bool includes_intrinsics(StringView src, const Vec<usize>& offsets) {
 }
 bool has_quoted_include(StringView src, const Vec<usize>& offsets) {
     if (src.find("embed") != StringView::npos || src.find("__has_include") != StringView::npos) return true;
-    for (usize i : offsets) {
-        usize k = i + 8;
+    for (usize k : offsets) {
         if (src.substr(k, 5) == "_next") k += 5;
         while (k < src.size() && (src[k] == ' ' || src[k] == '\t')) ++k;
         if (k < src.size() && src[k] != '<') return true;
@@ -2001,7 +2005,7 @@ PreludeSelection prelude_selection(StringView src, TextScan* scanned, bool cxx) 
     UnorderedSet<StringView> seen;
     usize a = 0;
     for (usize i : sel.scan.includes) {
-        a = name_open(src, i + 8, a);
+        a = name_open(src, i, a);
         if (a == StringView::npos) break;
         if (src[a] == '\n') continue;
         usize b = src.find_first_of(">\"\n", a + 1);
@@ -3716,7 +3720,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     }
     // An Objective-C object exports every external definition and runs in a
     // process that owns startup, so only the runtime's own roots go.
-    if (native_object && opt.objc) erase_if(prog.roots, [](const Func* f) { return f->runtime; });
+    if (native_object && opt.objc) {
+        if (opt.apple_itanium && prog.exc_active) fatal("--abi=itanium does not support exceptions");
+        erase_if(prog.roots, [](const Func* f) { return f->runtime; });
+    }
     if (native_object && !opt.objc) {
         if (prog.main) fatal("--emit-macho requires sources without main");
         if (opt.macho_exceptions && !cxx) fatal("--macho-exceptions requires C++");
@@ -4011,6 +4018,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                     fatal("--emit-macho requires a complete prototype matching each imported call");
                 if ((opt.macho_closed || opt.objc) && i->op == IR::Op::GlobalAddr) {
                     const auto& g = mod.globals[i->imm];
+                    if (opt.objc && g.tls && g.name.starts_with("__ftl_exc_"))
+                        fatal("Objective-C++ objects do not support the private C++ exception runtime (TLS in '{}')", f->name);
+                    if (opt.objc && g.tls) fatal("Objective-C objects do not support TLS ('{}')", g.name);
                     if (g.tls) fatal("{} does not support TLS", mode);
                     // This flag is set by the executable's thread startup.
                     // Folding it to zero in a host library can elide synchronization.
@@ -4024,6 +4034,13 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 // The executable's CPU dispatch and fallback require startup state.
                 if ((opt.macho_closed || opt.objc) && i->op == IR::Op::Syscall) {
                     AsmOp op = asm_kind(i);
+                    if (opt.objc && op == AsmOp::ObjCException) continue;
+                    if (opt.objc && (op == AsmOp::AtomicLoad16 || op == AsmOp::AtomicStore16)) {
+                        if (opt.macho_object != Backend::MachOPlatform::MacOS
+                            && opt.macho_object != Backend::MachOPlatform::IOSSimulator)
+                            fatal("16-byte native atomic loads and stores require an Apple silicon Mac or Simulator (LSE2)");
+                        continue;
+                    }
                     if (op == AsmOp::AtomicCas && ((asm_arg(i) & 15) == 4 || (asm_arg(i) & 15) == 8)) continue;
                     if ((opt.apple_itanium || opt.objc) && op >= AsmOp::AtomicXchg && op <= AsmOp::AtomicXor) continue;
                     if ((opt.apple_itanium || opt.objc) && op == AsmOp::AtomicCas) continue;
