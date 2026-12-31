@@ -2182,7 +2182,7 @@ Ast::Node* NodeBuilderImpl::visit_and_transform_type(Type* t, Func<Ast::Node*(No
                 ctx->tracker->track_symbol(arg->symbol, arg->enclosing_declaration, arg->meaning);
             if (cached_result->truncating) ctx->truncating = true;
             ctx->approximate_length += cached_result->added_length;
-            return f->deep_clone_node(cached_result->node);
+            return nodes_are_dropped ? +cached_result->node : f->deep_clone_node(cached_result->node);
         }
     }
     if (t->object_flags_ & ObjectFlagsReverseMapped) {

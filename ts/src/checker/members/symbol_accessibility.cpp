@@ -260,10 +260,7 @@ Ast::Symbol* get_alias_for_symbol_in_container(Ast::Symbol* container, Ast::Symb
 Slice<Ast::Symbol*> get_accessible_symbol_chain(Ast::Symbol* symbol, Ast::Node* enclosing_declaration,
                                                 Ast::SymbolFlags meaning) {
     return get_accessible_symbol_chain_ex(AccessibleSymbolChainContext{
-        .symbol = symbol,
-        .enclosing_declaration = enclosing_declaration,
-        .meaning = meaning,
-        .visited_symbol_tables_map = make_map<Ast::SymbolId, HashMap<SymbolTableID, Unit>>()});
+        .symbol = symbol, .enclosing_declaration = enclosing_declaration, .meaning = meaning});
 }
 
 Slice<Ast::Symbol*> get_accessible_symbol_chain_ex(AccessibleSymbolChainContext ctx) {
@@ -280,6 +277,13 @@ Slice<Ast::Symbol*> get_accessible_symbol_chain_ex(AccessibleSymbolChainContext 
         links->accessible_chain_cache = make_map<AccessibleChainCacheKey, Slice<Ast::Symbol*>>();
     auto [existing, ok] = links->accessible_chain_cache.find(link_key);
     if (ok) return existing;
+    bool is_first = ctx.visited_symbol_tables_map == nullptr;
+    if (is_first) ctx.visited_symbol_tables_map = make_map<Ast::SymbolId, HashMap<SymbolTableID, Unit>>();
+    Defer at_end([&] {
+        if (!is_first) return;
+        for (auto [_, visited] : ctx.visited_symbol_tables_map) visited.release();
+        ctx.visited_symbol_tables_map.release();
+    });
     Slice<Ast::Symbol*> result{};
     some_symbol_table_in_scope(ctx.enclosing_declaration,
                                [&](Ast::SymbolMap* t, SymbolTableID table_id, bool ignore_qualification,

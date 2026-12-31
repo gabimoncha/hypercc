@@ -39,15 +39,12 @@ static const Slice<LibFile> lib_files = [] {
     return files;
 }();
 #ifdef __APPLE__
-static constexpr bool is_mac = true;
-
 static Str own_path() {
     static char path[PATH_MAX];
     u32 size = sizeof path;
     return _NSGetExecutablePath(path, &size) ? Str() : Str(path, int(strlen(path)));
 }
 #else
-static constexpr bool is_mac = false;
 static Str own_path() { return "/proc/self/exe"; }
 #endif
 struct OsFS : Vfs::FS {
@@ -609,7 +606,10 @@ static int run(Slice<Str> args, OsFS& disk, Str cwd_str, FdWriter& out, ReadyLib
 #if !defined(__wasm__)
         rusage u;
         getrusage(RUSAGE_SELF, &u);
-        memory = i64(u.ru_maxrss) / (is_mac ? 1024 : 1);
+        memory = i64(u.ru_maxrss);
+#if defined(__APPLE__) && !defined(__FTLC__)
+        memory /= 1024;
+#endif
 #endif
         char b[512];
         out.write_string(copy_str(

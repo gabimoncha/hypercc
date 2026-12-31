@@ -11,6 +11,8 @@ constexpr Ast::SymbolFlags any_meaning =
 template <class F> bool DeclarationChecker::write(const F& f) {
     auto flags = in_class_expression ? node_builder_flags & ~Nodebuilder::FlagsWriteClassExpressionAsTypeLiteral
                                      : node_builder_flags;
+    Defer restore([&, was = node_builder->impl->nodes_are_dropped] { node_builder->impl->nodes_are_dropped = was; });
+    node_builder->impl->nodes_are_dropped = !findings;
     auto node = node_builder->build(enclosing_declaration, flags, internal_node_builder_flags, this, f);
     if constexpr (std::is_convertible_v<decltype(node), Ast::Node*>)
         if (findings && node) written = node_builder->text(node, enclosing_declaration);

@@ -68,7 +68,7 @@ int main(int argc, char** argv) {
     Str cwd(at, int(strlen(at)));
     static ReadyLibs none;
     ReadyLibs* libs = &none;
-#if !defined(__wasm__) && !defined(FTL_WIDE)
+#if !defined(__wasm__) && !defined(__APPLE__) && !defined(FTL_WIDE)
     if (argc == 3 && Str(argv[1], int(strlen(argv[1]))) == "--embed-libs")
         return on_big_stack([&] { return Snapshot::embed("/proc/self/exe", argv[2]); });
     libs = &Snapshot::libs;

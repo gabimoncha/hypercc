@@ -1038,6 +1038,8 @@ struct NodeBuilderImpl {
     Core::LinkStore<Ast::Symbol*, NodeBuilderSymbolLinks> symbol_links{};
     P<NodeBuilderContext> ctx{};
     P<Ast::NodeVisitor> clone_binding_name_visitor{};
+    // Nobody reads the nodes, only the problems found on the way: they need no copy for each place.
+    bool nodes_are_dropped{};
     Func<void()> save_restore_flags();
     bool check_truncation_length();
     Ast::Node* append_reference_to_type(Ast::Node* root, Ast::Node* ref);
