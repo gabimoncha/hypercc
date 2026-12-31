@@ -2,10 +2,41 @@
 // Copyright (c) 2026 Rysana, Inc.
 
 #define __FTL_VEC_POISON 0
+#if __FTL_LIBCXX_LAYOUT
+// libc++ stores three pointers. Counts exist only relative to an element size.
+#ifdef __cplusplus
+[[ftl::hooks(vec_layout = __ftl_vec, vec_data = p, vec_size = end, vec_cap = lim)]]
+#endif
+struct __ftl_vec { char* p; char* end; char* lim; };
+#define __FTL_VN(v, esz) (((v)->end - (v)->p) / (long)(esz))
+#define __FTL_VCAP(v, esz) (((v)->lim - (v)->p) / (long)(esz))
+#define __FTL_VSETN(v, k, esz) ((v)->end = (v)->p + (k) * (long)(esz))
+#define __FTL_VSETCAP(v, k, esz) ((v)->lim = (v)->p + (k) * (long)(esz))
+#define __FTL_VSETBUF(v, q, k, c, esz) ((v)->p = (q), __FTL_VSETN(v, k, esz), __FTL_VSETCAP(v, c, esz))
+#define __FTL_VCLEAR(v) ((v)->p = 0, (v)->end = 0, (v)->lim = 0)
+// Shared storage comes from the platform's malloc, which does not tell.
+#define __FTL_FRESH_ZEROED 0
+#else
 #ifdef __cplusplus
 [[ftl::hooks(vec_layout = __ftl_vec, vec_data = p, vec_size = n, vec_cap = cap)]]
 #endif
 struct __ftl_vec { char* p; long n; long cap; };
+#define __FTL_VN(v, esz) ((v)->n)
+#define __FTL_VCAP(v, esz) ((v)->cap)
+#define __FTL_VSETN(v, k, esz) ((v)->n = (k))
+#define __FTL_VSETCAP(v, k, esz) ((v)->cap = (k))
+#define __FTL_VSETBUF(v, q, k, c, esz) ((v)->p = (q), (v)->cap = (c))
+#define __FTL_VCLEAR(v) ((v)->p = 0, (v)->n = 0, (v)->cap = 0)
+#define __FTL_FRESH_ZEROED __ftl_last_block_zeroed
+#endif
+// The prelude's view of the same fields.
+long __ftl_vec_count(struct __ftl_vec* v, long esz) { return __FTL_VN(v, esz); }
+long __ftl_vec_room(struct __ftl_vec* v, long esz) { return __FTL_VCAP(v, esz); }
+void __ftl_vec_set_count(struct __ftl_vec* v, long k, long esz) { __FTL_VSETN(v, k, esz); }
+void __ftl_vec_adopt(struct __ftl_vec* v, char* p, long k, long c, long esz) {
+  __FTL_VSETBUF(v, p, k, c, esz);
+  __FTL_VSETN(v, k, esz);
+}
 void* aligned_alloc(unsigned long al, unsigned long n);
 __attribute__((noinline)) static char* __ftl_vec_alloc_aligned(long bytes, long al) {
   char* p = (char*)aligned_alloc((unsigned long)al, (unsigned long)bytes);
@@ -41,17 +72,17 @@ __attribute__((noinline)) int __ftl_vec_set_capacity_slow(struct __ftl_vec* v, l
     w = *(long*)(o - 16);
     if (w >> 48 < 105 || w >> 48 == 255) room = w & 0xffffffffffffL;
   }
-  long keep = v->n * esz;
+  long n = __FTL_VN(v, esz), keep = n * esz;
   if (bytes <= room || (w && __ftl_grow_in_place(o, w, (unsigned long)bytes))) {
     if (__FTL_VEC_POISON) memset(o + keep, 0xAB, (unsigned long)(bytes - keep));
-    v->cap = c;
+    __FTL_VSETCAP(v, c, esz);
     return 0;
   }
   char* p = o && bytes >= 16777216 && (esz & -esz) <= 16 && !__FTL_VEC_POISON ? __ftl_vec_reservation(bytes) : 0;
   int zeroed = 1;
   if (!p) {
     p = __ftl_vec_alloc(bytes, esz);
-    zeroed = __ftl_last_block_zeroed;
+    zeroed = __FTL_FRESH_ZEROED;
     if (!p) p = __ftl_alloc(bytes);
     else if (bytes <= 1024) zeroed = 0;
   }
@@ -63,17 +94,16 @@ __attribute__((noinline)) int __ftl_vec_set_capacity_slow(struct __ftl_vec* v, l
     memcpy(p, o, (unsigned long)keep);
     __ftl_free_later(o);
   }
-  v->p = p;
-  v->cap = c;
+  __FTL_VSETBUF(v, p, n, c, esz);
   return zeroed;
 }
 int __ftl_um_vec_set_capacity(struct __ftl_vec* v, long c, long esz) {
   if ((unsigned long)(c | esz) >> 23 && (unsigned long)c > 0x7fffffffffffUL / (unsigned long)esz)
     __ftl_out_of_memory();
-  long bytes = c * esz, keep = v->n * esz;
+  long n = __FTL_VN(v, esz), bytes = c * esz, keep = n * esz;
   char* o = v->p;
   if (bytes <= 0) {
-    v->cap = c;
+    __FTL_VSETCAP(v, c, esz);
     return 0;
   }
   char* p = (esz & -esz) > 16 ? __ftl_vec_alloc_aligned(bytes, esz & -esz) : (char*)malloc((unsigned long)bytes);
@@ -83,8 +113,7 @@ int __ftl_um_vec_set_capacity(struct __ftl_vec* v, long c, long esz) {
     memcpy(p, o, (unsigned long)keep);
     __ftl_free_later(o);
   }
-  v->p = p;
-  v->cap = c;
+  __FTL_VSETBUF(v, p, n, c, esz);
   return 0;
 }
 void __ftl_um_all(void) {
@@ -98,8 +127,7 @@ int __ftl_vec_set_capacity(struct __ftl_vec* v, long c, long esz) {
     if (p) {
       if (__FTL_HARD) __ftl_pop(&__ftl_free_lists[k], p);
       else __ftl_free_lists[k] = *(char**)p;
-      v->p = p;
-      v->cap = c;
+      __FTL_VSETBUF(v, p, 0, c, esz);
       return 0;
     }
   }
@@ -107,31 +135,46 @@ int __ftl_vec_set_capacity(struct __ftl_vec* v, long c, long esz) {
 }
 long __ftl_vec_floor;
 __attribute__((noinline)) void __ftl_vec_reserve(struct __ftl_vec* v, long need, long esz) {
-  if (need <= v->cap) return;
-  long c = v->n * 2;
+  if (need <= __FTL_VCAP(v, esz)) return;
+  long c = __FTL_VN(v, esz) * 2;
   if (c < need) c = need;
   if ((unsigned long)c * (unsigned long)esz < (unsigned long)__ftl_vec_floor && esz <= 64) c = __ftl_vec_floor / esz;
   __ftl_vec_set_capacity(v, c, esz);
 }
 __attribute__((noinline)) void __ftl_vec_free(struct __ftl_vec* v) {
   free(v->p);
-  v->p = 0;
-  v->n = 0;
-  v->cap = 0;
+  __FTL_VCLEAR(v);
 }
 void* __ftl_vecx_slot(struct __ftl_vec* v, long esz, char** np) {
-  if (v->n < v->cap) {
+  long n = __FTL_VN(v, esz);
+  if (n < __FTL_VCAP(v, esz)) {
     *np = 0;
-    return v->p + v->n * esz;
+    return v->p + n * esz;
   }
-  long c = v->n ? v->n * 2 : 1;
+  long c = n ? n * 2 : 1;
   if ((unsigned long)c > 0x7fffffffffffUL / (unsigned long)esz) __ftl_alloc(-1);
   char* p = (esz & -esz) > 16 ? __ftl_vec_alloc_aligned(c * esz, esz & -esz) : (char*)malloc((unsigned long)(c * esz));
   if (!p) p = __ftl_alloc(c * esz);
   if (__FTL_VEC_POISON) memset(p, 0xAB, (unsigned long)(c * esz));
   *np = p;
-  return p + v->n * esz;
+  return p + n * esz;
 }
+#if __FTL_LIBCXX_LAYOUT
+void __ftl_vecx_finish(struct __ftl_vec* v, char* np, long esz) {
+  if (np) {
+    long n = __FTL_VN(v, esz);
+    __ftl_free_later(v->p);
+    __FTL_VSETBUF(v, np, n, n ? n * 2 : 1, esz);
+  }
+  v->end += esz;
+}
+void* __ftl_vec_push_slot(struct __ftl_vec* v, long esz) {
+  if (v->end == v->lim) __ftl_vec_reserve(v, __FTL_VN(v, esz) + 1, esz);
+  char* slot = v->end;
+  v->end = slot + esz;
+  return slot;
+}
+#else
 void __ftl_vecx_finish(struct __ftl_vec* v, char* np) {
   if (np) {
     __ftl_free_later(v->p);
@@ -144,8 +187,9 @@ void* __ftl_vec_push_slot(struct __ftl_vec* v, long esz) {
   if (v->n == v->cap) __ftl_vec_reserve(v, v->n + 1, esz);
   return v->p + (v->n++) * esz;
 }
+#endif
 __attribute__((noinline)) void __ftl_vec_regrow_zeroed(struct __ftl_vec* v, long c, long n, long esz) {
-  long o = v->n;
+  long o = __FTL_VN(v, esz);
   if (!__ftl_vec_set_capacity(v, c, esz)) memset(v->p + o * esz, 0, (unsigned long)((n - o) * esz));
 }
 void __ftl_vec_assign_fill(struct __ftl_vec* v, long n, const char* x, long esz) {
@@ -154,16 +198,15 @@ void __ftl_vec_assign_fill(struct __ftl_vec* v, long n, const char* x, long esz)
   else memcpy(&w, x, 8), memcpy(&w2, x + 8, (unsigned long)(esz - 8));
   if (n < 0) n = 0;
   int zeroed = 0;
-  if (n > v->cap) {
+  if (n > __FTL_VCAP(v, esz)) {
     if ((unsigned long)n > 0x7fffffffffffUL / (unsigned long)esz) __ftl_alloc(-1);
     char* p = (char*)malloc((unsigned long)(n * esz));
-    zeroed = n * esz > 1024 && __ftl_last_block_zeroed && !__FTL_VEC_POISON;
+    zeroed = n * esz > 1024 && __FTL_FRESH_ZEROED && !__FTL_VEC_POISON;
     if (!p) p = __ftl_alloc(n * esz), zeroed = 0;
     free(v->p);
-    v->p = p;
-    v->cap = n;
+    __FTL_VSETBUF(v, p, 0, n, esz);
   }
-  v->n = n;
+  __FTL_VSETN(v, n, esz);
   unsigned long bytes = (unsigned long)(n * esz);
   if (!bytes) return;
   unsigned long b0 = w & 0xff, rep = b0 * 0x0101010101010101UL;
@@ -188,39 +231,39 @@ void __ftl_vec_assign_fill(struct __ftl_vec* v, long n, const char* x, long esz)
   }
 }
 void __ftl_vec_resize(struct __ftl_vec* v, long n, long esz) {
-  long o = v->n;
-  if (n > v->cap) __ftl_vec_regrow_zeroed(v, o * 2 < n ? n : o * 2, n, esz);
+  long o = __FTL_VN(v, esz);
+  if (n > __FTL_VCAP(v, esz)) __ftl_vec_regrow_zeroed(v, o * 2 < n ? n : o * 2, n, esz);
   else if (n > o) memset(v->p + o * esz, 0, (unsigned long)((n - o) * esz));
-  v->n = n;
+  __FTL_VSETN(v, n, esz);
 }
 void __ftl_vec_resize_uninit(struct __ftl_vec* v, long n, long esz) {
-  if (n > v->cap) __ftl_vec_set_capacity(v, v->n * 2 < n ? n : v->n * 2, esz);
-  v->n = n;
+  if (n > __FTL_VCAP(v, esz)) __ftl_vec_set_capacity(v, __FTL_VN(v, esz) * 2 < n ? n : __FTL_VN(v, esz) * 2, esz);
+  __FTL_VSETN(v, n, esz);
 }
 char* __ftl_vec_insert_gap(struct __ftl_vec* v, long at, long cnt, long esz) {
-  if (v->n + cnt > v->cap) __ftl_vec_reserve(v, v->n + cnt, esz);
+  if (__FTL_VN(v, esz) + cnt > __FTL_VCAP(v, esz)) __ftl_vec_reserve(v, __FTL_VN(v, esz) + cnt, esz);
   char* p = v->p + at * esz;
-  long tail = (v->n - at) * esz;
-  v->n += cnt;
+  long tail = (__FTL_VN(v, esz) - at) * esz;
+  __FTL_VSETN(v, __FTL_VN(v, esz) + cnt, esz);
   if (tail > 0) memmove(p + cnt * esz, p, (unsigned long)tail);
   memset(p, 0, (unsigned long)(cnt * esz));
   return p;
 }
 __attribute__((noinline)) void __ftl_vec_insert_copy(char* vp, long at, const char* src, long cnt, long esz) {
   struct __ftl_vec* v = (struct __ftl_vec*)vp;
-  if (v->n + cnt > v->cap) __ftl_vec_reserve(v, v->n + cnt, esz);
+  if (__FTL_VN(v, esz) + cnt > __FTL_VCAP(v, esz)) __ftl_vec_reserve(v, __FTL_VN(v, esz) + cnt, esz);
   char* p = v->p + at * esz;
-  long tail = (v->n - at) * esz;
-  v->n += cnt;
+  long tail = (__FTL_VN(v, esz) - at) * esz;
+  __FTL_VSETN(v, __FTL_VN(v, esz) + cnt, esz);
   if (tail > 0) memmove(p + cnt * esz, p, (unsigned long)tail);
   memcpy(p, src, (unsigned long)(cnt * esz));
 }
 void __ftl_vec_erase(struct __ftl_vec* v, long at, long cnt, long esz) {
   char* p = v->p + at * esz;
-  long tail = (v->n - at - cnt) * esz;
+  long tail = (__FTL_VN(v, esz) - at - cnt) * esz;
   if (tail > 0) memmove(p, p + cnt * esz, (unsigned long)tail);
   if (__FTL_VEC_POISON) memset(p + (tail > 0 ? tail : 0), 0xAB, (unsigned long)(cnt * esz));
-  v->n -= cnt;
+  __FTL_VSETN(v, __FTL_VN(v, esz) - cnt, esz);
 }
 void __ftl_vec_copy(struct __ftl_vec* d, struct __ftl_vec* s, long esz, int kind);
 void __ftl_elem_copy(char* d, char* s, long esz, int kind) {
@@ -230,36 +273,35 @@ void __ftl_elem_copy(char* d, char* s, long esz, int kind) {
 }
 void __ftl_str_free(struct __ftl_string* s);
 __attribute__((noinline)) static void __ftl_vec_drop(struct __ftl_vec* d, long from, long esz, int kind) {
-  for (long i = from; i < d->n; i++)
+  for (long i = from; i < __FTL_VN(d, esz); i++)
     if (kind == 1) __ftl_str_free((struct __ftl_string*)(d->p + i * esz));
     else free(((struct __ftl_vec*)(d->p + i * esz))->p);
 }
 void __ftl_vec_copy(struct __ftl_vec* d, struct __ftl_vec* s, long esz, int kind) {
-  if (s->n == 0) {
-    if (kind && d->n) __ftl_vec_drop(d, 0, esz, kind);
-    d->n = 0;
+  if (__FTL_VN(s, esz) == 0) {
+    if (kind && __FTL_VN(d, esz)) __ftl_vec_drop(d, 0, esz, kind);
+    __FTL_VSETN(d, 0, esz);
     return;
   }
   if (d == s) return;
   if (kind == 0) {
-    if (s->n > d->cap) {
-      char* p = __ftl_vec_alloc(s->n * esz, esz);
-      if (!p) p = __ftl_alloc(s->n * esz);
+    if (__FTL_VN(s, esz) > __FTL_VCAP(d, esz)) {
+      char* p = __ftl_vec_alloc(__FTL_VN(s, esz) * esz, esz);
+      if (!p) p = __ftl_alloc(__FTL_VN(s, esz) * esz);
       __ftl_free_later(d->p);
-      d->p = p;
-      d->cap = s->n;
+      __FTL_VSETBUF(d, p, 0, __FTL_VN(s, esz), esz);
     }
-    long n = s->n;
-    d->n = n;
+    long n = __FTL_VN(s, esz);
+    __FTL_VSETN(d, n, esz);
     memcpy(d->p, s->p, (unsigned long)(n * esz));
     return;
   }
-  if (d->n > s->n) __ftl_vec_drop(d, s->n, esz, kind);
-  __ftl_vec_resize(d, s->n, esz);
-  for (long i = 0; i < s->n; i++) __ftl_elem_copy(d->p + i * esz, s->p + i * esz, esz, kind);
+  if (__FTL_VN(d, esz) > __FTL_VN(s, esz)) __ftl_vec_drop(d, __FTL_VN(s, esz), esz, kind);
+  __ftl_vec_resize(d, __FTL_VN(s, esz), esz);
+  for (long i = 0; i < __FTL_VN(s, esz); i++) __ftl_elem_copy(d->p + i * esz, s->p + i * esz, esz, kind);
 }
 void __ftl_vec_fill_copy(struct __ftl_vec* v, char* val, long esz, int kind) {
-  long n = v->n;
+  long n = __FTL_VN(v, esz);
   if (kind == 0 && esz == 8) {
     long x = *(long*)val, *p = (long*)v->p;
     for (long i = 0; i < n; i++) p[i] = x;

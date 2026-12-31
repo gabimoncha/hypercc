@@ -455,6 +455,15 @@ void Parser::add_sret_param(Type*& fty, Vec<Var*>& params, const Type* shared) {
 Func* Parser::declare_func(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& params) {
     Func* f = declare_func_impl(name, ty, loc, params);
     f->set_pack_syms(packs_of(ty));
+    if (objc_ready_ && lex_options.objc_arc && !in_runtime()) [[unlikely]] {
+        auto it = objc_consumed_ty_.find(ty);
+        u64 mask = it == objc_consumed_ty_.end() ? 0 : it->second;
+        auto prev = objc_consumed_fn_.find(f);
+        u64 old = prev == objc_consumed_fn_.end() ? 0 : prev->second;
+        if (f->ty != ty && old != mask)
+            fatal(loc, "conflicting 'ns_consumed' attributes on '{}'", String(interner().name(f->name)));
+        if (mask) objc_consumed_fn_[f] = mask;
+    }
     return f;
 }
 
@@ -652,10 +661,25 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
             && !head->declared_inline && tu_defs_.contains(head) && same_signature(head->ty, ty))
             tu_redefinition(head, false, loc);
         if (head->runtime && !in_runtime()) {
+            // The permissive library fallback below can adapt incompatible
+            // declarations by padding arguments. Don't do that for Bionic.
+            if (parse_setup.android_c_runtime && !decl_internal_) {
+                StringView n = interner().name(name);
+                if ((n == "pthread_create" || std::ranges::contains(android_c_imports, n))
+                    && (ty->noproto || !same_type(ty, head->ty)))
+                    fatal(loc, "incompatible Android C runtime prototype for '{}'", n);
+            }
             // A native import has its own ABI and must not reuse a bundled definition.
             if (decl_host_import_) {
+                // libSystem replaces the bundled C library of an Objective-C
+                // object, so a matching SDK declaration names one function.
+                if (cxx() && lex_options.objc && !ty->variadic && !hidden)
+                    for (Func* f = head; f; f = f->next_overload)
+                        // Its math is pure. Anything else bundled may keep its own state.
+                        if (f->runtime && (f->c_runtime || ty->base->is_float()) && !interner().name(name).starts_with('_') && same_signature(f->ty, ty) && same_type(f->ty->base, ty->base))
+                            return f;
                 Func* nf = make();
-                if (cxx()) nf->next_overload = head, nf->hides_rt = !cur_ns_;
+                if (cxx() && !(lex_options.objc && ty->variadic)) nf->next_overload = head, nf->hides_rt = !cur_ns_;
                 return user_entry(nf);
             }
             if (cxx() && !cur_ns_ && !in_user_std_ && !user_extern_c_ && !head->c_runtime && head->declared_inline
@@ -804,7 +828,7 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
                     && !static_cast<TemplateDef*>(e->p)->plain && !interner().name(name).starts_with("operator"))) {
         TemplateDef* td = static_cast<TemplateDef*>(e->p);
         for (Func* f = indexed(td->plain) ? nullptr : td->plain; f; f = f->next_overload)
-            if (!(decl_host_import_ && f->runtime) && same_redecl_signature(f)) {
+            if (!(decl_host_import_ && f->runtime && !(cxx() && lex_options.objc)) && same_redecl_signature(f)) {
                 if (conflicting_return(f)) return_error(f);
                 set_defaults(f, params);
                 if (tu_main_lines_) note_fn_view(f, name, loc);
@@ -906,6 +930,7 @@ bool Parser::wrapper_callable(Type* callee, Type* sig, Type* mfp) {
 }
 
 bool Parser::qual_converts(Type* from, Type* to) {
+    if (objc_ready_ && objc_convertible(from, to)) return true;
     bool above_const = true, first = true;
     for (;;) {
         bool was_const = above_const;
@@ -2406,6 +2431,15 @@ Func* Parser::pick_overload(const Vec<Func*>& cands, Vec<Expr*>& args, SrcLoc lo
             return pick_overload(one, args, loc, what, name, obj_first, copy_init);
         }
     }
+    if (parse_setup.sdk_library && in_runtime() && any_of(cands, [](Func* f) { return f->hides_rt; })) {
+        // The bundled library calls its own C functions, not the ones an SDK
+        // declares. Synthesized members of user classes also run in this
+        // context and still need the program's operators.
+        Vec<Func*> own;
+        for (Func* f : cands)
+            if (f->runtime || !f->extern_c) own.push_back(f);
+        if (!own.empty() && own.size() < cands.size()) return pick_overload(own, args, loc, what, name, obj_first, copy_init);
+    }
     bool prefer_user = exchange(prefer_user_, false);
     if (cands.size() == 1 && !prefer_user) {
         Func* f = cands[0];
@@ -3156,6 +3190,29 @@ Expr* Parser::floatn_call(StringView name, SrcLoc loc) {
 }
 
 Expr* Parser::call_func(Func* f, Vec<Expr*> args, SrcLoc loc, bool obj_first) {
+    if (lex_options.objc_arc && !exchange(objc_plain_call_, false) && !in_runtime() && !unevaluated()) [[unlikely]] {
+        Expr *pre = nullptr, *post = nullptr;
+        objc_writeback(f->ty->params, f->hidden - usize(obj_first && f->hidden), args, pre, post, loc);
+        if (auto it = objc_consumed_fn_.find(f); it != objc_consumed_fn_.end()) {
+            usize off = usize(obj_first && f->hidden);
+            for (usize i = 0; i < 64 && i + off < args.size() && f->hidden + i < f->ty->params.size(); ++i) {
+                if (!((it->second >> i) & 1)) continue;
+                Type* pt = f->ty->params[f->hidden + i];
+                if (!objc_pointer(pt)) continue;
+                Expr* v = objc_converted(args[i + off], objc_qualified(Types::unqual(pt), ObjCNone));
+                args[i + off] = objc_retained(v, loc);
+            }
+        }
+        const bool owned = !objc_retaining_.empty() && objc_retaining_.contains(f);
+        if (owned || pre || (!f->runtime && objc_retainable(f->ty->base))) {
+            objc_plain_call_ = true;
+            Expr* e = call_func(f, std::move(args), loc, obj_first);
+            if (pre) e = objc_sequence(pre, e, post, loc);
+            return owned ? objc_own(e, loc) : objc_claim(e, loc);
+        }
+    }
+    if (lex_options.objc && !in_runtime() && !unevaluated() && objc_native_function(f)) [[unlikely]]
+        return objc_native_call(f, std::move(args), loc);
     if (fold_wide() && !cxx() && f->c_runtime && !rt_folding_ && !in_runtime() && !unevaluated())
         if (Expr* e = rt_fold(f, args, loc)) return e;
     if (f->attrs & FnAttr::Deprecated) warn_deprecated_call(f, loc);

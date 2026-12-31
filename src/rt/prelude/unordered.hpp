@@ -50,9 +50,17 @@ unsigned long __ftl_hash(const T& s) { return __ftl_hash_bytes(s.data(), s.size(
 template <class T> requires is_same_v<T, string>
 unsigned long __ftl_hash(const T& s) { return __ftl_str_hash((__ftl_string*)(void*)&s); }
 #endif
+#if __FTL_LIBCXX_LAYOUT
+template <class A> unsigned long __ftl_hash(const vector<bool, A>& v) {
+  unsigned long h = v.size();
+  for (bool b : v) h = (h ^ b) * 0x100000001b3UL;
+  return h;
+}
+#else
 template <class T> requires(is_same_v<T, bool>) unsigned long __ftl_hash(const vector<T>& v) {
   return __ftl_hash_bytes((const char*)v.data(), (long)v.size());
 }
+#endif
 template <class T> requires(is_floating_point_v<T> && !is_same_v<T, long double>)
 unsigned long __ftl_hash(T v) {
   if (v == 0) return 0;
@@ -79,13 +87,9 @@ struct hash<T> {
 };
 //@section unordered_map unordered_set
 
-__attribute__((noinline)) inline void* __ftl_buckets(unsigned long cnt, void (*undo)(void*), void* arg) {
+__attribute__((noinline)) inline void* __ftl_try_buckets(unsigned long cnt) {
   void* p = malloc(cnt * sizeof(void*));
-  if (!p) {
-    if (undo) undo(arg);
-    throw bad_alloc();
-  }
-  return __builtin_memset(p, 0, cnt * sizeof(void*));
+  return p ? __builtin_memset(p, 0, cnt * sizeof(void*)) : nullptr;
 }
 template <class K, class H> constexpr bool __ftl_hcache =
     !(is_same_v<H, hash<K>> && (is_integral_v<K> || ((is_enum_v<K> || is_pointer_v<K>)
@@ -211,7 +215,8 @@ struct __ftl_otable : __ftl_value_maker<__ftl_otable<K, V, H, E, M, IB>, __ftl_c
     *q = p->bn;
   }
   void reindex(unsigned long cnt) {
-    Node** fresh = (Node**)__ftl_buckets(cnt, nullptr, nullptr);
+    Node** fresh = (Node**)__ftl_try_buckets(cnt);
+    if (!fresh) throw bad_alloc();
     if (nb != 2) ::free(b);
     b = fresh;
     nb = cnt;
@@ -243,7 +248,6 @@ struct __ftl_otable : __ftl_value_maker<__ftl_otable<K, V, H, E, M, IB>, __ftl_c
     sg.p = nullptr;
     return nd;
   }
-  static void drop_made(void* p) { drop_node((Node*)p); }
   static void drop_node(Node* p) {
     p->kv.~pair();
     __ftl_node_free((char*)p, __ftl_node_bytes<Node>);
@@ -301,7 +305,13 @@ struct __ftl_otable : __ftl_value_maker<__ftl_otable<K, V, H, E, M, IB>, __ftl_c
     if constexpr (__builtin_ftl_exceptions()) {
       if (nb == 2 ? n >= tiny || ls : (unsigned long)n << ls >= nb) {
         unsigned long cnt = nb == 2 ? 16 : nb * 2;
-        Node** fresh = (Node**)__ftl_buckets(cnt, drop_made, nd);
+        Node** fresh = (Node**)__ftl_try_buckets(cnt);
+        // Keep cleanup local. An erased void(void*) callback makes this
+        // node's destructor reachable through unrelated dispatchers (e.g. TLS).
+        if (!fresh) {
+          drop_node(nd);
+          throw bad_alloc();
+        }
         if (nb != 2) ::free(b);
         b = fresh;
         nb = cnt;

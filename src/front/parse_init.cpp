@@ -114,6 +114,12 @@ Expr* Parser::initializer() {
 Expr* Parser::designated_element() {
     bool field = is(Tok::Dot) && peek(1).kind == Tok::Ident;
     bool idx = !cxx() && is(Tok::LBrack);
+    if (idx && objc_ready_) [[unlikely]] {
+        // `[a b]` is a message unless the designators lead to '='.
+        usize k = pos_;
+        while (toks_[k].kind == Tok::LBrack || toks_[k].kind == Tok::Dot) k = toks_[k].kind == Tok::Dot ? k + 2 : closer(k) + 1;
+        idx = toks_[k].kind == Tok::Assign;
+    }
     bool gnu = is(Tok::Ident) && peek(1).kind == Tok::Colon;
     if (!field && !idx && !gnu) return initializer();
     SrcLoc loc = peek().loc();
@@ -522,6 +528,8 @@ void Parser::c_constexpr_exact_check(Type* ty, Expr* init) {
 }
 
 Expr* Parser::check_init(Type* ty, Expr* init, InitKind k) {
+    if (objc_ready_ && ty->is_struct()) [[unlikely]]
+        objc_check_fields(ty, init->loc);
     if (!cxx() && fold_wide() && init->kind == ExprKind::Var) {
         Vec<u64> l;
         f64 re, im;
@@ -706,7 +714,7 @@ void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
                 if (wg == w->var) {
                     // Use the address slot as a symbolic key. Both ConstEval and
                     // copy_image propagate normal relocations through const reads.
-                    if (target_android) {
+                    if (native_elf_object() || lex_options.objc || parse_setup.apple_itanium) {
                         g->relocs().push_back({off, -1, wg});
                         return;
                     }
@@ -727,6 +735,8 @@ void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
 
 bool Parser::write_scalar(Var* g, Type* ty, Expr* e, u32 off) {
     u8* at = g->data().data() + off;
+    if (parse_setup.apple_itanium && e->kind == ExprKind::Int && e->ival && ty->mem_of && ty->kind == TypeKind::Ptr)
+        fatal(e->loc, "--abi=itanium does not support pointers to member functions as values");
     if (e->kind == ExprKind::Int && !ty->is_float()) return std::memcpy(at, &e->ival, ty->size), true;
     if (e->kind == ExprKind::Float) return write_float_const(at, ty->is_float() ? ty : e->ty, e->fval), true;
     ConstVal c = const_value(e);

@@ -130,13 +130,16 @@ bool Parser::sv_from_const(Func* m) {
 }
 
 Func* Parser::sv_like_conversion(Expr* e, bool member) {
-    Vec<Func*> convs, hiders;
-    conversion_functions(e->ty, convs, hiders);
-    auto it = find_if(convs, sv_from_const);
-    if (it == convs.end()) return nullptr;
-    bool amb;
+    // The string-view overload probes conversion from const T&, including conversion templates.
+    const Entry* sv = lookup_q(qual_std, interner().intern("string_view"));
+    if (!sv || sv->kind != EntryKind::Type) return nullptr;
     Expr* cl = lvalue_of(Types::qual(Types::unqual(e->ty), Type::cv_const));
-    return member && best_conversion(cl, ptr(Types::qual(char_type, Type::cv_const)), false, &amb) && !amb ? nullptr : *it;
+    bool amb;
+    Func* m = best_conversion(cl, static_cast<Type*>(sv->p), false, &amb);
+    if (!m || !sv_from_const(m)) return nullptr;
+    if (member && best_conversion(cl, ptr(Types::qual(char_type, Type::cv_const)), false, &amb) && !amb) return nullptr;
+    check_func_access(e->ty, m, e->loc);
+    return m;
 }
 
 bool Parser::string_like_base(Type* t) {
@@ -159,9 +162,11 @@ Expr* Parser::string_conversion(Expr* e, bool copy_init, SrcLoc loc, bool member
     if (Func* b = cxx() ? best_conversion(e, string_type, false, &amb) : nullptr; b && unref(b->ty->base)->is_string())
         return conversion_call(b, e, loc);
     if (cxx() && best_conversion(e, ptr(Types::qual(char_type, Type::cv_const)), false, &amb)) return nullptr;
+    // A prior view probe can leave a specialization in the method table. It must not
+    // make the explicit string-view constructor available for implicit conversions.
     auto to_str = [&](Func* m) {
         return interner().name(m->method).starts_with("operator ") && !(m->is_explicit && (copy_init || is_str_view(m->ty->base)))
-            && (unref(m->ty->base)->is_string() || (is_str_view(m->ty->base) && sv_from_const(m)));
+            && (unref(m->ty->base)->is_string() || (!m->inst_of && is_str_view(m->ty->base) && sv_from_const(m)));
     };
     for (Func* m : e->ty->sd->methods)
         if (to_str(m)) return conversion_call(m, e, loc);
@@ -503,9 +508,15 @@ Expr* Parser::lib_call(StringView fn, Vec<Expr*> args, SrcLoc loc) {
     return call_overload_set(e, args, nullptr, loc);
 }
 
+Expr* Parser::str_is_heap(Expr* s) {
+    if (target_libcxx_layout == 1)
+        return bin(ExprKind::Ne, cmp_type(), bin(ExprKind::BitAnd, long_type, str_flag(s), int_lit(1, long_type)),
+                   int_lit(0, long_type));
+    return bin(ExprKind::Lt, cmp_type(), str_flag(s), int_lit(0, long_type));
+}
+
 Expr* Parser::str_select(Expr* s, Expr* heap, Expr* local) {
-    Expr* large = bin(ExprKind::Lt, cmp_type(), str_flag(s), int_lit(0, long_type));
-    Expr* e = select(long_type, large, heap, local, s->loc);
+    Expr* e = select(long_type, str_is_heap(s), heap, local, s->loc);
     e->eager_select = true;
     return e;
 }
@@ -513,11 +524,42 @@ Expr* Parser::str_select(Expr* s, Expr* heap, Expr* local) {
 Expr* Parser::str_data(Expr* s) {
     Type* pt = cxx() && obj_const(s) ? ptr(Types::qual(char_type, Type::cv_const)) : char_ptr_type;
     Expr* heap = member(s, str_off(HookId::str_data), char_ptr_type);
-    return cast(str_select(s, cast(heap, long_type), cast(addr_of(s), long_type)), pt);
+    Expr* local = cast(addr_of(s), long_type);
+    if (u32 off = layout_off(HookId::str_inline, HookId::str_inline_data))
+        local = bin(ExprKind::Add, long_type, local, int_lit(off, long_type));
+    return cast(str_select(s, cast(heap, long_type), local), pt);
 }
 
 Expr* Parser::str_size(Expr* s) {
-    return cast(str_select(s, member(s, str_off(HookId::str_size), long_type), str_flag(s)), ulong_type);
+    Expr* local = str_flag(s);
+    if (target_libcxx_layout == 1) local = bin(ExprKind::Shr, long_type, local, int_lit(1, int_type));
+    return cast(str_select(s, member(s, str_off(HookId::str_size), long_type), local), ulong_type);
+}
+
+// libc++ keeps end pointers: divide their distance to the data by the element size.
+Expr* Parser::vec_count(Expr* v, HookId f) {
+    if (!target_libcxx_layout) return vec_word(v, f);
+    Type* et = vector_element(v->ty);
+    if (!et->size) fatal(v->loc, "the size of a vector of an incomplete '{}'", Types::display(et));
+    Expr* pre = nullptr;
+    if (!is_pure(v)) v = once_lvalue(v, &pre);
+    Expr* bytes = bin(ExprKind::Sub, long_type, cast(member(v, vec_off(f), char_ptr_type), long_type),
+                      cast(member(v, vec_off(HookId::vec_data), char_ptr_type), long_type));
+    Expr* n = et->size == 1 ? bytes : bin(ExprKind::Div, long_type, bytes, int_lit(et->size, long_type));
+    return comma(pre, cast(n, ulong_type));
+}
+
+// The new size after clear() or pop_back().
+Expr* Parser::vec_shrink(Expr* v, bool all, SrcLoc loc) {
+    if (!target_libcxx_layout)
+        return all ? assign(vec_size(v), int_lit(0, ulong_type))
+                   : compound_assign(ExprKind::Sub, vec_size(v), int_lit(1, int_type), loc);
+    Expr* pre = nullptr;
+    if (!is_pure(v)) v = once_lvalue(v, &pre);
+    Type* pt = ptr(vector_element(v->ty));
+    Expr* end = member(v, vec_off(HookId::vec_size), pt);
+    return comma(pre, all ? assign(end, member(v, vec_off(HookId::vec_data), pt))
+                          : compound_assign(ExprKind::Sub, end, int_lit(1, int_type), loc));
 }
 
 Expr* Parser::bind_owning(Expr* s, Expr** pre) {
@@ -1233,21 +1275,17 @@ Expr* Parser::vec_append(Expr* v, const Function<Expr*(Expr*)>& make_elem, SrcLo
         reloc->b = lib_call(
             HookId::lib_vec_reloc_copy,
             {var_ref(np, loc), member(vv(), vec_off(HookId::vec_data), ptr(et)),
-             member(vv(), vec_off(HookId::vec_size), long_type), var_ref(slot, loc)},
+             cast(vec_size(vv()), long_type), var_ref(slot, loc)},
             loc
         );
     else
         reloc->b =
-            call(reloc_helper(et), {var_ref(np, loc), member(vv(), vec_off(HookId::vec_data), ptr(et)), member(vv(), vec_off(HookId::vec_size), long_type)}, loc);
+            call(reloc_helper(et), {var_ref(np, loc), member(vv(), vec_off(HookId::vec_data), ptr(et)), cast(vec_size(vv()), long_type)}, loc);
     reloc->c = cast(int_lit(0, int_type), void_type);
     seq = comma(seq, reloc);
-    seq = comma(
-        seq,
-        rt_call(
-            HookId::rt_vecx_finish, {cast(var_ref(pv, loc), ptr(void_type)), cast(var_ref(np, loc), ptr(void_type))},
-            loc
-        )
-    );
+    Vec<Expr*> finish{cast(var_ref(pv, loc), ptr(void_type)), cast(var_ref(np, loc), ptr(void_type))};
+    if (target_libcxx_layout) finish.push_back(int_lit(et->size, long_type));
+    seq = comma(seq, rt_call(HookId::rt_vecx_finish, finish, loc));
     return comma(seq, vec_slot(slot, loc));
 }
 
@@ -1529,18 +1567,18 @@ Expr* Parser::vector_method(Expr* v, StringView name, Vec<Expr*>& args, SrcLoc l
     if (name == "pop_back" && cxx() && elem_needs_dtor(et)) {
         Var* pv = new_temp(ptr(v->ty), loc);
         Expr* seq = assign(var_ref(pv, loc), addr_of(v));
-        seq = comma(seq, compound_assign(ExprKind::Sub, vec_size(deref(var_ref(pv, loc), loc)), int_lit(1, int_type), loc));
+        seq = comma(seq, vec_shrink(deref(var_ref(pv, loc), loc), false, loc));
         Expr* last = index(deref(var_ref(pv, loc), loc), vec_size(deref(var_ref(pv, loc), loc)), loc);
         return cast(comma(seq, destroy_any(last)), void_type);
     }
     if (name == "clear" && cxx() && elem_needs_dtor(et))
         if (Expr* r = owning_library_member(v, name, args, loc)) return r;
     if (name == "pop_back")
-        return cast(compound_assign(ExprKind::Sub, vec_size(v), int_lit(1, int_type), loc), void_type);
-    if (name == "clear") return cast(assign(vec_size(v), int_lit(0, ulong_type)), void_type);
+        return cast(vec_shrink(v, false, loc), void_type);
+    if (name == "clear") return cast(vec_shrink(v, true, loc), void_type);
     if (Expr* r = owning_observer(v, name, args, loc)) return r;
     if (Expr* d = name == "data" ? vec_data(v) : nullptr) return un(ExprKind::Cast, d->ty, d);
-    if (name == "capacity") return un(ExprKind::Cast, ulong_type, vec_word(v, HookId::vec_cap));
+    if (name == "capacity") return un(ExprKind::Cast, ulong_type, vec_count(v, HookId::vec_cap));
     if (name == "swap" && args.size() == 2 && et->kind == TypeKind::Bool)
         return bool_elem_swap(args[0], args[1], et, loc);
     if (name == "swap") return swap_bits(v, arg_at(args, 0), v->ty, loc);
@@ -3768,12 +3806,26 @@ bool Parser::builtin_call_name(StringView name) {
     return std::binary_search(std::begin(exact), std::end(exact), name);
 }
 
+// Follow object representations, including arrays and aggregate fields.
+// A data pointer's pointee is not part of the representation being copied.
+static bool contains_function_id(const Type* t) {
+    t = t->elem();
+    if (t->kind == TypeKind::Func || (t->is_ptr() && t->base->kind == TypeKind::Func)) return true;
+    if (!t->is_struct() || !t->sd) return false;
+    for (const BaseSpec& b : t->sd->bases)
+        if (contains_function_id(b.ty)) return true;
+    for (const Field& f : t->sd->fields)
+        if (contains_function_id(f.ty)) return true;
+    return false;
+}
+
 Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
     auto user_defined = [&](u32 sym) {
         const Entry* e = lookup(sym);
         if (e && e->kind == EntryKind::Template) return !in_runtime() || static_cast<TemplateDef*>(e->p)->runtime;
         if (!e || e->kind != EntryKind::Func || in_runtime()) return false;
         const Func* f = static_cast<Func*>(e->p);
+        if (lex_options.objc && !f->runtime) return true;
         if (f->extern_c && !f->body && !f->next_overload) {
             // An explicit import may deliberately replace a builtin such as sqrt.
             auto it = prog_.host_names.find(f);
@@ -3820,16 +3872,18 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
         for (usize k = 1; k < a.size(); ++k) e->args().push_back(cast(rvalue(a[k]), long_type));
         return e;
     }
-    if (name == "__builtin_ftl_fma") {
+    if (name == "__builtin_ftl_fma" || name == "__builtin_ftl_fmaf") {
+        bool f32 = name == "__builtin_ftl_fmaf";
+        Type* ty = f32 ? float_type : double_type;
         auto a = call_args();
+        if (a.size() != 3) fatal(loc, "{} expects 3 arguments", name);
         if (!target_ops().fma)
-            if (Func* soft = runtime_func("__ftl_fma_soft")) {
-                for (Expr*& x : a) x = cast(x, double_type);
+            if (Func* soft = runtime_func(f32 ? "fmaf" : "__ftl_fma_soft")) {
+                for (Expr*& x : a) x = cast(x, ty);
                 return call(soft, std::move(a), loc);
             }
-        Expr* e = mk(ExprKind::Fma, double_type, loc);
-        for (Expr* x : a) e->args().push_back(cast(x, double_type));
-        if (e->args().size() != 3) fatal(loc, "__builtin_ftl_fma expects 3 arguments");
+        Expr* e = mk(ExprKind::Fma, ty, loc);
+        for (Expr* x : a) e->args().push_back(cast(x, ty));
         return e;
     }
     if (name == "__builtin_ftl_round") {
@@ -3900,6 +3954,7 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
         Type* t = type_name();
         expect(Tok::RParen);
         if (t->kind == TypeKind::Void) fatal(loc, "second argument to 'va_arg' is of incomplete type 'void'");
+        if (parse_setup.android_c_runtime && fn_ && !((t->is_integer() || t->is_ptr()) && t->size <= 8)) prog_.va_typed.insert(fn_);
         bool two = (is_sf(t) && t->size == 16) || is_i128(t);
         i64 step = two ? 16 : 8;
         if (!cxx() && t->is_struct() && t->size > 8) step = (t->size + 7) / 8 * 8;
@@ -3931,6 +3986,15 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
             fatal(loc, "__builtin_bit_cast: source type '%s' (%u bytes) and destination type '%s' (%u bytes) differ "
                        "in size",
                   Types::display(x->ty).c_str(), x->ty->size, Types::display(t).c_str(), t->size);
+        // std::bit_cast instantiates in the bundled library, so this check
+        // must also run there. It bypasses the normal explicit-cast path.
+        if (parse_setup.macho_closed && cxx() && !unevaluated() && !is_dependent(t)
+            && !is_dependent(x->ty) && !same_type(unref(x->ty), unref(t))) {
+            if (contains_function_id(unref(x->ty)))
+                fatal(loc, "--macho-closed bit_cast cannot expose function IDs");
+            if (contains_function_id(unref(t)))
+                fatal(loc, "--macho-closed bit_cast cannot create native function pointers");
+        }
         if (x->ty->kind == TypeKind::Array) return pun(deref(cast(addr_of(x), ptr(t)), loc));
         x = rvalue(x);
         Var* tmp = new_temp(x->ty, loc);
@@ -3980,6 +4044,8 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
     if (nullary("__builtin_ftl_optimizing")) return int_lit(lex_options.optimize ? 1 : 0, bool_type, loc);
     if (nullary("__builtin_ftl_cxx26")) return int_lit(lex_options.cxx26 ? 1 : 0, bool_type, loc);
     if (name == "__builtin_ftl_callback" && peek(1).kind == Tok::LParen) {
+        if (parse_setup.macho_closed && !in_runtime())
+            fatal(loc, "--macho-closed cannot expose native callbacks");
         auto a = call_args();
         Expr* f = a.size() == 1 ? decay(rvalue(a[0])) : nullptr;
         if (f && f->kind == ExprKind::FuncRef) f = func_address(f->fn, loc);
@@ -3987,7 +4053,7 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
             fatal(loc, "'__builtin_ftl_callback' takes one pointer to a function");
         // Android C already uses loader-relocated addresses. The executable
         // callback adapter would pull thread startup into the shared library.
-        if (target_android && !parse_setup.android_cxx && !in_runtime()) return f;
+        if (native_elf_object() && !parse_setup.android_cxx && !in_runtime()) return f;
         fp_raw_.insert(sig_key(f->ty->base));
         return callback_address(f, loc);
     }

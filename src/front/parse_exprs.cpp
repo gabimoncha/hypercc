@@ -189,6 +189,8 @@ Expr* Parser::assignment() {
 
 [[gnu::noinline]] Expr* Parser::assignment_op(Expr* l, usize l0, usize lt, usize le) {
     SrcLoc loc = peek().loc();
+    if (objc_ready_ && !in_runtime()) [[unlikely]]
+        if (Expr* e = objc_assignment(l, loc)) return e;
     bool rhs_before = cxx() && has_exc_ && fn_ && temps_.size() >= lt && l->is_lvalue();
     Vec<Expr*> left;
     if (rhs_before) calls_in(l, left);
@@ -602,6 +604,8 @@ bool Parser::reachable_local(const Var* v) const { return fn_ && contains(fn_->l
 
 Expr* Parser::finish_cond(Expr* c, Expr* a, Expr* b, const CondSyntax& syntax) {
     auto [q0, a1, b_end, t0, t1, assign_after] = syntax;
+    if (objc_ready_) [[unlikely]]
+        objc_unify(a, b, &t1);
     auto folded_const_beside_lvalue = [&](const Expr* x, Expr* y) {
         return folded_var(x) && !y->xvalue
             && (designates_lvalue(y) || (folded_var(y) && !y->var->nttp && !x->var->nttp && !in_runtime()))
@@ -1401,6 +1405,7 @@ Expr* Parser::binary_expr(int min_prec, bool spaceship_rhs, int fold) {
             next();
             Expr* r = binary_expr(8, true);
             l = three_way(l, r, loc, true);
+            if (parse_setup.sdk_library && !in_runtime()) l = sdk_ordering(l, loc);
             continue;
         }
         if (p < 0 || p < min_prec) return l;
@@ -1444,7 +1449,7 @@ Expr* Parser::finish_binary(ExprKind op, Expr* l, Expr* r, const BinarySyntax& s
         l = condition(l);
         r = condition(r);
     }
-    if ((op == ExprKind::LogAnd || op == ExprKind::LogOr) && r1 > r0 && cxx() && fn_ && !l->ty->is_class()
+    if ((op == ExprKind::LogAnd || op == ExprKind::LogOr) && r1 > r0 && (cxx() || objc_ready_) && fn_ && !l->ty->is_class()
         && !r->ty->is_class()) {
         Expr* c = condition(l);
         if (op == ExprKind::LogOr) c = bin(ExprKind::Eq, cmp_type(), c, int_lit(0, int_type));
@@ -1730,7 +1735,9 @@ Expr* Parser::unary_full() {
                     pos_ = save;
                     break;
                 }
+                objc_bridge_ = 0;
                 t = type_name();
+                const u8 bridge = exchange(objc_bridge_, 0);
                 if (cxx() && (!is(Tok::RParen) || t->kind == TypeKind::Func)) {
                     pos_ = save;
                     break;
@@ -1762,6 +1769,8 @@ Expr* Parser::unary_full() {
                     if (Expr* pre = effects ? freeze_vla_bounds(t, loc) : nullptr)
                         return comma(pre, finish_cast(t, unary(), loc));
                 }
+                if (bridge) [[unlikely]]
+                    return objc_bridge(unary(), t, bridge, loc);
                 return finish_cast(t, unary(), loc);
             }
             break;
@@ -1941,6 +1950,8 @@ Expr* Parser::finish_unary(Tok op, Expr* a, const UnarySyntax& syntax) {
         }
         case Tok::Star: return deref(a, loc);
         case Tok::Amp: {
+            if (!objc_refs_.empty()) [[unlikely]]
+                a = objc_address(a, loc);
             if (a->kind == ExprKind::Int && a->ty->mem_of && unevaluated() && is_function_wrapper(a->ty->mem_of)) return a;
             if (a->kind == ExprKind::Member && a->bit_width && !sfinae_fails())
                 fatal(loc, "cannot take the address of a bit-field");
@@ -2070,6 +2081,8 @@ bool Parser::string_ref_from_value(Type* t, Expr* v) {
 }
 
 Expr* Parser::finish_cast(Type* t, Expr* v, SrcLoc loc) {
+    if (objc_ready_) [[unlikely]]
+        if (const ObjCType* o = objc_pointer(t); o && o->kind != ObjCType::Block) v = objc_block_object(v, loc);
     if (cxx() && t->kind == TypeKind::Ref && t->rref && v->is_lvalue() && same_type(Types::unqual(t->base), Types::unqual(v->ty))) {
         u8 vcv = (obj_const(v) ? Type::cv_const : 0) | (obj_vol(v) ? Type::cv_volatile : 0);
         return finish_named_cast(vcv & ~(t->pcv | t->base->cv) ? "const_cast" : "static_cast", t, v, loc);
@@ -2127,7 +2140,18 @@ Expr* Parser::finish_alloc_call(Vec<Expr*> args, const AllocCallSyntax& syntax) 
     if (args.empty()) fatal(loc, "no matching function for call to '{}()'", op);
     if (args.size() >= 2 && args.back()->ty->is_enum && args.back()->ty->size == 8)
         if (Expr* u = user_alloc(nullptr, op, args, loc)) return u;
-    if (alloc_ops_) {
+    if (parse_setup.itanium && args.size() == 2) {
+        // Direct calls, including those in std::allocator, use the operators
+        // that the platform compiler selects for the same call.
+        if (args[1]->ty->is_enum && args[1]->ty->size == 8) return itanium_alloc(op, {args[0]}, args[1], loc);
+        if (is_new && class_named(args[1]->ty, "nothrow_t") && !in_runtime())
+            fatal(loc, "--abi=itanium does not support nothrow operator new");
+        if (!is_new && !alloc_ops_ && args[1]->ty->is_integer())
+            return comma(cast(args[1], void_type), itanium_alloc(op, {args[0]}, nullptr, loc));
+    }
+    if (parse_setup.itanium && args.size() > 2 && !in_runtime())
+        fatal(loc, "--abi=itanium does not support this form of '{}'", op);
+    if (alloc_ops_ || (parse_setup.itanium && args.size() == 1)) {
         Type* cls = !global_q && fn_ && fn_->cls && fn_->cls->is_struct() ? fn_->cls : nullptr;
         Expr* u = user_alloc(cls, op, args, loc, !cls);
         if (!u && arr_op) u = user_alloc(nullptr, is_new ? "operator new" : "operator delete", args, loc, true);
@@ -2143,6 +2167,8 @@ Expr* Parser::finish_alloc_call(Vec<Expr*> args, const AllocCallSyntax& syntax) 
             if (u) return comma(cast(args[1], void_type), u);
         }
     }
+    if (parse_setup.apple_itanium && !in_runtime())
+        if (Expr* e = native_alloc_call(is_new, arr_op, args, loc)) return e;
     if (is_new && !args[0]->ty->is_ptr() && args.size() > 1 && args.size() <= 3) {
         static const u32 sym_handled = interner().intern("__ftl_new_handled");
         Expr *align = nullptr, *side_nt = nullptr;
@@ -2243,6 +2269,10 @@ Expr* Parser::field_of(Expr* e, u32 off, const Field* fd, bool xv, const SrcLoc*
 Expr* Parser::postfix_full(Expr* e) {
     for (;;) {
         SrcLoc loc = peek().loc();
+        if (objc_ready_ && (is(Tok::Dot) || is(Tok::Arrow) || is(Tok::LBrack)) && objc_pointer(e->ty)) [[unlikely]] {
+            e = objc_postfix(e, loc);
+            continue;
+        }
         if (accept(Tok::LBrack)) {
             Override gt(no_gt_, false);
             if (cxx() && e->ty->is_class()) {
@@ -2604,6 +2634,17 @@ Expr* Parser::finish_call(Expr* e, Vec<Expr*> args, const CallSyntax& syntax) {
     SrcLoc loc = syntax.loc;
     if (e->ty->kind == TypeKind::Void && e->ty->mem_of && e->kind == ExprKind::Comma) {
         Expr *obj = e->a, *pmf = e->b, *pre = nullptr;
+        if (parse_setup.apple_itanium && !unevaluated() && !in_pattern_) {
+            // A constant, such as a template argument, names its function.
+            // Any other member function pointer needs the native two words.
+            Expr* c = pmf;
+            while (c->kind == ExprKind::Cast) c = c->a;
+            Func* f = c->kind == ExprKind::Int && c->ival > 0 ? func_of_id(c->ival) : nullptr;
+            if (!f) fatal(loc, "--abi=itanium does not support calls through pointers to member functions");
+            Vec<Expr*> full{deref(upcast(obj, f->cls), loc)};
+            full.insert(full.end(), args.begin(), args.end());
+            return call_func(f, full, loc);
+        }
         bool fx_obj = has_effects(obj), fx_pmf = has_effects(pmf);
         if (cxx() && (fx_obj || fx_pmf)
             && ((fx_obj && fx_pmf) || any_of(args, [&](Expr* x) { return has_effects(x); }))) {
@@ -2623,6 +2664,8 @@ Expr* Parser::finish_call(Expr* e, Vec<Expr*> args, const CallSyntax& syntax) {
         return e;
     }
     if (is_function_wrapper(e->ty)) return call_function(e, args, loc);
+    if (objc_ready_)
+        if (const ObjCType* o = objc_pointer(e->ty); o && o->kind == ObjCType::Block) return objc_block_call(e, o->sig, std::move(args), loc);
     bool fp = e->ty->kind == TypeKind::Ptr && e->ty->base->kind == TypeKind::Func;
     if (fp || (e->kind == ExprKind::Deref && e->ty->kind == TypeKind::Func)) {
         Type* fty = fp ? e->ty->base : e->ty;
@@ -2664,6 +2707,8 @@ Expr* Parser::finish_arrow(Expr* e, SrcLoc loc) {
 }
 
 Expr* Parser::finish_incdec(Expr* e, bool inc, bool post, SrcLoc loc) {
+    if (!objc_refs_.empty()) [[unlikely]]
+        if (Expr* r = objc_incdec(e, inc, post, loc)) return r;
     if (cxx()) check_read_only(e, inc ? "increment" : "decrement");
     else c_check_read_only(e, inc ? "increment" : "decrement");
     if (cxx() && !in_runtime() && e->xvalue && e->ty->is_scalar())
@@ -3216,6 +3261,8 @@ void Parser::warn_deprecated_class(Type* ty, SrcLoc loc) {
 Expr* Parser::primary() {
     Tok k = peek().kind;
     if (k == Tok::IntLit || k == Tok::FloatLit || k == Tok::CharLit) return number_literal();
+    if (objc_ready_ && k == Tok::Ident) [[unlikely]]
+        if (Expr* r = objc_ident()) return r;
     if (k == Tok::Ident && !cxx() && peek(1).kind != Tok::ColonColon)
         if (Expr* r = primary_c_ident()) return r;
     if (k == Tok::Ident && cxx())
@@ -3988,6 +4035,8 @@ Expr* Parser::var_value(Var* v, SrcLoc loc, i64 entry_value) {
     if (in_contract()) [[unlikely]] return contract_var(v, loc);
     Expr* r = use_var(v, loc);
     if (entry_value == ref_nttp_const && r->kind == ExprKind::Var) r->ty = Types::qual(r->ty, r->ty->cv | Type::cv_const);
+    if (objc_ready_) [[unlikely]]
+        return objc_load(r, loc);
     return r;
 }
 
@@ -4065,12 +4114,24 @@ Expr* Parser::primary_full() {
         case Tok::KwTrue: next(); return int_lit(1, bool_type, loc);
         case Tok::KwFalse: next(); return int_lit(0, bool_type, loc);
         case Tok::KwNullptr: next(); return int_lit(0, nullptr_type, loc);
+        case Tok::At:
+            if (objc_ready_) return objc_at_expr(loc);
+            break;
+        case Tok::Caret:
+            if (objc_ready_ && !in_runtime()) return objc_block_literal(loc);
+            break;
         case Tok::LBrack:
+            if (objc_ready_ && !in_runtime() && (!cxx() || !lambda_ahead())) return objc_message(loc);
             if (cxx()) return lambda(loc);
             break;
         case Tok::LParen: return paren_primary(loc);
         case Tok::ColonColon: break;
         case Tok::Ident:
+            if (objc_ready_ && peek(1).kind == Tok::LParen) {
+                StringView id = interner().name(t.sym);
+                if (id == "__builtin_os_log_format" || id == "__builtin_os_log_format_buffer_size")
+                    return objc_log_format(loc, id == "__builtin_os_log_format_buffer_size");
+            }
             if (cxx() && !plain && is_ident(S_decltype) && peek(1).kind == Tok::LParen) {
                 if (toks_[closer(pos_ + 1) + 1].kind == Tok::ColonColon) {
                     usize save = pos_;
@@ -4276,13 +4337,17 @@ Expr* Parser::primary_full() {
             if (!me && cxx() && peek(1).kind == Tok::LParen)
                 if (Expr* r = complex_builtin(m, loc)) return r;
             bool mm = global && (m == "fmin" || m == "fmax");
-            if ((own || global) && !mm && !skip && peek(1).kind == Tok::LParen)
+            // A lazy library body can see a later host declaration alongside the
+            // bundled function. Its builtin still names the runtime implementation.
+            bool objc_builtin = lex_options.objc && lib && in_runtime();
+            if ((own || global || objc_builtin) && !mm && !skip && peek(1).kind == Tok::LParen)
                 if (Func* rf = runtime_func(m)) {
                     ++pos_;
                     return fn_ref(rf, loc);
                 }
             bool by_name = m == "abs" || m == "fabs" || m == "labs" || m == "llabs" || m == "sqrt" || m == "fmax"
-                        || m == "fmin" || m == "printf" || m == "fabsf" || m == "sqrtf";
+                        || m == "fmin" || m == "printf" || m == "fabsf" || m == "sqrtf"
+                        || (parse_setup.sdk_library && in_runtime() && runtime_func(m));
             if (skip || (own && !lib && !by_name)) {
             } else if ((me && (me->kind == EntryKind::Func || (cxx() && me->kind == EntryKind::Template && me->depth == 0 && rt_plain(me))))
                        || own || by_name) {
@@ -4831,8 +4896,15 @@ Expr* Parser::primary_full() {
             }
         }
         if (cls) {
+            usize member_at = pos_;
             if (Expr* q = qualified_member(cls, loc)) return q;
             if (Expr* m = no_qualified_member(cls, loc)) return m;
+            // An alias for a decltype of the template's own parameters has no
+            // class yet: `And<T, U>::value`.
+            if (in_pattern_ && class_template && !cls->is_class() && toks_[member_at].kind == Tok::Ident) {
+                pos_ = member_at + 1;
+                return dependent_value_ref(loc);
+            }
             pos_ = save;
         }
     }
@@ -4902,7 +4974,7 @@ Expr* Parser::primary_full() {
         return scalar_functional_cast(ty, parse_args(), loc);
     }
     if (cxx() && (name == "uncaught_exceptions" || name == "uncaught_exception") && peek(1).kind == Tok::LParen
-        && !(e && !e->rt)) {
+        && !(e && !e->rt) && !parse_setup.apple_itanium) {
         init_exceptions();
         next();
         parse_args();
@@ -5404,6 +5476,9 @@ Expr* Parser::finish_named_cast(StringView name, Type* ty, Expr* v, SrcLoc loc) 
         if (sfinae_fails()) return int_lit(0, unref(ty), loc);
         fatal(v->loc, "invalid 'static_cast' from type '{}' to type '{}'", Types::display(v->ty), Types::display(ty));
     }
+    // These reference casts can form a new glvalue without calling explicit_cast.
+    if (parse_setup.macho_closed && ty->kind == TypeKind::Ref && (name == "const_cast" || name == "reinterpret_cast"))
+        check_closed_cast(v, ty);
     if (name == "const_cast" && cxx()) {
         if (ty->kind == TypeKind::Ref)
             if (Var* o = folded_object(v)) v = use_var(o, loc);

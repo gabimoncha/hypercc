@@ -420,6 +420,48 @@ Expr* Parser::throw_to_terminate(Expr* e, SrcLoc loc) {
 }
 
 void Parser::exc_current_body() {
+    // Stored exceptions retain their complete object and type ID even outside
+    // a handler. Only emit RTTI and public base offsets if queried.
+    if (const Entry* e = std_entry(interner().intern("__ftl_exc_info")); e && e->kind == EntryKind::Func)
+        if (Func* f = static_cast<Func*>(e->p); f->runtime && f->referenced && !f->body && f->ty->params.size() == 3) {
+            Override in_info(fn_, f);
+            SrcLoc loc{};
+            if (f->params.empty()) {
+                for (Type* t : f->ty->params) f->params.push_back(new_var(0, t));
+                f->locals = f->params;
+            }
+            Stmt* body = mk_stmt(StmtKind::Block, loc);
+            for (usize i = 0; i < exc_types_.size(); ++i) {
+                Type* thrown = exc_types_[i];
+                Stmt* c = mk_stmt(StmtKind::If, loc);
+                c->expr = bin(ExprKind::Eq, int_type, var_ref(f->params[0], loc), int_lit(i64(i) + 1, int_type));
+                Stmt* hit = c->body = mk_stmt(StmtKind::Block, loc);
+                auto match = [&](Type* t, u32 offset) {
+                    Stmt* m = mk_stmt(StmtKind::If, loc);
+                    m->expr = bin(ExprKind::Eq, int_type, var_ref(f->params[1], loc), addr_of(typeid_object(t, loc)));
+                    m->body = expr_stmt(assign(deref(var_ref(f->params[2], loc), loc), int_lit(offset, long_type)), loc);
+                    hit->list().push_back(m);
+                };
+                match(thrown, 0);
+                if (thrown->is_class()) {
+                    // Owning library bases are stored as an intrinsic field.
+                    u32 off;
+                    if (Type* base = lib_base_type(thrown); base && catchable_base(base, thrown) && lib_base_of(base, thrown, &off))
+                        match(base, off);
+                    Vec<Type*> classes{thrown};
+                    for (usize k = 0; k < classes.size(); ++k)
+                        for (const BaseSpec& b : classes[k]->sd->bases) {
+                            if (contains(classes, b.ty)) continue;
+                            classes.push_back(b.ty);
+                            if (catchable_base(b.ty, thrown) && is_base_of(b.ty, thrown, &off)) match(b.ty, off);
+                        }
+                }
+                hit->list().push_back(return_of(cast(addr_of(typeid_object(thrown, loc)), f->ty->base), loc));
+                body->list().push_back(c);
+            }
+            body->list().push_back(return_of(cast(int_lit(0, long_type), f->ty->base), loc));
+            f->body = body;
+        }
     if (const Entry* te = std_entry(interner().intern("__ftl_exc_type_info")); te && te->kind == EntryKind::Func)
         if (Func* f = static_cast<Func*>(te->p); f->referenced && !f->body) {
             Func* saved = fn_;

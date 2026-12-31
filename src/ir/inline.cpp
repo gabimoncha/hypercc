@@ -1817,7 +1817,8 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
             program_vectors |= vector_insts[k] && (!g->is_runtime || g->declared_inline);
             if (!qualifies(k)) continue;
             i64 n = g->is_runtime && straight(*g) ? spliced_size(*g) : -1;
-            if (g->is_runtime ? n >= 0 && n <= 24 : g->always_inline && (straight(*g) || small_o0(*g))) {
+            if (g->is_runtime ? n >= 0 && (n <= 24 || (g->always_inline && n <= 128))
+                              : g->always_inline && (straight(*g) || small_o0(*g))) {
                 forced_set.insert(g);
                 if (g->is_runtime) spliced[g] = n;
             }
@@ -2984,12 +2985,13 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const 
         work.push_back(g);
     };
     for (const auto& [w, name] : m.host_exports) visit(w);
+    if (m.initializer) visit(m.initializer);
     for (const auto& [address, f] : m.callbacks) visit(f);
-#if defined(HYPERCC_ANDROID)
+    for (const auto& [f, t] : m.native_thunks)
+        if (t.target) visit(t.target);
     for (const Global& g : m.globals)
         for (const auto& r : g.relocs)
             if (r.callback && !r.callback->undefined) visit(r.callback);
-#endif
   again:
     while (!work.empty()) {
         Function* f = take_back(work);

@@ -38,26 +38,75 @@
              rt_vecx_finish = __ftl_vecx_finish, rt_vecx_slot = __ftl_vecx_slot, rt_x87_fabsl = __ftl_x87_fabsl,
              rt_x87_isinf_sign = __ftl_x87_isinf_sign, rt_x87_sqrtl = __ftl_x87_sqrtl)]];
 
+// A heap string keeps its allocation size with a flag in the capacity word.
+// __FTL_LIBCXX_LAYOUT 1 is libc++'s default little-endian string and 2 its
+// alternate one (Apple arm64), which already matches the private layout.
 #ifdef __cplusplus
 [[ftl::hooks(str_layout = __ftl_string, str_data = p, str_size = n, str_cap = cap)]]
 #endif
+#if __FTL_LIBCXX_LAYOUT == 1
+struct __ftl_string { long cap; long n; char* p; };
+#ifdef __cplusplus
+[[ftl::hooks(str_inline = __ftl_string_inline, str_inline_len = len, str_inline_data = c)]]
+struct __ftl_string_inline { unsigned char len; char c[23]; };
+#endif
+#define __FTL_SLONG(s) (*(unsigned char*)(s) & 1)
+#define __FTL_SLOCAL(s) ((char*)(s) + 1)
+#define __FTL_SLOCAL_BYTES 23
+#define __FTL_SLOCAL_N(s) ((long)(*(unsigned char*)(s) >> 1))
+#define __FTL_SLOCAL_SETN(s, n) (*(unsigned char*)(s) = (unsigned char)((n) << 1))
+#define __FTL_SROOM(s) ((s)->cap & ~1L)
+#define __FTL_SCAP(c) ((c) | 1L)
+// Does an allocation described by this capacity word hold n bytes?
+#define __FTL_SFITS(cap, n) ((n) < (cap))
+// The flag replaces the low bit of the allocation size.
+#define __FTL_SBYTES(c) (((c) + 15) & ~15L)
+#else
 struct __ftl_string { char* p; long n; long cap; };
 #ifdef __cplusplus
-[[ftl::hooks(str_inline = __ftl_string_inline, str_inline_len = len)]]
+[[ftl::hooks(str_inline = __ftl_string_inline, str_inline_len = len, str_inline_data = c)]]
 struct __ftl_string_inline { char c[23]; unsigned char len; };
+#endif
+#define __FTL_SLONG(s) (((signed char*)(s))[23] < 0)
+#define __FTL_SLOCAL(s) ((char*)(s))
+#define __FTL_SLOCAL_BYTES 24
+#define __FTL_SLOCAL_N(s) ((long)((unsigned char*)(s))[23])
+#define __FTL_SLOCAL_SETN(s, n) (((unsigned char*)(s))[23] = (unsigned char)(n))
+#define __FTL_SROOM(s) ((s)->cap & 0x7fffffffffffffffL)
+#define __FTL_SCAP(c) ((c) | (long)0x8000000000000000UL)
+#define __FTL_SFITS(cap, n) ((long)((unsigned long)(cap) - (unsigned long)(n)) < 0)
+#define __FTL_SBYTES(c) (c)
 #endif
 char* __ftl_sdata(struct __ftl_string* s) {
   char* p = s->p;
-  return ((signed char*)s)[23] < 0 ? p : (char*)s;
+  return __FTL_SLONG(s) ? p : __FTL_SLOCAL(s);
 }
+#if __FTL_LIBCXX_LAYOUT == 1
+long __ftl_slen(struct __ftl_string* s) { return __FTL_SLONG(s) ? s->n : __FTL_SLOCAL_N(s); }
+#else
 long __ftl_slen(struct __ftl_string* s) {
   long n = s->n;
   long b = ((unsigned char*)s)[23];
   return b >= 128 ? n : b;
 }
-long __ftl_scap(struct __ftl_string* s) { return s->cap < 0 ? (s->cap & 0x7fffffffffffffffL) - 1 : 22; }
+#endif
+long __ftl_scap(struct __ftl_string* s) { return __FTL_SLONG(s) ? __FTL_SROOM(s) - 1 : 22; }
 const char __ftl_sones[48] = "\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377";
 #define __FTL_SMASK(n) ((const unsigned long*)(__ftl_sones + 23 - (n)))
+#if __FTL_LIBCXX_LAYOUT == 1
+void __ftl_spad(struct __ftl_string* s, long n) {
+  __FTL_SLOCAL(s)[n] = 0;
+  __FTL_SLOCAL_SETN(s, n);
+}
+void __ftl_ssetlen(struct __ftl_string* s, long n) {
+  if (__FTL_SLONG(s)) {
+    s->n = n;
+    s->p[n] = 0;
+  } else {
+    __ftl_spad(s, n);
+  }
+}
+#else
 void __ftl_spad(struct __ftl_string* s, long n) {
   unsigned long* w = (unsigned long*)s;
   const unsigned long* m = __FTL_SMASK(n);
@@ -77,6 +126,7 @@ void __ftl_ssetlen(struct __ftl_string* s, long n) {
     w[2] = (w[2] & m[2]) | (unsigned long)n << 56;
   }
 }
+#endif
 void __ftl_sinit(struct __ftl_string* s) {
   s->p = 0;
 #if __SIZEOF_POINTER__ == 4

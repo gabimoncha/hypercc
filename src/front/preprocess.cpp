@@ -526,6 +526,9 @@ bool builtin_header(StringView name, bool cxx, bool angled) {
     if (linux_header(name)) return false;
     if (apple_header(name)) return true;
 #endif
+#if defined(FTL_ARCH_A64)
+    if (name == "arm_neon.h") return true;
+#endif
     if (known_system_header(name) || provided_linux_header(name)) return true;
     if (!cxx) return false;
     static constexpr StringView names[] = {"bits/stdc++.h", "cxxabi.h", "ftl/debug.h", "ftl/sha256.h",
@@ -2411,6 +2414,7 @@ struct Preprocessor {
             }
         }
         if (lex_options.strict_std) int_macro("__FTL_STRICT_STD", 1);
+        if (target_libcxx_layout) int_macro("__FTL_LIBCXX_LAYOUT", target_libcxx_layout);
         text_macros(version_macros().c_str());
         for (const char* text : {gnu_type_macros, gnu_compiler_macros, arch_macros, os_macros, gnu_float_macros})
             text_macros(text);
@@ -2940,6 +2944,8 @@ struct Preprocessor {
     }
     i64 query_value(StringView q, const String& arg, bool angled) const {
         i64 r = 0;
+        if (lex_options.objc)
+            if (i64 v = objc_query(q, arg); v >= 0) return v;
         if (q.starts_with("__has_include")) {
             if (program_files) {
                 static Mutex mu;
@@ -2974,7 +2980,7 @@ struct Preprocessor {
             r = Plugin::find(arg) != nullptr;
         } else if (q == "__has_builtin") {
             static const char* const lacks[] = {"__builtin_assoc_barrier", "__builtin_shufflevector", "__builtin_convertvector",
-                "__builtin_nondeterministic_value", "__builtin_debugtrap",
+                "__builtin_nondeterministic_value", "__builtin_debugtrap", "__builtin_available",
                 "__builtin_readcyclecounter", "__builtin_counted_by_ref", "__builtin_preserve_access_index",
                 "__builtin_allow_runtime_check", "__builtin_align_up", "__builtin_align_down", "__builtin_is_aligned",
                 "__builtin_is_cpp_trivially_relocatable", "__builtin_is_replaceable", "__builtin_is_within_lifetime",
@@ -3025,9 +3031,50 @@ struct Preprocessor {
             r = lex_options.cxx ? std::ranges::contains(cxx_features, StringView(arg))
                                 : std::ranges::contains(c_features, StringView(arg));
         } else if (q == "__has_attribute") {
-            r = known_gnu_attribute(attr_plain_name(arg));
+            // SDK headers need the attribute to define their availability macros.
+            r = known_gnu_attribute(attr_plain_name(arg)) || (lex_options.sdk_library && attr_plain_name(arg) == "availability");
         }
         return r;
+    }
+    // Report only what the Objective-C front end implements. -1: not an Objective-C question.
+    static i64 objc_query(StringView q, StringView arg) {
+        if (q.starts_with("__is_target_")) {
+            const bool mac = lex_options.apple_os <= 1, simulator = lex_options.apple_os == 7;
+            if (q == "__is_target_arch") return arg == "arm64" || arg == "aarch64";
+            if (q == "__is_target_vendor") return arg == "apple";
+            if (q == "__is_target_os") return arg == "darwin" || arg == (mac ? "macosx" : "ios") || (mac && arg == "macos");
+            return simulator && q == "__is_target_environment" && arg == "simulator";
+        }
+        if (q == "__has_builtin" && arg.starts_with("__is_target_")) return 1;
+        if (q == "__has_feature" || q == "__has_extension") {
+            if (arg == "objc_arc" || arg == "objc_arc_weak") return lex_options.objc_arc;
+            static const char* const features[] = {"blocks", "nullability", "nullability_on_arrays", "objc_fixed_enum",
+                "objc_generics", "objc_generics_variance", "objc_instancetype", "objc_kindof", "objc_class_property",
+                "objc_array_literals", "objc_dictionary_literals", "objc_boxed_expressions", "objc_subscripting",
+                "objc_nonfragile_abi", "objc_weak_class", "objc_bridge_id", "objc_bridge_id_on_typedefs", "objc_default_synthesize_properties", "objc_protocol_qualifier_mangling",
+                "attribute_availability", "attribute_availability_with_message", "attribute_availability_swift",
+                "attribute_availability_with_version_underscores", "attribute_availability_with_replacement",
+                "attribute_availability_tvos", "attribute_availability_watchos", "assume_nonnull", "cxx_fixed_enum",
+                "objc_property_explicit_atomic", "attribute_cf_consumed",
+                "attribute_availability_app_extension", "attribute_ns_returns_retained",
+                "attribute_ns_returns_not_retained", "attribute_cf_returns_retained",
+                "attribute_cf_returns_not_retained", "attribute_ns_consumes_self", "attribute_ns_consumed",
+                "attribute_unavailable_with_message", "attribute_deprecated_with_message", "enumerator_attributes",
+                "attribute_analyzer_noreturn"};
+            if (std::ranges::contains(features, arg)) return 1;
+        }
+        if (q == "__has_attribute") {
+            static const char* const attrs[] = {"availability", "weak_import", "unavailable", "objc_root_class", "objc_method_family",
+                "objc_requires_super", "objc_designated_initializer", "objc_returns_inner_pointer", "ns_returns_retained",
+                "ns_returns_not_retained", "ns_consumed", "ns_consumes_self", "cf_returns_retained",
+                "cf_returns_not_retained", "cf_consumed", "cf_audited_transfer", "noescape", "enum_extensibility",
+                "flag_enum", "swift_name", "swift_private", "swift_async", "swift_async_error", "ns_error_domain",
+                "objc_exception", "objc_bridge", "objc_bridge_related", "objc_bridge_mutable", "swift_wrapper",
+                "swift_newtype", "swift_error", "objc_dynamic", "objc_boxable", "diagnose_if_unused",
+                "objc_subclassing_restricted"};
+            if (std::ranges::contains(attrs, attr_plain_name(arg))) return 1;
+        }
+        return -1;
     }
     static bool known_gnu_attribute(StringView a) {
         static const char* const gnu[] = {"packed", "aligned", "always_inline", "noinline", "unused", "used", "cold",
@@ -3359,7 +3406,10 @@ struct Preprocessor {
             static_name("__has_builtin"), static_name("__has_attribute"),
             static_name("__has_feature"), static_name("__has_extension"), static_name("__has_embed"),
             static_name("__has_ftlc_plugin")};
-        return std::ranges::contains(queries, sym);
+        static const u32 targets[] = {static_name("__is_target_arch"), static_name("__is_target_vendor"),
+            static_name("__is_target_os"), static_name("__is_target_environment"),
+            static_name("__is_target_variant_os"), static_name("__is_target_variant_environment")};
+        return std::ranges::contains(queries, sym) || (lex_options.objc && std::ranges::contains(targets, sym));
     }
     Vec<u8> builtin_named;
     bool is_defined(u32 sym) {
@@ -3750,7 +3800,8 @@ struct Preprocessor {
         } else if (d == "error") {
             error(loc, "#error {}", directive_text());
             skip_line();
-        } else if (program_files && (d == "include" || d == "include_next")) {
+        } else if (program_files && (d == "include" || d == "include_next" || (lex_options.objc && d == "import"))) {
+            importing = d == "import";
             Vec<Token> raw;
             while (!at_line_end()) raw.push_back(in[i++]);
             Vec<Token> ex = expand_tokens(raw);
@@ -4378,7 +4429,7 @@ struct Preprocessor {
             if (seq[e].kind == Tok::RParen) {
                 Token v = t;
                 v.kind = Tok::IntLit;
-                v.suffix = SufLong;
+                v.suffix = lex_options.objc ? 0 : SufLong;
                 v.ival = query_value(interner().name(t.sym), arg, false);
                 dst->push_back(v);
                 k = e;
@@ -5030,6 +5081,7 @@ struct Preprocessor {
     void include_program_file(SrcLoc loc) {
         auto f = i32(in[i].ival);
         bool angle = in[i].suffix & 1, next = in[i].suffix & 2;
+        importing = in[i].suffix & 4;
         ++i;
         if (f == ProgramFiles::Unseen) {
             String name = lx.strings[in[i++].str].substr(1);
@@ -5039,6 +5091,8 @@ struct Preprocessor {
         skip_line();
         include_file(loc, f);
     }
+    // Objective-C #import enters a file once, guarded or not.
+    bool importing = false;
     void include_named(SrcLoc loc, const String& name, bool angle, bool next) {
         end_trial();
         i32 f = program_files->late(program_files->resolver, cur_file, name, angle, next);
@@ -5054,6 +5108,7 @@ struct Preprocessor {
         in = TokenSpan(v), i = 0;
     }
     void include_file(SrcLoc loc, i32 f) {
+        const bool import = exchange(importing, false);
         if (f == ProgramFiles::EmptyName) fatal(loc, "empty file name in #include");
         if (f < 0) fatal(loc, "'{}' file not found", program_files->missing[-3 - f]);
         if (in_args) fatal(loc, "#include among a macro's arguments is not supported by hypercc yet");
@@ -5063,6 +5118,7 @@ struct Preprocessor {
         once.resize(program_files->id_file.size()), guards.resize(program_files->id.size(), ~u32{0});
         if (sharing() && !shared_include(file, twin)) return;
         if (once[program_files->id[file]] || (guard_of(twin) && macros.contains(guards[twin]))) return;
+        if (import) once[program_files->id[file]] = 1;
         if (frames.size() >= 200) fatal(loc, "#include nested too deeply (200 levels)");
         if (sharing()) open_read(file);
         frames.push_back({in, i, cur_file, open_ifs.size(), std::move(own)});

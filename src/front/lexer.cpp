@@ -333,6 +333,13 @@ static void finish_tokens(
             put(t);
             continue;
         }
+        // A version such as 10.13.4 is a token of availability attributes and
+        // @available only. Every other parser rejects it.
+        if (StringView v(out.strings[at.str]); lex_options.objc && v.find_first_not_of("0123456789._") == StringView::npos
+                && (std::ranges::count(v, '.') == 2 || v.find('_') != StringView::npos)) {
+            put(at);
+            continue;
+        }
         auto it = relexed.find(at.str);
         if (it == relexed.end()) {
             String spelling = out.strings[at.str];
@@ -695,6 +702,23 @@ void lex_code(const StringView& code, SrcLoc at, LexResult& out, Vec<Token>& tok
 namespace Ftl {
 
 String spell_token(const LexResult& lx, const Token& t) { return spell_text(lx, t); }
+
+// Apple encodes a deployment version as major:16, minor:8, patch:8.
+u32 apple_version(const LexResult& lx, const Token& t) {
+    String text = spell_token(lx, t);
+    u32 part[3] = {}, n = 0;
+    bool digit = false;
+    for (char c : text) {
+        if (c >= '0' && c <= '9') {
+            part[n] = part[n] * 10 + u32(c - '0');
+            if (part[n] > (n ? 255u : 65535u)) fatal(t.loc(), "invalid version '{}'", text);
+            digit = true;
+        } else if ((c == '.' || c == '_') && n < 2 && digit) ++n, digit = false;
+        else fatal(t.loc(), "invalid version '{}'", text);
+    }
+    if (!digit) fatal(t.loc(), "invalid version '{}'", text);
+    return part[0] << 16 | part[1] << 8 | part[2];
+}
 
 bool exc_library_word(u32 sym) {
     static const auto syms = [] {

@@ -10,6 +10,9 @@ extern Word invoke(RawCallback);
 extern RawUnary get_byte(void), get_word(void);
 extern Word invoke_byte(RawUnary), invoke_word(RawUnary);
 extern int imports(void), copied(int);
+typedef Word (*Wide)(Word, Word, Word, Word, Word, Word, Word, Word, Word);
+extern Word stack_word(Word, Word, Word, Word, Word, Word, Word, Word, Word);
+extern Word dispatch_wide(Wide, Word);
 
 #define DIRTY 0xabcdef1200000000ul
 Word YGNodeHasBaselineFunc(void *p) { return DIRTY | 0xffffff00ul | (p != 0); }
@@ -23,6 +26,8 @@ Word peer(Word a, Word b, Word c) {
 }
 
 int main(void) {
+    if (stack_word(1, 2, 3, 4, 5, 6, 7, 8, DIRTY | 6) != 42 || dispatch_wide(stack_word, 6) != 42)
+        return 255;
     int errors = 0;
     if (widen(DIRTY | 0x80000002) != 0x80000002ul) errors |= 1;
     if (from_short(DIRTY | 0x2222ffd6) != 0xffffffd6ul ||

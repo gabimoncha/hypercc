@@ -9,7 +9,7 @@ namespace Ftl {
 
 #define FTL_HOOKS(X)                                                                                   \
     \
-    X(str_layout) X(str_data) X(str_size) X(str_cap) X(str_inline) X(str_inline_len)                   \
+    X(str_layout) X(str_data) X(str_size) X(str_cap) X(str_inline) X(str_inline_len) X(str_inline_data) \
     \
     X(vec_layout) X(vec_data) X(vec_size) X(vec_cap)                                                   \
     \

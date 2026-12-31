@@ -14,6 +14,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "driver/sdk_library.h"
 #include "backend/backend.h"
 #include "front/libimage.h"
 #include "plugin/emit.h"
@@ -243,27 +244,32 @@ struct Options {
     String dep_file, dep_target;
     String output = Ftl::target_os_windows ? "a.exe" : "a.out";
     Vec<String> include_dirs;
-    Vec<String> quote_dirs, system_dirs, after_dirs;
+    Vec<String> quote_dirs, system_dirs, after_dirs, framework_dirs;
+    String sysroot, min_os, min_os_flag;
     String predefs;
     Vec<Pair<String, String>> macro_prefix_map;
     u64 isa = 0;
     u64 max_memory = 0;
     i64 c_stdc_version = 202311;
-    enum class Lang : i8 { ByExtension, C, Cxx, Asm, AsmCpp };
+    enum class Lang : i8 { ByExtension, C, Cxx, Asm, AsmCpp, ObjC, ObjCxx };
     Vec<Lang> input_langs;
     String facts;
     String p1689_file, p1689_target;
     String plugin_out;
     String profile, pgo_train;
     String explicit_pie;
+    u32 macho_min = 0;
     int opt_level = 0;
     u32 quote_count = 0;
     u32 system_from = 0;
     Ftl::Backend::MachOPlatform macho_object = Ftl::Backend::MachOPlatform::None;
+    bool objc = false, objc_arc = false;
     bool explicit_static = false;
     bool no_glibc_bridge = false;
+    bool itanium = false;
     bool android_object = false;
     bool android_cxx = false;
+    bool android_c_runtime = false;
     bool level_default = false;
     bool level_given = false;
     bool deps_only = false;
@@ -279,6 +285,8 @@ struct Options {
     bool macho_cxx = false;
     bool macho_closed = false;
     bool macho_exceptions = false;
+    bool apple_itanium = false;
+    bool sdk_library = false;
     bool strip = false;
     bool c_before_c23 = false;
     bool gnu89_inline = false;
@@ -563,7 +571,9 @@ String target_topic() {
         t += "--emit-macho=<target>\tnative C object for arm64-ios, arm64-ios-simulator or arm64-macos\n"
              "--export=<name>\texport an external C definition in --emit-macho\n"
              "--macho-cxx\tallow C++ with extern \"C\" boundaries in --emit-macho\n"
-             "--macho-closed\tclosed C++ module with private state\n"
+             "--abi=itanium\twith -c, native C++ object that links with Clang++\n"
+             "-stdlib=libc++\tcompile the SDK's C++ library (needs --abi=itanium and -isysroot)\n"
+             "--macho-closed\tclosed C or C++ module with private state\n"
              "--macho-exceptions\tprivate exceptions inside noexcept closed modules\n";
     t += "-fsanitize=undefined\tcheck for undefined behavior while the program\n"
          "\truns (gcc's checks and names)\n"
@@ -645,7 +655,9 @@ String help_lines(StringView text, bool c) {
                     "  --android-lib=/path.so   link against an additional shared library\n"
                     "  -shared                  link with ld.lld from ANDROID_NDK_HOME (API 24)\n"
                     "  --android-object         write a PIC ELF relocatable object\n"
+                    "  --android-c-runtime      host heap and private C runtime for Android objects\n"
                     "  --android-cxx            isolated C++ with flat extern C noexcept exports\n", name.c_str());
+        std::puts("  --abi=itanium -c         native C++ ELF object (experimental)");
         std::exit(0);
     }
     auto topic_text = [&](const char* t) -> String {
@@ -718,11 +730,15 @@ String help_lines(StringView text, bool c) {
                           "--fix\tapply the fixes the diagnostics suggest\n"
                           "-j <n>\tuse <n> threads (default: one per core)\n",
                       c);
+    if constexpr (Ftl::target_is_x64 && Ftl::target_os_linux)
+        out += help_lines("--abi=itanium -c\tnative C++ ELF object (experimental)\n", c);
     if constexpr (Ftl::target_os_macos)
         out += help_lines("--emit-macho=<target>\tnative C object for arm64-ios, arm64-ios-simulator or arm64-macos\n"
                           "--export=<name>\texport an external C definition in --emit-macho\n"
                           "--macho-cxx\tallow freestanding C++ with extern \"C\" boundaries in --emit-macho\n"
-                          "--macho-closed\tclosed C++ module with private state\n"
+                          "--abi=itanium -c\tnative C++ object that links with Clang++\n"
+                          "-stdlib=libc++\tcompile the C++ library of the -isysroot SDK (with --abi=itanium)\n"
+                          "--macho-closed\tclosed C or C++ module with private state\n"
                           "--macho-exceptions\tprivate exceptions inside noexcept closed modules\n", c);
     out += String("\n") + H + "Topics" + R + " (" + name + " help <topic>):\n  ";
     for (auto [n, text] : help_topics) out += String(D) + n + R + "  ";
@@ -903,6 +919,77 @@ bool is_object_path(StringView p) {
     return p.ends_with(".o") || p.ends_with(".a") || p.ends_with(".obj") || p.ends_with(".lo");
 }
 
+// Objective-C needs the platform ABI, so it exists only in native objects. It reads Apple's own SDK headers.
+void objc_options(Options& o) {
+    for (usize k = 0; k < o.inputs.size(); ++k) {
+        StringView in = o.inputs[k];
+        Options::Lang& l = o.input_langs[k];
+        if (l == Options::Lang::ByExtension && in.ends_with(".m")) l = Options::Lang::ObjC;
+        if (l == Options::Lang::ByExtension && in.ends_with(".mm")) l = Options::Lang::ObjCxx;
+        bool cxx = l == Options::Lang::ObjCxx;
+        if (l != Options::Lang::ObjC && !cxx) continue;
+        o.objc = true;
+        l = cxx ? Options::Lang::Cxx : Options::Lang::C;
+    }
+    if (!o.objc) {
+        if (o.objc_arc || !o.framework_dirs.empty()) option_error("-fobjc-arc and -F require Objective-C input");
+        return;
+    }
+    using Platform = Ftl::Backend::MachOPlatform;
+    if (o.macho_object == Platform::None && !o.preprocess && !o.syntax_only)
+        option_error("Objective-C requires --emit-macho=arm64-macos, arm64-ios-simulator or arm64-ios");
+    if (o.inputs.size() != 1) option_error("Objective-C compiles one source per native object");
+    if (o.macho_cxx || o.macho_closed || o.macho_exceptions || !o.macho_exports.empty())
+        option_error("Objective-C objects use the platform ABI: --macho-cxx, --macho-closed, --macho-exceptions and "
+                     "--export do not apply");
+    if (Ftl::sanitize.checks || o.link.ssp || o.link.ssp_strong || o.link.ssp_all || o.link.hardened)
+        option_error("Objective-C objects do not support sanitizers or stack protection yet");
+    bool ios = o.macho_object == Platform::IOS || o.macho_object == Platform::IOSSimulator;
+    if (!o.min_os.empty()) {
+        if (o.min_os_flag.starts_with("-mmac") == ios)
+            option_error("'%s' does not match the --emit-macho platform", o.min_os_flag.c_str());
+        u32 part[3] = {}, n = 0;
+        bool digit = false, bad = false;
+        for (char c : o.min_os) {
+            if (c >= '0' && c <= '9') part[n] = part[n] * 10 + u32(c - '0'), digit = true, bad |= part[n] > 255;
+            else if (c == '.' && digit && n < 2) ++n, digit = false;
+            else bad = true;
+        }
+        if (bad || !digit) option_error("'%s': expected a version such as 16.0", o.min_os_flag.c_str());
+        o.macho_min = part[0] << 16 | part[1] << 8 | part[2];
+        if (o.macho_min < (ios ? 16u : 11u) << 16)
+            option_error("'%s': the minimum is %s", o.min_os_flag.c_str(), ios ? "iOS 16" : "macOS 11");
+    } else o.macho_min = (ios ? 16u : 11u) << 16;
+    u32 version = (o.macho_min >> 16) * 10000 + (o.macho_min >> 8 & 255) * 100 + (o.macho_min & 255);
+    String v = std::to_string(version), defs = "#define __OBJC__ 1\n#define __OBJC2__ 1\n#define OBJC_NEW_PROPERTIES 1\n"
+        "#define __BLOCKS__ 1\n#define __LITTLE_ENDIAN__ 1\n#define __DYNAMIC__ 1\n#define __APPLE_CPP__ 1\n"
+        "#define __OBJC_BOOL_IS_BOOL 1\n#define _FORTIFY_SOURCE 0\n"
+        // Documentation only: these words change neither code nor layout.
+        "#define _Nonnull\n#define _Nullable\n#define _Null_unspecified\n#define _Nullable_result\n#define __nonnull\n"
+        "#define __nullable\n#define __null_unspecified\n#define __kindof\n#define __covariant\n#define __contravariant\n"
+        // Foundation erases an ownership word that is not a macro.
+        "#define __strong __strong\n#define __weak __weak\n#define __autoreleasing __autoreleasing\n"
+        "#define __unsafe_unretained __unsafe_unretained\n"
+        "#define __CONSTANT_CFSTRINGS__ 1\n#define IBOutlet\n#define IBAction void\n#define IBInspectable\n"
+        "#undef __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__\n#undef __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__\n"
+        "#define __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ " + v + "\n#define "
+        + (ios ? "__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__ " : "__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ ") + v + "\n";
+    o.predefs = defs + o.predefs;
+    if (!o.sysroot.empty()) {
+        struct stat st{};
+        String include = o.sysroot + "/usr/include", frameworks = o.sysroot + "/System/Library/Frameworks";
+        if (stat(include.c_str(), &st) != 0) option_error("'-isysroot %s': no SDK there", o.sysroot.c_str());
+        o.after_dirs.push_back(std::move(include));
+        o.framework_dirs.push_back(std::move(frameworks));
+        o.framework_dirs.push_back(o.sysroot + "/System/Library/SubFrameworks");
+    }
+    framework_dirs = o.framework_dirs;
+    Ftl::lex_options.objc = true;
+    Ftl::lex_options.objc_arc = o.objc_arc;
+    Ftl::lex_options.apple_os = u8(o.macho_object);
+    Ftl::lex_options.apple_min = o.macho_min;
+}
+
 Options parse_args(int argc, char** argv) {
     Options o;
     IsaState isa;
@@ -969,6 +1056,12 @@ Options parse_args(int argc, char** argv) {
         else if (a == "-o" && i + 1 < argc) o.output = argv[++i], o.output_set = true;
         else if (a.starts_with("-o") && a.size() > 2) o.output = a.substr(2), o.output_set = true;
         else if (a == "-c") o.compile_only = true;
+        else if (Ftl::target_os_macos && a.starts_with("--abi=")) {
+            if (a != "--abi=itanium") option_error("expected --abi=itanium");
+            o.apple_itanium = true;
+        }
+        else if (Ftl::target_os_macos && a == "-stdlib=libc++") Ftl::lex_options.sdk_library = o.sdk_library = true;
+        else if (a == "--abi=itanium") o.itanium = true;
         else if (Ftl::target_os_macos && a == "--macho-cxx") o.macho_cxx = true;
         else if (Ftl::target_os_macos && a == "--macho-closed") o.macho_closed = true;
         else if (Ftl::target_os_macos && a == "--macho-exceptions") o.macho_exceptions = true;
@@ -1005,8 +1098,16 @@ Options parse_args(int argc, char** argv) {
         else if (Ftl::target_os_macos && a == "-arch" && i + 1 < argc) {
             if (StringView(argv[++i]) != "arm64")
                 option_error("'-arch %s': this hypercc builds arm64 programs only", argv[i]);
-        } else if (Ftl::target_os_macos && a == "-isysroot" && i + 1 < argc) ++i;
-        else if (Ftl::target_os_macos && a.starts_with("-mmacosx-version-min=")) continue;
+        } else if (Ftl::target_os_macos && a == "-isysroot" && i + 1 < argc) o.sysroot = argv[++i];
+        else if (Ftl::target_os_macos && (a == "-fobjc-arc" || a == "-fno-objc-arc")) o.objc_arc = a[2] == 'o';
+        else if (Ftl::target_os_macos && a == "-fblocks") continue;
+        else if (Ftl::target_os_macos && a.starts_with("-F") && (a.size() > 2 || i + 1 < argc))
+            o.framework_dirs.push_back(a.size() > 2 ? a.substr(2) : String(argv[++i]));
+        else if (Ftl::target_os_macos
+                 && (a.starts_with("-mmacosx-version-min=") || a.starts_with("-mmacos-version-min=")
+                     || a.starts_with("-mios-version-min=") || a.starts_with("-miphoneos-version-min=")
+                     || a.starts_with("-mios-simulator-version-min=")))
+            o.min_os = a.substr(a.find('=') + 1), o.min_os_flag = a;
         else if (!Ftl::target_is_x64 && a.starts_with("-mbranch-protection=")) {
             if (a != "-mbranch-protection=none" && !contains(ignored_hardening, a)) ignored_hardening.push_back(a);
         } else if (a == "-dumpmachine" || a == "-dumpversion" || a == "-dumpfullversion") {
@@ -1171,7 +1272,9 @@ Options parse_args(int argc, char** argv) {
         }
         else if (a.starts_with("-x") && (a.size() > 2 || i + 1 < argc)) {
             String l = a.size() > 2 ? a.substr(2) : String(argv[++i]);
-            if (l == "c" || l == "c-header" || l == "cpp-output") o.lang = Options::Lang::C;
+            if (Ftl::target_os_macos && l == "objective-c") o.lang = Options::Lang::ObjC;
+            else if (Ftl::target_os_macos && l == "objective-c++") o.lang = Options::Lang::ObjCxx;
+            else if (l == "c" || l == "c-header" || l == "cpp-output") o.lang = Options::Lang::C;
             else if (l == "c++" || l == "c++-header" || l == "c++-cpp-output") o.lang = Options::Lang::Cxx;
             else if (l == "none") o.lang = Options::Lang::ByExtension;
             else if (l == "assembler") o.lang = Options::Lang::Asm;
@@ -1308,6 +1411,7 @@ Options parse_args(int argc, char** argv) {
         else if (a == "--param" && i + 1 < argc) ++i;
         else if (a.starts_with("--param=")) continue;
         else if (Ftl::target_android && a == "--android-cxx") o.android_cxx = true;
+        else if (Ftl::target_android && a == "--android-c-runtime") o.android_c_runtime = true;
         else if (Ftl::target_android && (a == "-shared" || a == "--android-object")) {
             o.reactor = true;
             o.android_object = a == "--android-object";
@@ -1345,9 +1449,38 @@ Options parse_args(int argc, char** argv) {
         }
         else o.inputs.push_back(argv[i]), o.input_langs.push_back(o.lang);
     }
+    if (o.apple_itanium) {
+        if (!o.compile_only) option_error("--abi=itanium requires -c");
+        if (o.macho_cxx || o.macho_closed || o.macho_exceptions)
+            option_error("--abi=itanium replaces the --macho-cxx and --macho-closed modes");
+        if (o.inputs.size() != 1) option_error("--abi=itanium compiles one source file at a time");
+        if (o.macho_object == Ftl::Backend::MachOPlatform::None) o.macho_object = Ftl::Backend::MachOPlatform::MacOS;
+        if (!o.output_set) {
+            String in = o.inputs[0];
+            in = in.substr(in.rfind('/') + 1);
+            o.output = in.substr(0, in.rfind('.')) + ".o", o.output_set = true;
+        }
+        o.compile_only = false;
+        o.macho_cxx = o.macho_closed = true;
+        if (o.macho_object != Ftl::Backend::MachOPlatform::MacOS)
+            o.predefs.insert(0, String("#undef __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__\n#undef __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__\n"
+                                       "#define __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__ 160000\n"
+                                       "#define __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ 160000\n")
+                                    + (o.macho_object == Ftl::Backend::MachOPlatform::IOSSimulator ? "#define __APPLE_EMBEDDED_SIMULATOR__ 1\n" : ""));
+        if (o.sdk_library) {
+            // Compile the platform's own library so that its classes have
+            // the layouts and names every other object file uses.
+            if (const char* e = std::getenv("SDKROOT"); o.sysroot.empty() && e) o.sysroot = e;
+            if (o.sysroot.empty()) option_error("-stdlib=libc++ needs an SDK: use -isysroot <dir> or set SDKROOT");
+            o.system_dirs.push_back(o.sysroot + "/usr/include/c++/v1");
+            o.system_dirs.push_back(o.sysroot + "/usr/include");
+            o.predefs.insert(0, Ftl::sdk_library_prelude);
+        }
+    }
+    if (o.sdk_library && !o.apple_itanium) option_error("-stdlib=libc++ requires --abi=itanium");
     if (o.macho_exceptions && !o.macho_closed) option_error("--macho-exceptions requires --macho-closed");
     if (o.macho_closed) {
-        if (!o.macho_cxx) option_error("--macho-closed requires --macho-cxx");
+        if (o.macho_object == Ftl::Backend::MachOPlatform::None) option_error("--macho-closed requires --emit-macho");
         if (!o.macho_exceptions) o.predefs += "#undef __cpp_exceptions\n#undef __EXCEPTIONS\n";
     }
     if (o.macho_cxx && o.macho_object == Ftl::Backend::MachOPlatform::None)
@@ -1360,13 +1493,28 @@ Options parse_args(int argc, char** argv) {
             option_error("--emit-macho requires a native object build without -c, -g, PGO or other output modes");
         if (!o.output_set) o.output = "a.o", o.output_set = true;
     }
-    if (Ftl::target_android) {
+    if (o.itanium) {
+        if (!Ftl::target_android && !(Ftl::target_is_x64 && Ftl::target_os_linux))
+            option_error("--abi=itanium requires x86-64 Linux or Android ELF");
+        if (!o.compile_only || o.reactor || o.android_cxx || o.android_c_runtime || !o.android_imports.empty() || !o.exports.empty()
+            || !o.android_libs.empty() || o.assembly || o.preprocess || o.syntax_only || o.emit_ir || o.deps_only
+            || o.link.debug || o.pgo != Options::Pgo::None || !o.pgo_train.empty() || Ftl::sanitize.checks
+            || o.link.glibc_bridge || o.link.hardened || o.link.ssp || o.link.ssp_strong || o.link.ssp_all || trapv)
+            option_error("--abi=itanium requires uninstrumented -c without other output modes");
+        o.android_object = true;
+        o.link.pie = true;
+        o.pic = 2;
+        o.pie = 0;
+    } else if (Ftl::target_android) {
         if (!o.reactor || o.compile_only || o.assembly || !o.output_set)
             option_error("use -shared or --android-object and -o <file> for Android");
         if (o.android_object && !o.android_libs.empty()) option_error("--android-lib requires -shared");
-        if (o.android_cxx && (o.link.debug || o.pgo != Options::Pgo::None || !o.pgo_train.empty()
-                              || Ftl::sanitize.checks || o.emit_ir || o.preprocess || o.syntax_only || o.deps_only))
-            option_error("--android-cxx requires an uninstrumented Android object or shared library");
+        if (o.android_c_runtime && (!o.android_object || o.android_cxx))
+            option_error("--android-c-runtime requires --android-object with C input");
+        if ((o.android_cxx || o.android_c_runtime) && (o.link.debug || o.pgo != Options::Pgo::None
+                || !o.pgo_train.empty() || Ftl::sanitize.checks || o.emit_ir || o.preprocess || o.syntax_only || o.deps_only))
+            option_error(o.android_cxx ? "--android-cxx requires an uninstrumented Android object or shared library"
+                                       : "--android-c-runtime requires an uninstrumented Android object");
         if (o.link.hardened || o.link.ssp || o.link.ssp_strong || o.link.ssp_all)
             option_error("stack protection is unsupported on Android");
         o.link.pie = true;
@@ -1404,12 +1552,14 @@ Options parse_args(int argc, char** argv) {
     }
     if (stack_size) option_error("'--stack': expected --stack,<bytes>");
     if (o.inputs.empty()) usage("no input files", nullptr, true);
+    if (Ftl::target_os_macos) objc_options(o);
     for (usize k = 0; k < o.inputs.size(); ++k) {
         StringView in = o.inputs[k];
         usize slash = in.rfind('/');
         StringView base = slash == StringView::npos ? in : in.substr(slash + 1);
         bool by_ext = o.input_langs[k] == Options::Lang::ByExtension;
-        if (!Ftl::target_is_x64 && (o.input_langs[k] >= Options::Lang::Asm || (by_ext && asm_extension(base))))
+        if (!Ftl::target_is_x64 && (o.input_langs[k] == Options::Lang::Asm || o.input_langs[k] == Options::Lang::AsmCpp
+                                    || (by_ext && asm_extension(base))))
             Ftl::fatal("'%s': assembly source files are supported on x86-64 only (this hypercc targets %s)", o.inputs[k],
                        Ftl::target_name().c_str());
         if (by_ext && (base.ends_with(".so") || base.contains(".so.") || base.ends_with(".dylib")))
@@ -1550,6 +1700,9 @@ TextScan scan_text(StringView src, bool plugins = true) {
                 while (d < e && (*d == ' ' || *d == '\t')) ++d;
                 if (usize(e - d) >= 7 && std::memcmp(d, "include", 7) == 0)
                     r.includes.push_back(usize(d - 1 - b));
+                // Consumers skip eight characters from here to reach the name.
+                else if (Ftl::lex_options.objc && usize(e - d) >= 7 && std::memcmp(d, "import", 6) == 0 && d >= b + 2)
+                    r.includes.push_back(usize(d - 2 - b));
                 else if (StringView(q, usize(e - q)).starts_with("#pragma GCC ")) r.pragmas.push_back(usize(q - b));
                 continue;
             }
@@ -1843,6 +1996,8 @@ void add_implied_algorithm_header(StringView src, Vec<StringView>& headers) {
 PreludeSelection prelude_selection(StringView src, TextScan* scanned, bool cxx) {
     PreludeSelection sel;
     sel.scan = scanned ? std::move(*scanned) : scan_text(src);
+    // The SDK's headers define everything but what a compiler must provide.
+    if (Ftl::lex_options.sdk_library) return sel.headers = {"initializer_list", "new"}, sel;
     UnorderedSet<StringView> seen;
     usize a = 0;
     for (usize i : sel.scan.includes) {
@@ -3301,6 +3456,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
 
     LexResult lx;
     PreludeSelection sel = prelude_selection(src, spliced_known ? &spliced : nullptr, cxx || mixed);
+    // Platform-compatible vectors use the allocator-aware library template.
+    if (opt.itanium) sel.headers.push_back("@alloc");
     sel.all |= every_header;
     auto [img, img_size] = library_image();
     const char* lib_from = Ftl::debug_env().libimage ? "image (FTLC_LIBIMAGE)" : "image (embedded)";
@@ -3461,16 +3618,20 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Plugin::whole_program = !object;
     bool native_object = opt.macho_object != Backend::MachOPlatform::None;
     parse_setup.macho_object = native_object;
-    if (cxx && !opt.macho_exports.empty())
+    if (cxx && !opt.macho_exports.empty() && !opt.apple_itanium)
         fatal("--export with --emit-macho supports C sources only");
     parse_setup.macho_exports = opt.macho_exports.empty() ? nullptr : &opt.macho_exports;
     parse_setup.macho_closed = opt.macho_closed;
     parse_setup.macho_exceptions = opt.macho_exceptions;
+    parse_setup.itanium = opt.itanium;
     parse_setup.android_cxx = opt.android_cxx;
+    parse_setup.android_c_runtime = opt.android_c_runtime;
+    parse_setup.apple_itanium = opt.apple_itanium;
+    parse_setup.sdk_library = opt.sdk_library;
     parse_setup.android_imports = opt.android_imports.empty() ? nullptr : &opt.android_imports;
-    parse_setup.main_optional = opt.assembly || object || opt.reactor || native_object;
+    parse_setup.main_optional = opt.assembly || object || opt.reactor || native_object || opt.itanium;
     Program prog = parse(lx, user_start, cxx);
-    if (Ftl::target_android && prog.main) fatal("Android shared libraries cannot define main");
+    if (Ftl::target_android && !opt.itanium && prog.main) fatal("Android shared libraries cannot define main");
     if (opt.test_crash == 1) raise(SIGSEGV);
     if (opt.test_crash == 2) Ftl::fatal("internal: a check failed (--test-crash=internal)");
     Vec<Token>().swap(lx.tokens);
@@ -3553,26 +3714,36 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         erase_if(prog.roots, [](const Func* f) { return f->runtime; });
         if (!prog.weak_addrs.empty()) fatal("--android-cxx does not support weak function pointers");
     }
-    if (native_object) {
+    // An Objective-C object exports every external definition and runs in a
+    // process that owns startup, so only the runtime's own roots go.
+    if (native_object && opt.objc) erase_if(prog.roots, [](const Func* f) { return f->runtime; });
+    if (native_object && !opt.objc) {
         if (prog.main) fatal("--emit-macho requires sources without main");
-        if (opt.macho_closed && !cxx) fatal("--macho-closed requires C++");
+        if (opt.macho_exceptions && !cxx) fatal("--macho-exceptions requires C++");
         if (opt.macho_closed && !opt.macho_exceptions && prog.exc_active)
-            fatal("--macho-closed does not support exceptions without --macho-exceptions");
+            fatal(opt.apple_itanium ? "--abi=itanium does not support exceptions" : "--macho-closed does not support exceptions without --macho-exceptions");
         if (cxx && !opt.macho_cxx) fatal("--emit-macho requires --macho-cxx for C++ sources");
-        if (cxx) {
-            // Inside the module C++ types are private. At its boundary accept
-            // only arithmetic values and direct pointers to them or void.
+        if ((cxx || opt.macho_closed) && !opt.apple_itanium) {
+            // Keep aggregates and function IDs private. Closed C accepts
+            // only arithmetic values and direct pointers to them.
             auto scalar = [](const Type* t) {
                 return t->is_arith() && !t->is_enum && !t->mem_of && !t->bitw && t->size <= 8;
             };
             auto flat = [&](const Type* t) {
                 return scalar(t) || (t->is_ptr() && !t->mem_of && !t->nullp
-                                     && ((!opt.macho_exceptions && t->base->kind == TypeKind::Void) || scalar(t->base)));
+                                     && ((cxx && !opt.macho_exceptions && t->base->kind == TypeKind::Void) || scalar(t->base)));
             };
             UnorderedSet<u32> boundary;
             for (const auto& [f, names] : prog.host_names) {
                 if (opt.macho_closed && (names[0] || names[1] || !names[2] || f->ty->base->is_ptr()))
                     fatal(f->loc, "--macho-closed forbids user imports and pointer results");
+                if (!cxx) {
+                    if (f->runtime || (f->attrs & FnAttr::Internal) || f->ty->noproto || f->va || f->ty->variadic
+                        || (f->ty->base->kind != TypeKind::Void && !scalar(f->ty->base))
+                        || !std::ranges::all_of(f->ty->params, flat))
+                        fatal(f->loc, "--macho-closed requires a fixed flat C signature");
+                    continue;
+                }
                 if (!f->extern_c || f->cls || f->tmpl_inst || (f->attrs & FnAttr::Internal))
                     fatal(f->loc, "--macho-cxx requires extern \"C\" imports and exports");
                 if (!boundary.insert(f->name).second)
@@ -3588,7 +3759,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         }
         // The embedding process owns initialization, TLS and exit. Only lower named exports and their callees.
         erase_if(prog.roots, [](const Func* f) { return f->runtime; });
-        if (prog.roots.empty()) fatal("--emit-macho requires a definition with export_name");
+        if (prog.roots.empty() && !opt.apple_itanium) fatal("--emit-macho requires a definition with export_name");
         for (Func* f : prog.roots) {
             auto it = prog.host_names.find(f);
             if (it == prog.host_names.end() || !it->second[2] || !f->body)
@@ -3599,24 +3770,66 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 fatal(f->loc, "--emit-macho cannot expose function IDs. Take the address of an export in the host");
         for (auto& [f, names] : prog.host_names) {
             const Type* result = f->ty->base;
+            if (opt.apple_itanium) break;
             if (result->kind == TypeKind::Ptr && result->base->kind == TypeKind::Func)
                 fatal(f->loc, "--emit-macho cannot return a function ID as a native callback. Use export_name");
         }
-        if (opt.macho_closed) {
+    }
+    if (native_object) {
+        if (opt.macho_closed || opt.objc) {
             // Replace only bundled definitions. Resolve these as typed host
             // calls before IR reachability can pull in executable-only state.
             for (Func* f : prog.funcs) {
                 if (!f->runtime || f->user_def || f->link || f->cls) continue;
                 StringView n = interner().name(f->name);
+                // Native backtraces contain Itanium names from the whole process.
+                if (opt.objc && (n == "__cxa_demangle" || n == "__ftl_demangle") && f->ty->params.size() == 4) {
+                    f->body = nullptr;
+                    prog.host_names[f][1] = interner().intern("__cxa_demangle") + 1;
+                    continue;
+                }
                 if (!f->c_runtime && n != "__ftl_uncaught" && n != "__ftl_terminate_report") continue;
                 StringView host;
+                if (opt.macho_closed && !cxx) {
+                    static constexpr StringView native[] = {
+                        "getenv", "localtime", "localtime_r", "gmtime_r", "pthread_self",
+                        "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh",
+                        "asinh", "acosh", "atanh", "pow", "exp", "log", "log2", "log10", "sqrt", "fmod",
+                        "trunc", "ceil", "floor", "arc4random_buf", "strcmp", "strncmp", "strspn", "strcspn",
+                        "strrchr", "strchr", "memcmp", "strnlen", "atoi"
+                    };
+                    if (std::ranges::contains(native, n)) host = n;
+                    if (n == "malloc_usable_size") host = "malloc_size";
+                    if (n == "memalign") host = "hypercc_macho_aligned_alloc";
+                    if (n == "__ftl_gettid") host = "hypercc_macho_gettid";
+                    if (n == "__ftl_macho.create") host = "hypercc_macho_create";
+                    if (n == "pthread_join") host = "hypercc_macho_join";
+                    if (n == "__ftl_before_stderr") host = "hypercc_macho_flush";
+                    if (n == "__ftl_mutex_lock") host = "os_unfair_lock_lock";
+                    if (n == "__ftl_mutex_unlock") host = "os_unfair_lock_unlock";
+                    if (n == "__ftl_mutex_trylock") host = "hypercc_macho_trylock";
+                    if (n == "dlopen") host = "hypercc_macho_dlopen";
+                    if (n == "dlsym") host = "hypercc_macho_dlsym";
+                    if (n == "dlclose") host = "hypercc_macho_dlclose";
+                    if (n == "dlerror") host = "hypercc_macho_dlerror";
+                } else if (opt.macho_closed) {
+                    static constexpr StringView trig[] = {"sin", "cos", "tan", "sinf", "cosf", "tanf"};
+                    if (std::ranges::contains(trig, n)) host = n;
+                }
                 if (n == "malloc" || n == "free" || n == "realloc" || n == "calloc"
                     || n == "abort" || n == "vprintf") host = n;
                 if (n == "aligned_alloc") host = "hypercc_macho_aligned_alloc";
+                // Closed C observes translated errno, separate from Darwin's.
+                if (opt.macho_closed && !cxx) {
+                    if (n == "malloc") host = "hypercc_macho_malloc";
+                    if (n == "calloc") host = "hypercc_macho_calloc";
+                    if (n == "realloc") host = "hypercc_macho_realloc";
+                    if (n == "aligned_alloc" || n == "memalign") host = "hypercc_macho_c_aligned_alloc";
+                }
                 if (n == "__ftl_free_later") host = "hypercc_macho_free_later";
                 if (n == "__ftl_str_usable") host = "malloc_size";
                 if (n == "__ftl_out_of_memory" || n == "__ftl_uncaught" || n == "__ftl_hard_index_die") host = "abort";
-                if (opt.macho_exceptions) {
+                if (opt.macho_exceptions || opt.objc) {
                     if (n == "__ftl_pure_virtual") host = "abort";
                     if (n == "__ftl_mutex_lock") host = "os_unfair_lock_lock";
                     if (n == "__ftl_mutex_unlock") host = "os_unfair_lock_unlock";
@@ -3627,16 +3840,32 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 if (n == "__ftl_assert_fail") host = "hypercc_macho_assert";
                 if (n == "vfprintf") host = "hypercc_macho_vfprintf";
                 if (n == "__ftl_terminate_report") host = "hypercc_macho_terminate";
+                // The platform's C library, not a private copy of it. Memory
+                // and string primitives without state stay eligible for inlining.
+                if (opt.apple_itanium) {
+                    if (host.starts_with("hypercc_macho_")) host = {};
+                    if (n == "__ftl_free_later") host = "free";
+                    if (n == "__ftl_mutex_lock") host = "os_unfair_lock_lock";
+                    if (n == "__ftl_mutex_unlock") host = "os_unfair_lock_unlock";
+                    if (n == "__ftl_guard_acquire") host = "__cxa_guard_acquire";
+                    if (n == "__ftl_guard_release") host = "__cxa_guard_release";
+                    if (n == "__ftl_guard_abort") host = "__cxa_guard_abort";
+                    if (n == "__ftl_assert_fail" || n == "__ftl_terminate_report") host = "abort";
+                    if (host.empty() && !n.starts_with("__") && !f->va && !inlined_c_function(n)) host = n;
+                }
+                // libSystem provides the C library that a builtin call names.
+                if (opt.objc && n == "__ftl_clock_gettime") host = "hypercc_macho_clock_gettime";
+                if (opt.objc && host.empty() && !n.starts_with("_") && !f->ty->variadic && !f->hidden) host = n;
                 if (host.empty()) continue;
                 f->body = nullptr;
                 prog.host_names[f][1] = interner().intern(host) + 1;
             }
         }
-    } else if (!prog.main && !opt.assembly && !opt.reactor) {
+    } else if (!prog.main && !opt.assembly && !opt.reactor && !opt.itanium) {
         link_again(prog, {}, "main");
         fatal("undefined reference to 'main'");
     }
-    if (!prog.main && !native_object)
+    if (!prog.main && !native_object && !opt.itanium)
     {
         auto exported = [&](const Func* f) {
             auto it = prog.host_names.find(const_cast<Func*>(f));
@@ -3657,12 +3886,12 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     }
 
     IR::LowerOptions lo;
-    lo.freestanding_cxx = native_object && cxx;
+    lo.freestanding_cxx = native_object && cxx && !opt.objc;
     lo.lifetime_marks = opt.opt_level > 0;
     lo.strict_aliasing = opt.link.strict_aliasing && !lx.may_alias;
     lo.debug = opt.link.debug || !opt.facts.empty();
     lo.debug_vars = opt.link.debug && opt.opt_level == 0;
-    lo.call_scan = opt.opt_level == 0 && !opt.android_cxx && !opt.macho_exceptions;
+    lo.call_scan = opt.opt_level == 0 && !opt.android_cxx && !opt.android_c_runtime && !opt.itanium && !opt.macho_exceptions;
     lo.nonnull = opt.opt_level >= 2 && !sanitize.checks && opt.link.delete_null_checks;
     Vec<String> unit_names;
     if (units && units->size() > 1) {
@@ -3684,27 +3913,36 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (!dropped_members.empty()) IR::undefined_vars_hook = [] { link_again(*linked, {}); };
     IR::Module mod = IR::lower(prog, lo);
 #if defined(FTL_OS_MACOS)
+    if (opt.macho_exceptions || opt.objc) Backend::macho_threaded_runtime(mod);
     if (opt.macho_exceptions) Backend::macho_exception_runtime(mod, prog);
+    if (opt.macho_closed && !cxx) Backend::macho_c_runtime(mod);
+    if (opt.objc) Backend::macho_import_globals(mod);
+#endif
+#if defined(HYPERCC_ELF_OBJECT)
+    if (opt.itanium) Backend::itanium_runtime(mod);
 #endif
 #if defined(HYPERCC_ANDROID)
-    if (opt.android_cxx) Backend::android_cxx_runtime(mod, opt.opt_level >= 3);
+    if (opt.android_cxx || opt.android_c_runtime || (opt.itanium && target_ndk_sysv))
+        Backend::android_runtime(mod, opt.opt_level >= 3);
 #endif
     if (native_object) {
+        const char* mode = opt.apple_itanium ? "--abi=itanium" : "--macho-closed";
         // Check the export graph before whole-program folding can turn an
         // unknown function ID or an executable runtime global into zero.
         for (const Func* f : reached) {
-            if (opt.macho_closed && f->runtime) {
+            if ((opt.macho_closed || opt.objc) && f->runtime) {
                 StringView n = interner().name(f->name);
                 if (n == "set_terminate" || n == "get_terminate")
                     fatal("--macho-closed does not support custom terminate handlers");
             }
-            if (f->dispatch_of() && !opt.macho_exceptions)
+            if (f->dispatch_of() && !opt.macho_exceptions && !opt.objc && !opt.apple_itanium)
                 fatal("--macho-cxx does not support virtual dispatch");
-            if (f->dispatcher && !opt.macho_closed)
+            if (f->dispatcher && !opt.macho_closed && !opt.objc)
                 fatal("--emit-macho does not support indirect calls. Register an export_name callback in the host");
         }
         for (const IR::Function* f : mod.funcs) {
-            if (opt.macho_closed && f->c_runtime) {
+            // An SDK header can define a C library function inline.
+            if ((opt.macho_closed || (opt.objc && !f->user_body)) && f->c_runtime) {
                 // Only self-contained pieces of the bundled library may run
                 // without the executable's allocator, thread state or startup.
                 static constexpr StringView helpers[] = {
@@ -3723,6 +3961,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                     "__ftl_str_cstr", "__ftl_str_eq", "__ftl_str_eq_heap", "__ftl_str_free", "__ftl_str_set",
                     "__ftl_str_set_cstr", "__ftl_str_set_slow", "__ftl_um_alloc", "__ftl_um_alloc_aligned",
                     "__ftl_um_node_free", "__ftl_um_str_usable_for", "__ftl_um_vec_set_capacity", "__ftl_vec_alloc",
+                    "__ftl_str_is_heap", "__ftl_vec_adopt", "__ftl_vec_count", "__ftl_vec_room", "__ftl_vec_set_count",
                     "__ftl_vec_alloc_aligned", "__ftl_vec_copy", "__ftl_vec_drop", "__ftl_vec_erase",
                     "__ftl_vec_fill_copy", "__ftl_vec_free", "__ftl_vec_insert_copy", "__ftl_vec_insert_gap",
                     "__ftl_vec_push_slot", "__ftl_vec_regrow_zeroed", "__ftl_vec_reserve", "__ftl_vec_resize",
@@ -3732,36 +3971,68 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                     "__builtin_expect", "__ftl_str_eq_raw", "__ftl_str_cat", "__ftl_str_cat_slow",
                     "__ftl_str_append_raw", "__ftl_str_append_slow"
                 };
+                static constexpr StringView c_helpers[] = {
+                    "CPU_COUNT", "CPU_COUNT_S", "S_ISDIR", "S_ISLNK", "S_ISREG",
+                    "__FTL_NR_clock_gettime", "__FTL_NR_close", "__FTL_NR_faccessat", "__FTL_NR_faccessat2",
+                    "__FTL_NR_fchmod", "__FTL_NR_fchown", "__FTL_NR_fcntl", "__FTL_NR_fstat", "__FTL_NR_fstatfs",
+                    "__FTL_NR_fsync", "__FTL_NR_ftruncate", "__FTL_NR_getcwd", "__FTL_NR_geteuid", "__FTL_NR_getpid",
+                    "__FTL_NR_getrlimit", "__FTL_NR_gettimeofday", "__FTL_NR_mkdirat", "__FTL_NR_mmap", "__FTL_NR_munmap",
+                    "__FTL_NR_nanosleep", "__FTL_NR_newfstatat", "__FTL_NR_openat", "__FTL_NR_pread64", "__FTL_NR_pwrite64",
+                    "__FTL_NR_read", "__FTL_NR_readlinkat", "__FTL_NR_sched_getaffinity", "__FTL_NR_statfs",
+                    "__FTL_NR_unlinkat", "__FTL_NR_utimensat", "__FTL_NR_write",
+                    "__builtin_bswap16", "__builtin_bswap32", "__builtin_expect", "__builtin_ftl_mulhi_u64",
+                    "__builtin_popcountl", "__builtin_popcountll", "__ftl_and", "__ftl_auxv_entry", "__ftl_auxval",
+                    "__ftl_clock_gettime", "__ftl_cmp_diff", "__ftl_compare", "__ftl_digit36", "__ftl_hcmp",
+                    "__ftl_hswap", "__ftl_isspace", "__ftl_mac_at", "__ftl_mac_bits", "__ftl_mac_dir",
+                    "__ftl_mac_errno", "__ftl_mac_len", "__ftl_mac_path", "__ftl_mac_ret", "__ftl_mac_stat_out",
+                    "__ftl_mac_sysctl", "__ftl_msort2", "__ftl_msort3", "__ftl_phys_pages", "__ftl_qheapsort",
+                    "__ftl_qmove", "__ftl_qsort", "__ftl_span", "__ftl_strcmp_rest", "__ftl_strtou", "__ftl_sysret",
+                    "__ftl_u128_add", "__ftl_u128_and", "__ftl_u128_from", "__ftl_u128_lshr", "__ftl_u128_mk",
+                    "__ftl_u128_mul", "__ftl_zone_size", "access", "close", "fchmod", "fchown", "fcntl", "fstat",
+                    "fstatfs", "fsync", "ftruncate", "getcwd", "geteuid", "getpid", "gettimeofday", "lstat",
+                    "malloc_create_zone", "malloc_default_zone", "malloc_destroy_zone", "malloc_set_zone_name",
+                    "malloc_size", "malloc_zone_calloc", "malloc_zone_free", "malloc_zone_malloc", "malloc_zone_realloc",
+                    "malloc_zone_valloc", "mkdir", "mmap", "munmap", "nanosleep", "open", "pread", "pthread_create",
+                    "pthread_mutex_destroy", "pthread_mutex_init", "pthread_mutex_lock", "pthread_mutex_trylock",
+                    "pthread_mutex_unlock", "pthread_mutexattr_destroy", "pthread_mutexattr_init",
+                    "pthread_mutexattr_settype", "pwrite", "qsort", "read", "readlink", "rmdir", "sched_getaffinity",
+                    "stat", "strchrnul", "strtol", "sysconf", "sysctlbyname", "time", "unlink", "utimensat",
+                    "utimes", "write"
+                };
                 if (!std::ranges::contains(helpers, StringView(f->name))
-                    && !(opt.macho_exceptions && std::ranges::contains(exception_helpers, StringView(f->name))))
-                    fatal("--macho-closed unsupported runtime function '{}'", f->name);
+                    && (!opt.macho_closed || cxx || !std::ranges::contains(c_helpers, StringView(f->name)))
+                    && !(opt.apple_itanium && inlined_c_function(f->name))
+                    && !((opt.macho_exceptions || opt.objc) && std::ranges::contains(exception_helpers, StringView(f->name))))
+                    fatal("{} unsupported runtime function '{}'", opt.objc ? "Objective-C object:" : mode, f->name);
             }
             for (const IR::Inst* i : insts_of(*f)) {
                 if (i->op == IR::Op::Call && mod.host_imports.contains(i->callee)
                     && i->ops.size() != i->callee->params.size())
                     fatal("--emit-macho requires a complete prototype matching each imported call");
-                if (opt.macho_closed && i->op == IR::Op::GlobalAddr) {
+                if ((opt.macho_closed || opt.objc) && i->op == IR::Op::GlobalAddr) {
                     const auto& g = mod.globals[i->imm];
-                    if (g.tls) fatal("--macho-closed does not support TLS");
+                    if (g.tls) fatal("{} does not support TLS", mode);
                     // This flag is set by the executable's thread startup.
                     // Folding it to zero in a host library can elide synchronization.
-                    if (g.name == "__ftl_threaded" && !(opt.macho_exceptions && f->is_runtime))
+                    if (g.name == "__ftl_threaded" && !((opt.macho_exceptions || opt.objc) && f->is_runtime))
                         fatal("--macho-closed cannot infer host threading");
                 }
-                if (!opt.macho_closed && i->op == IR::Op::GlobalAddr)
+                if (!opt.macho_closed && !opt.objc && i->op == IR::Op::GlobalAddr)
                     fatal("--emit-macho supports text only. Cannot reference global '{}' in '{}'",
                           mod.globals[i->imm].name, f->name);
                 // iOS 16 still runs on arm64 devices without FEAT_LSE.
                 // The executable's CPU dispatch and fallback require startup state.
-                if (opt.macho_closed && i->op == IR::Op::Syscall) {
+                if ((opt.macho_closed || opt.objc) && i->op == IR::Op::Syscall) {
                     AsmOp op = asm_kind(i);
                     if (op == AsmOp::AtomicCas && ((asm_arg(i) & 15) == 4 || (asm_arg(i) & 15) == 8)) continue;
+                    if ((opt.apple_itanium || opt.objc) && op >= AsmOp::AtomicXchg && op <= AsmOp::AtomicXor) continue;
+                    if ((opt.apple_itanium || opt.objc) && op == AsmOp::AtomicCas) continue;
                     if (opt.macho_exceptions && op == AsmOp::AtomicXadd && (asm_arg(i) & 15) == 8) continue;
                     if (op != AsmOp::AtomicLoad && op != AsmOp::AtomicStore && op != AsmOp::Barrier
                         && op != AsmOp::Mfence && op != AsmOp::Trap)
-                        fatal("--macho-closed unsupported assembly or atomic operation in '{}'", f->name);
+                        fatal("{} unsupported assembly or atomic operation in '{}'", mode, f->name);
                 }
-                if (opt.macho_object == Backend::MachOPlatform::IOS && i->op == IR::Op::Syscall) {
+                if (opt.macho_object == Backend::MachOPlatform::IOS && i->op == IR::Op::Syscall && !opt.apple_itanium) {
                     AsmOp op = asm_kind(i);
                     if ((op >= AsmOp::AtomicXchg && op <= AsmOp::AtomicXor) || op == AsmOp::AtomicCas16)
                         fatal("--emit-macho=arm64-ios cannot guarantee LSE atomics on iOS 16 (in '{}')", f->name);
@@ -3818,10 +4089,11 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Backend::CodegenOptions co;
     co.macho_object = opt.macho_object;
     co.macho_closed = opt.macho_closed;
+    co.objc = opt.objc, co.macho_min = opt.macho_min;
     co.optimize = opt.opt_level > 0;
     co.isa = opt.isa;
     co.debug = opt.link.debug, co.input = opt.input, co.cxx = cxx;
-    co.symbols = opt.assembly || Ftl::target_android;
+    co.symbols = opt.assembly || native_elf_object();
     co.stack_protector = Ftl::stack_protector;
     co.frame_pointer = opt.link.frame_pointer;
     co.pie = opt.link.pie && !opt.link.glibc_bridge;
@@ -4216,7 +4488,7 @@ int main_on_large_stack(int argc, char** argv) {
         opt.dep_target = make_quote(source_stem(opt.input) + ".o");
     BuildCache::Config cache_cfg = BuildCache::config(cache_flag, false, opt.compile_only);
     Hash128 key, pack_key, related[2];
-    if (!target_android && cache_cfg.enabled && cache_key(opt, argc, argv, cache_cfg, key, pack_key, &related)) {
+    if (!target_android && !opt.itanium && cache_cfg.enabled && cache_key(opt, argc, argv, cache_cfg, key, pack_key, &related)) {
         static CacheSession session;
         session.key = key, session.command = pack_key, session.config = &cache_cfg;
         BuildCache::Result hit;
@@ -4399,7 +4671,11 @@ static int compile_sources(const Vec<const char*>& sources, int width, Compile&&
 
 int compile_main(Options& opt) {
     using namespace Ftl;
-    if (target_android)
+    if (opt.itanium) {
+        for (usize k = 0; k < opt.inputs.size(); ++k)
+            if (is_object_path(opt.inputs[k]) || input_lang(opt, opt.inputs[k], k) != Options::Lang::Cxx)
+                option_error("--abi=itanium requires C++ source input");
+    } else if (target_android)
         for (usize k = 0; k < opt.inputs.size(); ++k)
             if (input_lang(opt, opt.inputs[k], k) != (opt.android_cxx ? Options::Lang::Cxx : Options::Lang::C))
                 option_error(opt.android_cxx ? "--android-cxx requires C++ input" : "Android requires C input");
@@ -4508,6 +4784,11 @@ int compile_main(Options& opt) {
             usage("cannot specify '-o' with '-c' and several files", nullptr);
         auto one = [&](const char* in) {
             String out = opt.output_set ? opt.output : source_stem(in) + ".o";
+            if (opt.itanium) {
+                opt.input = in;
+                opt.output = out;
+                return compile(opt, nullptr, nullptr);
+            }
             Vec<Unit> units;
             units.push_back(unit_from_source(opt, in));
             opt.input = in;

@@ -236,8 +236,13 @@ template <class T, class D> auto operator<=>(const unique_ptr<T, D>& a, decltype
   return compare_three_way()(a.get(), static_cast<typename unique_ptr<T, D>::pointer>(nullptr));
 }
 struct __ftl_esft_base {
+#if __FTL_LIBCXX_LAYOUT
+  mutable void* __owner_obj = nullptr;
+  mutable long* __owner_cb = nullptr;
+#else
   mutable long* __owner_cb = nullptr;
   mutable void* __owner_obj = nullptr;
+#endif
   __ftl_esft_base() noexcept {}
   __ftl_esft_base(const __ftl_esft_base&) noexcept {}
   __ftl_esft_base& operator=(const __ftl_esft_base&) noexcept { return *this; }
@@ -246,56 +251,108 @@ struct __ftl_esft_base {
 };
 template <class T> class enable_shared_from_this;
 template <class X> X* __ftl_esft_of(const enable_shared_from_this<X>*);
+// shared_ptr and weak_ptr hold a pointer to the start of the control block.
+#if __FTL_LIBCXX_LAYOUT
+// The first three words are libc++'s __shared_weak_count: a vtable pointer and
+// both counts, each stored minus one. Either side may release the last owner,
+// so blocks of unknown origin are only reached through their vtable.
+struct __ftl_cb {
+  void* const* vt;
+  long n;
+  long w;
+  void (*op)(__ftl_cb*, int);
+  void* obj;
+  static inline __ftl_cb make(void (*op)(__ftl_cb*, int), void* obj);
+};
+enum { __ftl_cb_none = -1 };
+#else
 struct __ftl_cb {
   long n;
   void (*op)(__ftl_cb*, int);
   void* obj;
   long w;
+  static __ftl_cb make(void (*op)(__ftl_cb*, int), void* obj) { return {1, op, obj, 1}; }
 };
+enum { __ftl_cb_none = 0 };
+#endif
 extern int __ftl_threaded;
-inline void __ftl_cb_inc(long* n) {
+inline void __ftl_cb_count_inc(long* n) {
   if (__builtin_expect(__ftl_threaded, 0)) __builtin_ftl_asm(14 | 8 << 8, 0, n, 1L __FTL_ORDER(0));
   else ++*n;
 }
-inline bool __ftl_cb_inc_nz(long* n) {
+inline void __ftl_cb_inc(long* cb) { __ftl_cb_count_inc(&((__ftl_cb*)cb)->n); }
+inline void __ftl_cb_inc_weak(long* cb) { __ftl_cb_count_inc(&((__ftl_cb*)cb)->w); }
+inline long __ftl_cb_use_count(long* cb) {
+  return (long)__builtin_ftl_asm(11 | 8 << 8, 0, &((__ftl_cb*)cb)->n __FTL_ORDER(0)) - __ftl_cb_none;
+}
+#if __FTL_LIBCXX_LAYOUT
+inline void __ftl_cb_zero(__ftl_cb* b) { b->op(b, 0); }
+inline void __ftl_cb_zero_weak(__ftl_cb* b) { b->op(b, 1); }
+inline void __ftl_cb_dtor(__ftl_cb*) { __builtin_trap(); }
+inline const void* __ftl_cb_no_deleter(const __ftl_cb*, const void*) { return nullptr; }
+// Offset to top, no RTTI, both destructors, __on_zero_shared, __get_deleter
+// and __on_zero_shared_weak. Every writer stores the same words.
+inline void* __ftl_cb_vtable_words[7];
+inline void* const* __ftl_cb_vtable() {
+  void** const vt = __ftl_cb_vtable_words + 2;
+  if (__builtin_expect(!__builtin_ftl_asm(11 | 8 << 8, 0, (long*)vt __FTL_ORDER(2)), 0)) {
+    vt[1] = (void*)__builtin_ftl_callback(&__ftl_cb_dtor);
+    vt[2] = (void*)__builtin_ftl_callback(&__ftl_cb_zero);
+    vt[3] = (void*)__builtin_ftl_callback(&__ftl_cb_no_deleter);
+    vt[4] = (void*)__builtin_ftl_callback(&__ftl_cb_zero_weak);
+    __builtin_ftl_asm(12 | 8 << 8, 0, (long*)vt, (long)vt[1] __FTL_ORDER(3));
+  }
+  return vt;
+}
+__ftl_cb __ftl_cb::make(void (*op)(__ftl_cb*, int), void* obj) { return {__ftl_cb_vtable(), 0, 0, op, obj}; }
+inline void __ftl_cb_run(__ftl_cb* b, int op) {
+  if (b->vt == __ftl_cb_vtable()) b->op(b, op);
+  else ((void (*)(__ftl_cb*))b->vt[op ? 4 : 2])(b);
+}
+#else
+inline void __ftl_cb_run(__ftl_cb* b, int op) { b->op(b, op); }
+#endif
+inline bool __ftl_cb_inc_nz(long* cb) {
+  long* n = &((__ftl_cb*)cb)->n;
   if (__builtin_expect(__ftl_threaded, 0)) {
     long c = __builtin_ftl_asm(11 | 8 << 8, 0, n __FTL_ORDER(0));
-    while (c > 0) {
+    while (c > __ftl_cb_none) {
       long o = __builtin_ftl_asm(15 | 8 << 8, c, n, c + 1 __FTL_ORDER(4));
       if (o == c) return true;
       c = o;
     }
     return false;
   }
-  if (*n <= 0) return false;
+  if (*n <= __ftl_cb_none) return false;
   ++*n;
   return true;
 }
-__attribute__((noinline)) inline void __ftl_cb_free(__ftl_cb* b) { b->op(b, 1); }
+__attribute__((noinline)) inline void __ftl_cb_free(__ftl_cb* b) { __ftl_cb_run(b, 1); }
 inline void __ftl_cb_weak_release(long* n) {
   __ftl_cb* b = (__ftl_cb*)n;
   if (__builtin_expect(__ftl_threaded, 0)) {
-    if (__builtin_ftl_asm(14 | 8 << 8, 0, &b->w, -1L __FTL_ORDER(4)) == 1) __ftl_cb_free(b);
-  } else if (--b->w == 0) __ftl_cb_free(b);
+    if (__builtin_ftl_asm(14 | 8 << 8, 0, &b->w, -1L __FTL_ORDER(4)) == __ftl_cb_none + 1) __ftl_cb_free(b);
+  } else if (--b->w == __ftl_cb_none) __ftl_cb_free(b);
 }
 __attribute__((noinline)) inline void __ftl_cb_destroy_object(__ftl_cb* b) {
-  b->op(b, 0);
-  __ftl_cb_weak_release(&b->n);
+  __ftl_cb_run(b, 0);
+  __ftl_cb_weak_release((long*)b);
 }
 __ftl_esft_base::~__ftl_esft_base() {
   if (__owner_cb) __ftl_cb_weak_release(__owner_cb);
 }
 void __ftl_esft_base::__link(long* n, void* obj) {
-  if (!n || (__owner_cb && *__owner_cb > 0)) return;
-  __ftl_cb_inc(&((__ftl_cb*)n)->w);
+  if (!n || (__owner_cb && ((__ftl_cb*)__owner_cb)->n > __ftl_cb_none)) return;
+  __ftl_cb_inc_weak(n);
   if (__owner_cb) __ftl_cb_weak_release(__owner_cb);
   __owner_cb = n;
   __owner_obj = obj;
 }
-inline void __ftl_cb_release(long* n) {
+inline void __ftl_cb_release(long* cb) {
+  long* n = &((__ftl_cb*)cb)->n;
   if (__builtin_expect(__ftl_threaded, 0)) {
-    if (__builtin_ftl_asm(14 | 8 << 8, 0, n, -1L __FTL_ORDER(4)) == 1) __ftl_cb_destroy_object((__ftl_cb*)n);
-  } else if (--*n == 0) __ftl_cb_destroy_object((__ftl_cb*)n);
+    if (__builtin_ftl_asm(14 | 8 << 8, 0, n, -1L __FTL_ORDER(4)) == __ftl_cb_none + 1) __ftl_cb_destroy_object((__ftl_cb*)cb);
+  } else if (--*n == __ftl_cb_none) __ftl_cb_destroy_object((__ftl_cb*)cb);
 }
 template <class T> struct __ftl_cb_ptr {
   static void run(__ftl_cb* b, int op) {
@@ -309,10 +366,7 @@ template <class D> struct __ftl_cb_del {
   void (*call)(D&, void*);
   D d;
   template <class T> __ftl_cb_del(T* p, D dd) : call(&__ftl_cb_del::template del_as<T>), d(static_cast<D&&>(dd)) {
-    h.n = 1;
-    h.w = 1;
-    h.op = &__ftl_cb_del<D>::run;
-    h.obj = (void*)p;
+    h = __ftl_cb::make(&__ftl_cb_del<D>::run, (void*)p);
   }
   template <class T> static void del_as(D& d, void* p) {
     if constexpr (is_null_pointer_v<T>) d(nullptr);
@@ -335,7 +389,7 @@ template <class D> struct __ftl_cb_dhdr {
 template <class T, class D, class A> struct __ftl_cb_dela : __ftl_cb_dhdr<D> {
   A a;
   __ftl_cb_dela(T* p, D dd, const A& aa)
-      : __ftl_cb_dhdr<D>{{1, &__ftl_cb_dhdr<D>::run, (void*)p, 1}, &__ftl_cb_dela::run, static_cast<D&&>(dd)}, a(aa) {}
+      : __ftl_cb_dhdr<D>{__ftl_cb::make(&__ftl_cb_dhdr<D>::run, (void*)p), &__ftl_cb_dela::run, static_cast<D&&>(dd)}, a(aa) {}
   static void run(__ftl_cb* b, int op) {
     __ftl_cb_dela* s = (__ftl_cb_dela*)b;
     if (op) {
@@ -375,12 +429,7 @@ template <class T, class A, bool Ov> struct __ftl_cb_alloc {
   }
 };
 template <class Y> long* __ftl_cb_new(void* q) {
-  __ftl_cb* b = new __ftl_cb;
-  b->n = 1;
-  b->w = 1;
-  b->op = &__ftl_cb_ptr<Y>::run;
-  b->obj = q;
-  return &b->n;
+  return (long*)new __ftl_cb(__ftl_cb::make(&__ftl_cb_ptr<Y>::run, q));
 }
 template <class Y> long* __ftl_cb_own(void* q) {
   try {
@@ -391,7 +440,7 @@ template <class Y> long* __ftl_cb_own(void* q) {
     throw;
   }
 }
-template <class D, class T> long* __ftl_cb_del_new(T* q, D& d) { return &(new __ftl_cb_del<D>(q, static_cast<D&&>(d)))->h.n; }
+template <class D, class T> long* __ftl_cb_del_new(T* q, D& d) { return (long*)&(new __ftl_cb_del<D>(q, static_cast<D&&>(d)))->h; }
 template <class D, class T> long* __ftl_cb_del_own(T* q, D& d) {
   try {
     return __ftl_cb_del_new<D>(q, d);
@@ -456,7 +505,7 @@ class shared_ptr {
       else d(q);
       throw;
     }
-    __n = &b->h.n;
+    __n = (long*)&b->h;
   }
   template <class U, class D> requires(!is_same_v<D, default_delete<U>> && __ftl_sp_compat<U, T> && is_convertible_v<typename unique_ptr<U, D>::pointer, element_type*>)
   shared_ptr(unique_ptr<U, D>&& o) : __p(nullptr), __n(nullptr) {
@@ -566,7 +615,7 @@ class shared_ptr {
   template <class E = element_type> requires(!is_void_v<E> && !is_array_v<T>) E& operator*() const { return *__p; }
   template <class E = element_type> requires is_array_v<T> E& operator[](long i) const { return __p[i]; }
   element_type* get() const { return __p; }
-  long use_count() const { return __n ? (long)__builtin_ftl_asm(11 | 8 << 8, 0, __n __FTL_ORDER(0)) : 0; }
+  long use_count() const { return __n ? __ftl_cb_use_count(__n) : 0; }
   bool unique() const { return use_count() == 1; }
   void reset() { __release(); }
   template <class Y> requires __ftl_sp_ptr_ok<Y, T> void reset(Y* q) {
@@ -628,10 +677,10 @@ template <class T, bool Ov, class... A> shared_ptr<T> __ftl_make_shared1(A&&... 
     if constexpr (Ov) p = ::new ((void*)b->st) T;
     else p = ::new ((void*)b->st) T(static_cast<A&&>(a)...);
     g.b = nullptr;
-    b->h.n = 1, b->h.w = 1, b->h.op = &B::run, b->h.obj = (void*)p;
+    b->h = __ftl_cb::make(&B::run, (void*)p);
     shared_ptr<T> r;
     r.__p = p;
-    r.__n = &b->h.n;
+    r.__n = (long*)&b->h;
     r.__adopt();
     return r;
   }
@@ -721,6 +770,9 @@ template <class CD, class T> CD* get_deleter(const shared_ptr<T>& p) {
   using D = remove_cv_t<CD>;
   if (!p.__n) return nullptr;
   __ftl_cb* b = (__ftl_cb*)p.__n;
+#if __FTL_LIBCXX_LAYOUT
+  if (b->vt != __ftl_cb_vtable()) return nullptr;  // a deleter of the other compiler
+#endif
   if (b->op == &__ftl_cb_del<D>::run) return &((__ftl_cb_del<D>*)b)->d;
   if (b->op == &__ftl_cb_dhdr<D>::run) return &((__ftl_cb_dhdr<D>*)b)->d;
   return nullptr;
@@ -730,9 +782,7 @@ template <class T, bool Ov, class Al, class... Args> shared_ptr<T> __ftl_alloc_s
   typename __ftl_rebind_of<Al, B>::type ra(al);
   B* b = allocator_traits<decltype(ra)>::__alloc(ra, 1);
   ::new ((void*)&b->a) Al(al);
-  b->h.n = 1;
-  b->h.w = 1;
-  b->h.op = &B::run;
+  b->h = __ftl_cb::make(&B::run, nullptr);
   T* p;
   try {
     if constexpr (Ov) p = ::new ((void*)b->st) T;
@@ -744,7 +794,7 @@ template <class T, bool Ov, class Al, class... Args> shared_ptr<T> __ftl_alloc_s
   b->h.obj = (void*)p;
   shared_ptr<T> r;
   r.__p = p;
-  r.__n = &b->h.n;
+  r.__n = (long*)&b->h;
   r.__adopt();
   return r;
 }
@@ -775,9 +825,7 @@ template <class T, bool Ov, class Al, class... V> shared_ptr<T> __ftl_alloc_shar
   long k = 1 + (n > 1 ? ((unsigned long)(n - 1) * sizeof(U) + sizeof(B) - 1) / sizeof(B) : 0);
   B* b = allocator_traits<decltype(ra)>::__alloc(ra, k);
   ::new ((void*)&b->a) Al(al);
-  b->h.n = 1;
-  b->h.w = 1;
-  b->h.op = &B::run;
+  b->h = __ftl_cb::make(&B::run, nullptr);
   b->k = k;
   b->n = 0;
   U* p = (U*)b->st;
@@ -793,7 +841,7 @@ template <class T, bool Ov, class Al, class... V> shared_ptr<T> __ftl_alloc_shar
   b->h.obj = (void*)p;
   shared_ptr<T> r;
   r.__p = p;
-  r.__n = &b->h.n;
+  r.__n = (long*)&b->h;
   r.__adopt();
   return r;
 }

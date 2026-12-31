@@ -14,6 +14,15 @@ struct UndefinedUse {
     Function* irf;
 };
 
+// A call to a variadic function of another file, by number of stack slots.
+struct VariadicCall {
+    Func* fn;
+    i64 slots;
+    Function* adapter;
+};
+void lower_itanium(const Program& prog, Module& mod, const Vec<Func*>& undefined, const Vec<VariadicCall>& variadic,
+                   Function* (*irf_of)(const Func*));
+
 struct LowerOptions {
     bool freestanding_cxx = false;
     bool lifetime_marks = false;

@@ -125,7 +125,8 @@ Expr* Parser::func_address(Func* f, SrcLoc loc) {
     if (fn_ && !no_gt_ && (no_odr_use_fn_ == fn_ || requires_fn_ == fn_) && !func_ids_.contains(f))
         return int_lit(-1, ptr(vt), loc);
     // Runtime function pointers are dispatcher IDs, not callable host addresses.
-    if (parse_setup.macho_object && f->runtime && !in_runtime() && !unevaluated())
+    if (parse_setup.macho_object && !parse_setup.apple_itanium && (!parse_setup.macho_closed || cxx()) && f->runtime && !in_runtime() && !unevaluated()
+        && !(lex_options.objc && f->tmpl_inst))
         fatal(loc, "--emit-macho cannot expose a runtime function address");
     if (f->runtime && !in_runtime())
         if (StringView n = interner().name(f->name); n == "setjmp" || n == "sigsetjmp")
@@ -136,11 +137,23 @@ Expr* Parser::func_address(Func* f, SrcLoc loc) {
         f->use_pos = u32(!in_runtime() ? user_tok_pos() : fn_ && fn_->use_pos ? fn_->use_pos : user_pos_);
         f->used_from = fn_;
     }
+    if (lex_options.objc) {
+        if (lex_options.objc_arc && !unevaluated() && objc_consumed_fn_.contains(f))
+            fatal(loc, "taking the address of '{}' with 'ns_consumed' parameters is not supported yet", String(interner().name(f->name)));
+        if (!unevaluated()) f->address_used = f->referenced = true;
+        if (f->body || f->lazy) use(f);
+        return cast(var_ref(native_slot(f), loc), ptr(vt));
+    }
     i64 id = func_id(f, vt);
+    if (parse_setup.apple_itanium) {
+        if (f->cls && !f->is_static && !f->xobj)
+            fatal(loc, "--abi=itanium does not support pointers to member functions yet");
+        return cast(var_ref(code_slot(f), loc), ptr(vt));
+    }
     {
         // Use the existing address slots (including file-scope initializers)
         // so Android can lower each one to a loader-relocated code address.
-        if ((target_android && !parse_setup.android_cxx && !in_runtime()) ||
+        if ((native_elf_object() && !parse_setup.android_cxx && (!in_runtime() || parse_setup.itanium)) ||
             ((f->attrs & FnAttr::Weak) && !f->runtime && !((!fn_ || static_init_) && f->body))) {
             Var* g = nullptr;
             for (auto& [wf, wg] : prog_.weak_addrs)
@@ -1015,23 +1028,48 @@ Expr* Parser::call_dispatcher(Func* d, Expr* fp, Vec<Expr*> a, SrcLoc loc) {
     return c;
 }
 
+// Both kinds of target are real addresses. Only this module's own entries
+// accept the packed list.
+Expr* Parser::va_foreign_call(Var* f, SrcLoc loc) {
+    if (!va_foreign_) va_foreign_ = internal_func(interner().intern("__ftl_va_foreign"), int_type, {long_type});
+    return call(va_foreign_, {cast(var_ref(f, loc), long_type)}, loc);
+}
+
+void Parser::build_va_foreign() {
+    if (!va_foreign_) return;
+    SrcLoc loc{};
+    Override scope(fn_, va_foreign_);
+    Stmt* body = block_of({}, loc);
+    for (auto [f, slot] : prog_.weak_addrs)
+        if (f->va && f->body) {
+            Stmt* s = mk_stmt(StmtKind::If, loc);
+            s->expr = bin(ExprKind::Eq, int_type, var_node(va_foreign_->params[0], long_type, loc), var_ref(slot, loc));
+            s->body = return_of(int_lit(0, int_type, loc), loc);
+            body->list().push_back(s);
+        }
+    body->list().push_back(return_of(int_lit(1, int_type, loc), loc));
+    va_foreign_->body = body;
+}
+
 Expr* Parser::call_variadic_pointer(Expr* fp, Type* fty, const Vec<Expr*>& args, SrcLoc loc) {
-    if (!fn_ || unevaluated() || !(glibc_bridge || target_loads_libraries)) return nullptr;
+    if (!fn_ || unevaluated() || !(glibc_bridge || target_loads_libraries || parse_setup.android_c_runtime)) return nullptr;
     auto word = [](const Type* t) { return t->is_scalar() && t->kind != TypeKind::Ref && t->size <= 8; };
     if (fty->base->kind != TypeKind::Void && !word(fty->base)) return nullptr;
-    usize fixed = fty->params.size(), ints = 0;
+    usize fixed = fty->params.size(), ints = 0, floats = 0;
     Vec<Expr*> given = args;
     Vec<Type*> types;
     for (usize i = 0; i < args.size(); ++i) {
         if (i >= fixed) given[i] = promote_vararg(decay(given[i]));
         types.push_back(Types::unqual(i < fixed ? fty->params[i] : given[i]->ty));
         if (!word(types[i])) return nullptr;
+        floats += types[i]->is_float();
         if (i < fixed) {
             if (types[i]->is_ptr()) check_qual_drop(given[i], types[i]);
             check_implicit_conv(given[i], types[i]);
             ints += !types[i]->is_float();
         }
     }
+    if (parse_setup.android_c_runtime && floats > target_fp_arg_regs) return nullptr;
     Expr* pre = nullptr;
     auto once = [&](Expr* e, Type* t) {
         Var* v = new_temp(t, loc);
@@ -1059,11 +1097,24 @@ Expr* Parser::call_variadic_pointer(Expr* fp, Type* fty, const Vec<Expr*>& args,
     Type* outside = func(fty->base, ThinVec<Type*>(as.begin(), as.end()), false);
     Expr* far = call_dispatcher(dispatcher_for(outside, false), var_ref(f, loc), std::move(away), loc);
     Expr* near = call_dispatcher(dispatcher_for(fty, false), var_ref(f, loc), std::move(here), loc);
-    Expr* test = bin(ExprKind::Ge, int_type, cast(cast(var_ref(f, loc), long_type), ulong_type), int_lit(0x10000, ulong_type, loc));
+    Expr* test = nullptr;
+    if (parse_setup.android_c_runtime) test = va_foreign_call(f, loc);
+    else test = bin(ExprKind::Ge, int_type, cast(cast(var_ref(f, loc), long_type), ulong_type), int_lit(0x10000, ulong_type, loc));
     return comma(pre, cond_of({fty->base, test, far, near}, loc));
 }
 
 Expr* Parser::call_through_pointer(Expr* fp, Type* fty, Vec<Expr*>& args, SrcLoc loc) {
+    if (lex_options.objc && !unevaluated() && !sfinae_) {
+        if (fp->ty->mem_of) fatal(loc, "a call through a pointer to member is not supported in an Objective-C object yet");
+        if (args.size() < fty->params.size() || (args.size() > fty->params.size() && !fty->variadic && !fty->noproto))
+            fatal(loc, "too {} arguments to function of type '{}'", args.size() < fty->params.size() ? "few" : "many", Types::display(fty));
+        if (fty->noproto && !args.empty()) fatal(loc, "a call through a function pointer without a prototype is not supported");
+        if (lex_options.objc_arc && objc_consumed_ty_.contains(fty))
+            fatal(loc, "'ns_consumed' on function pointer parameters is not supported yet");
+        Expr *pre = nullptr, *post = nullptr;
+        objc_writeback(fty->params, 0, args, pre, post, loc);
+        return objc_claim(objc_sequence(pre, native_call(fp, {}, fty, args, loc), post, loc), loc);
+    }
     if (!cxx() && fty->params.empty() && !fty->variadic && !args.empty() && !fty->noproto && !in_runtime())
         fatal(loc, "too many arguments to function");
     if (!cxx() && fty->params.empty() && !fty->variadic && !args.empty() && !fty->base->is_aggregate()) {
@@ -1133,9 +1184,19 @@ Expr* Parser::call_through_pointer(Expr* fp, Type* fty, Vec<Expr*>& args, SrcLoc
     if (args.size() < fty->params.size() || (args.size() > fty->params.size() && !fty->variadic))
         fatal(loc, "too {} arguments to function of type '{}'", args.size() < fty->params.size() ? "few" : "many",
               Types::display(fty));
-    if (fty->variadic && !in_runtime())
+    if (fty->variadic && !in_runtime() && !parse_setup.macho_closed)
         if (Expr* r = call_variadic_pointer(fp, fty, args, loc)) return r;
+    Expr* guard = nullptr;
+    if (parse_setup.android_c_runtime && fty->variadic && fn_ && !in_runtime() && !unevaluated()) {
+        // These arguments have no native form here. The packed entry of a
+        // foreign target does not exist, so stop before branching into it.
+        Var* f = new_temp(Types::unqual(fp->ty), loc);
+        guard = comma(assign(var_ref(f, loc), fp),
+                      when(va_foreign_call(f, loc), call(rt("__builtin_trap"), {}, loc), loc));
+        fp = var_ref(f, loc);
+    }
     Expr* r = call_dispatcher(dispatcher_for(fty, false), fp, args, loc);
+    if (guard) r = comma(guard, r);
     if (!cxx() && r->ty != fty->base && r->ty->is_ptr() && fty->base->is_ptr()) r->ty = fty->base;
     return r;
 }
@@ -1477,7 +1538,7 @@ bool Parser::build_callable_manager() {
             Type* shown = c;
             if (c->sd->fields.size() == 1 && interner().name(c->sd->fields[0].name) == "__ftl_target")
                 shown = c->sd->fields[0].ty;
-            type = cast(addr_of(typeid_object(shown, loc)), ptr(void_type));
+            if (!parse_setup.itanium || !itanium_type_error(shown)) type = cast(addr_of(typeid_object(shown, loc)), ptr(void_type));
         }
         Expr* third = cond_of({ptr(void_type), op_is(3), addr, type}, loc);
         Expr* inner = cond_of({ptr(void_type), op_is(1), kill, third}, loc);
@@ -1860,6 +1921,8 @@ bool Parser::build_fn_dispatchers() {
     bool cands_checked = false;
     auto data_sigs = fp_to_data_ ? fp_cast_from_.find(String()) : fp_cast_from_.end();
     for (auto& [key, info] : fp_dispatchers_) {
+        // A pointer holds a real address, called through a platform adapter.
+        if (parse_setup.apple_itanium && !info.wrapper) continue;
         auto plain = [&] {
             Type t = *info.fty;
             if (info.wrapper) t.fn_const = false, t.mref = 0;
@@ -1948,7 +2011,9 @@ bool Parser::build_fn_dispatchers() {
             return upcast(v, cls);
         };
         auto& cls = wrapper_users_[info.wrapper ? wrap_key(info.fty) : sk];
-        bool from_data = asm_code_addrs_ || loads_libraries() || fp_raw_.contains(sk);
+        // Objects shared with the host's libc++ code can hold the host's function pointers.
+        const bool host_objects = target_libcxx_layout && parse_setup.android_cxx;
+        bool from_data = asm_code_addrs_ || loads_libraries() || host_objects || fp_raw_.contains(sk);
         bool data_other = data_in && any_of(fp_data_fns_, [&](Func* f) { return vt_key(visible_func_type(f)) != sk; });
         usize to_wide = open ? !fp_wide_fns_.empty() : data_other ? 2 + fp_data_fns_.size() : 0;
         if (info.built_fns == fns.size() && info.built_cls == cls.size() && info.built_raw == from_data
@@ -2107,7 +2172,7 @@ bool Parser::build_fn_dispatchers() {
                     {var_node(fn_->params[d->fp_id], long_type, loc)}, loc), void_type), loc));
         };
         auto no_function = [&](Stmt* to) {
-            if (parse_setup.macho_closed) {
+            if (parse_setup.macho_closed || (host_objects && !raw_fn && !info.wrapper)) {
                 // A native address or unknown ID must never fall through to a zero result.
                 to->list().push_back(expr_stmt(call(rt("__builtin_trap"), {}, loc), loc));
                 return;
@@ -2182,7 +2247,9 @@ bool Parser::build_fn_dispatchers() {
             return t;
         };
         if (table) d->rare.own().fp_table.push_back({0, arm_of(nullptr)});
+        bool native = info.wrapper && parse_setup.itanium;
         for (Func* f : *all) {
+            if (native) break;
             if (table && (open || data_arms || cxx() || f->ty->params.size() - f->hidden == args_end - first)) {
                 Func* t = arm_of(f);
                 Expr* c = mk(ExprKind::Call, info.fty->base, loc);
@@ -2239,7 +2306,20 @@ bool Parser::build_fn_dispatchers() {
         }
         sw->body = body;
         Stmt* outer = block_of({sw}, loc);
-        if (info.wrapper && !parse_setup.macho_closed) real_address(outer);
+        auto word = [](const Type* t) { return t->kind == TypeKind::Ref ? !t->copy_in : t->is_scalar() && t->size <= 8; };
+        if (native && (info.fty->base->kind == TypeKind::Void || word(info.fty->base)) && std::ranges::all_of(info.fty->params, word)) {
+            // Callable objects have negative tags. Anything else in a native
+            // object is a real address, possibly from the host.
+            Stmt* s = mk_stmt(StmtKind::If, loc);
+            s->expr = bin(ExprKind::Gt, int_type, var_node(idv, long_type, loc), int_lit(0, long_type, loc));
+            Expr* c = call_dispatcher(dispatcher_for(info.fty, false), var_node(idv, long_type, loc), make_args(), loc);
+            Stmt* r = mk_stmt(StmtKind::Return, loc);
+            s->body = block_of({}, loc);
+            if (info.fty->base->kind == TypeKind::Void) s->body->list().push_back(expr_stmt(c, loc));
+            else r->expr = info.fty->base->kind == TypeKind::Ref ? addr_of(c) : c;
+            s->body->list().push_back(r);
+            outer->list().push_back(s);
+        } else if (info.wrapper && !parse_setup.macho_closed) real_address(outer);
         if (info.wrapper)
             outer->list().push_back(
                 expr_stmt(cast(lib_call(HookId::lib_throw_bad_function_call, {}, loc), void_type), loc)

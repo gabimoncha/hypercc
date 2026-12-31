@@ -33,6 +33,7 @@ enum class Tok : u8 {
 #undef X
     EmbedLit,
     PluginLit,
+    At,
     Count
 };
 
@@ -216,6 +217,12 @@ struct LexResult {
         u32 at = 0;
         u16 fn = 0;
         bool cls = false;
+        bool weak_import = false;
+        // ns_returns_retained, ns_returns_not_retained, ns_consumes_self, ns_consumed, objc_returns_inner_pointer.
+        bool retained = false, unretained = false;
+        bool consumes_self = false, consumed = false, inner_ptr = false;
+        // objc_method_family: 0 none given, 1 none, 2 init, 3 alloc/new/copy/mutableCopy.
+        u8 method_family = 0;
         u32 align = 0;
         u32 init_prio = 0;
         u32 alias = 0;
@@ -227,6 +234,8 @@ struct LexResult {
         u64 isa = 0;
     };
     Vec<AttrRec> attrs;
+    // Structs that @() accepts.
+    UnorderedSet<u32> objc_boxable;
     Vec<String> attr_texts;
     Vec<Pair<u32, String>> pragma_targets;
     struct HostAttr {
@@ -334,6 +343,7 @@ struct LexResult {
 
 const char* token_name(Tok kind);
 String spell_token(const LexResult& lx, const Token& t);
+u32 apple_version(const LexResult& lx, const Token& t);
 String macro_definitions(LexResult& lx);
 struct HeaderInt {
     const char* n;
@@ -364,7 +374,12 @@ struct LexOptions {
     struct ProgramFiles* files = nullptr;
     StringView defer_macros;
     u32 defer_line = 0;
+    u32 apple_min = 0;
+    bool sdk_library = false; // `__collect` is a function of libc++.
     u8 contracts = 0;
+    bool objc = false, objc_arc = false;
+    // The LC_BUILD_VERSION platform.
+    u8 apple_os = 0;
 };
 extern LexOptions lex_options;
 #if defined(__linux__) || defined(__APPLE__)

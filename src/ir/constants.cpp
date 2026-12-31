@@ -363,7 +363,8 @@ static bool fold_unwritten_load(const Module& m, Function& f, Block* b, usize& k
                 reloc = &r;
     if (reloc) {
         bool to_global = reloc->global_index >= 0 && usize(reloc->global_index) < n
-            && !m.globals[reloc->global_index].tls;
+            && !m.globals[reloc->global_index].tls && !m.globals[reloc->global_index].linkage
+            && m.globals[reloc->global_index].link == Global::Private;
         bool to_string = reloc->global_index < 0 && reloc->string_index >= 0
             && usize(reloc->string_index) < m.strings.size();
         if (reloc->offset != u64(off) || w != target_ptr_size || i->ty != ptr_ty
@@ -503,6 +504,7 @@ void fold_unwritten_globals(Module& m) {
         const auto& name = m.globals[g].name;
         if (name == "environ" || name == "__ftl_envp" || name == "__ftl_tls_info") written[g] = taken[g] = 1;
         if (glibc_bridge && name == "__ftl_glibc_bridge_dlsym") written[g] = taken[g] = 1;
+        if (m.globals[g].host) written[g] = taken[g] = 1;
         if (m.globals[g].readonly) written[g] = 0;
         if (m.globals[g].tls) taken[g] = 1;
     }
@@ -1764,6 +1766,13 @@ void propagate_constant_arguments(Module& m) {
         for (const auto& [f, fixes] : *m.asm_fixes)
             for (const AsmFix& x : fixes)
                 if (x.fn) from_asm.insert(x.fn);
+#if defined(HYPERCC_ELF_OBJECT)
+    // Other objects call exports and address-taken functions with any value.
+    for (const auto& [f, name] : m.host_exports) from_asm.insert(f);
+    for (const Global& g : m.globals)
+        for (const auto& r : g.relocs)
+            if (r.callback) from_asm.insert(r.callback);
+#endif
     usize n = m.funcs.size();
     UnorderedMap<const Function*, u32> pos;
     pos.reserve(n);

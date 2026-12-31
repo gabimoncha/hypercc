@@ -268,6 +268,7 @@ bool reg_ret_pieces(Type* t, SmallVec<Function::RetPiece, 2>& out, u32 limit) {
 struct LoweredRefs {
     Vec<u32> nodes;
     Vec<i32> strings;
+    Vec<i32> globals;
     Vec<const Var*> undefined;
 };
 
@@ -298,6 +299,8 @@ struct LowerShared {
         return r;
     }
     UnorderedMap<const Var*, i64> section_at{};
+    Vec<i32> slot{};
+    Vec<VariadicCall> variadic{};
 };
 
 static Vec<Pair<Var*, u32>> section_bounds(Program& prog) {
@@ -364,7 +367,8 @@ static void place_sections(LowerShared& sh, const Vec<Pair<Var*, u32>>& bounds) 
 
 class Lowerer {
     static bool native_callback(const Func* f) {
-        return target_android && !parse_setup.android_cxx && f->dispatcher && !f->wrapper_dispatch
+        if (parse_setup.itanium && f->dispatch_of()) return true;
+        return ((native_elf_object() && !parse_setup.android_cxx) || parse_setup.apple_itanium) && f->dispatcher && !f->wrapper_dispatch
             && interner().name(f->name).starts_with("__ftl_fnptr_call<");
     }
 
@@ -405,6 +409,10 @@ class Lowerer {
                 && (!g->has_init || std::all_of(gl.data.begin(), gl.data.end(), [](u8 b) { return b == 0; }));
             gl.tls = g->tls;
             gl.lazy_guard = g->lazy_guard;
+            gl.linkage = g->elf_linkage;
+            if (!prog.host_vars.empty())
+                if (auto h = prog.host_vars.find(g); h != prog.host_vars.end())
+                    gl.place = h->second, gl.host = !h->second.exported || !g->ro_image, gl.zero = false;
             gl.readonly = g->ro_image && !g->tls && !g->lazy_guard && !has_mutable(g->ty);
             mod.lazy_guards |= g->lazy_guard;
             for (auto& r : g->crelocs()) {
@@ -420,38 +428,109 @@ class Lowerer {
             }
         }
         if (!prog.section_vars.empty()) place_sections(sh, bounds);
+        if (prog.native) {
+            sh.slot.assign(mod.globals.size(), -1);
+            for (const auto& [v, symbol, link] : prog.native->variables) {
+                i32 id = v->id;
+                if (id < 0 || sh.slot[id] >= 0) continue;
+                mod.globals[id].link = Global::Link(link), mod.globals[id].symbol = symbol;
+                sh.slot[id] = i32(mod.globals.size());
+                Global& s = mod.globals.emplace_back();
+                s.name = "__ftl_slot." + symbol;
+                s.data.assign(8, 0), s.size = 8, s.zero = false, s.readonly = true;
+                s.relocs.push_back({0, -1, id, 0});
+            }
+        }
         LoweredRefs top;
         u64 bodies = 0;
         for (Func* f : prog.funcs) bodies += f->body ? (16 + 8 * f->locals.size()) * work_ns : 0;
         state_program(bodies);
         {
             Lowerer l(sh, top);
+            if (prog.native) {
+                for (const auto& x : prog.native->exports) l.func_of(x.fn);
+                if (prog.native->initializer) l.func_of(prog.native->initializer);
+            }
             if (prog.main) l.func_of(prog.main);
             for (Func* r : prog.roots) l.func_of(r);
-#if defined(HYPERCC_ANDROID)
-            UnorderedMap<i32, Function*> callbacks;
-            for (auto [fn, obj] : prog.weak_addrs) {
-                if (fn->attrs & FnAttr::Weak) fatal(fn->loc, "weak callbacks are unsupported on Android");
-                if (!prog.section_vars.empty()) fatal("Android callbacks with custom sections are unsupported");
+            for (const auto& [f, th] : prog.native_thunks)
+                if (th.target) l.func_of(const_cast<Func*>(f)), l.func_of(th.target);
+#if defined(HYPERCC_ELF_OBJECT)
+            // A foreign caller leaves high bits open. Normalize each target's arguments.
+            for (const auto& [table, offset, fn] : prog.itanium_inits) {
                 Function* target = l.func_of(fn);
-                target->android_abi = android_signature(fn->ty, fn->loc, true);
-                auto& g = mod.globals[obj->id];
-                g.zero = false;
-                g.relocs.push_back({0, -1, -1, 0, target});
-                callbacks.emplace(obj->id, target);
+                target->android_abi = android_signature(fn->ty, fn->loc);
+                mod.globals[table->id].relocs.push_back({offset, -1, -1, 0, target});
             }
-            // Initializers refer to the slot symbolically. Relocate them to
-            // the function itself, preserving ordinary data and string links.
-            if (!callbacks.empty())
+#endif
+#if defined(HYPERCC_ELF_OBJECT) || defined(FTL_OS_MACOS)
+            for (const auto& [fn, in, at] : prog.native_pointers)
+                mod.globals[in->id].relocs.push_back({at, -1, -1, 0, l.func_of(fn)});
+            // Apple C++ first discovers reachable code slots below, then
+            // lower_itanium redirects each relocation to its ABI adapter.
+            if (!prog.native && native_function_addresses() && !prog.weak_addrs.empty()) {
+                UnorderedMap<i32, Function*> callbacks;
+                for (auto [fn, obj] : prog.weak_addrs) {
+                    if (fn->attrs & FnAttr::Weak) fatal(fn->loc, "weak callbacks are unsupported in native objects");
+                    if (!prog.section_vars.empty()) fatal("native callbacks with custom sections are unsupported");
+                    Function* target = l.func_of(fn);
+#if defined(HYPERCC_ELF_OBJECT)
+                    target->android_abi = android_signature(fn->ty, fn->loc, true, parse_setup.android_c_runtime && fn->body);
+                    if (fn->va && fn->body && parse_setup.android_c_runtime) mod.packed_targets.insert(target);
+                    if (prog.va_typed.contains(fn)) mod.typed_variadics.insert(target);
+#endif
+                    auto& g = mod.globals[obj->id];
+                    g.zero = false;
+                    if (lex_options.objc) g.host = true;
+                    g.relocs.push_back({0, -1, -1, 0, target});
+                    callbacks.emplace(obj->id, target);
+                }
+                // Initializers refer to the slot symbolically. Relocate them to
+                // the function itself, preserving ordinary data and string links.
                 for (auto& g : mod.globals)
                     for (auto& r : g.relocs)
                         if (auto it = callbacks.find(r.global_index); it != callbacks.end()) {
                             r.callback = it->second;
                             r.global_index = -1;
                         }
+            }
 #endif
         }
-        for (usize done = 0; done < sh.created.size();) {
+        // Tables and other initialized data refer to functions. Lower one only
+        // when something reachable reads the data that names it.
+        UnorderedMap<i32, Func*> code_slots;
+        Vec<u8> node_seen, global_seen(mod.globals.size(), 0);
+        if (prog.native)
+            for (auto [f, slot] : prog.weak_addrs) code_slots.emplace(slot->id, f);
+        auto reach_data = [&] {
+            Vec<u32> nodes;
+            Vec<i32> data;
+            auto global = [&](i32 g) {
+                if (!exchange(global_seen[g], 1)) data.push_back(g);
+            };
+            auto scan = [&](const LoweredRefs& r) {
+                for (i32 g : r.globals) global(g);
+                for (u32 n : r.nodes) {
+                    if (node_seen.size() < sh.node.size()) node_seen.resize(sh.node.size(), 0);
+                    if (!exchange(node_seen[n], 1)) nodes.push_back(n);
+                }
+            };
+            for (const auto& x : prog.native->variables) if (x.link > 1) global(x.var->id);
+            Lowerer l(sh, top);
+            scan(top);
+            for (bool more = true; more;) {
+                more = false;
+                while (!nodes.empty())
+                    if (const LoweredRefs* r = sh.node[take_back(nodes)].refs) scan(*r);
+                while (!data.empty()) {
+                    i32 g = take_back(data);
+                    if (auto it = code_slots.find(g); it != code_slots.end()) l.func_of(it->second), scan(top);
+                    for (const Global::Reloc& r : mod.globals[g].relocs) if (r.global_index >= 0) global(r.global_index);
+                    more = true;
+                }
+            }
+        };
+        for (usize done = 0; done < sh.created.size() || (prog.native && (reach_data(), done < sh.created.size()));) {
             Vec<Func*> wave(sh.created.begin() + done, sh.created.end());
             Vec<LoweredRefs*> out;
             Vec<Function*> irf;
@@ -477,7 +556,8 @@ class Lowerer {
         Vec<Pair<const Var*, Func*>> undefined_vars;
         Func* user = prog.main;
         auto reach = [&](const LoweredRefs& r) {
-            for (const Var* v : r.undefined) undefined_vars.push_back({v, user});
+            for (const Var* v : r.undefined)
+                if (!prog.host_vars.contains(v)) undefined_vars.push_back({v, user});
             for (u32 nd : r.nodes) {
                 if (seen[nd]) continue;
                 seen[nd] = 1;
@@ -496,15 +576,29 @@ class Lowerer {
             user = sh.node[nd].f;
             reach(*sh.node[nd].refs);
         }
-#if !defined(FTL_OS_LINUX) || defined(HYPERCC_ANDROID)
-        lower_host_names(prog, mod,
-                         [](const Func* f) { return f->lower_node ? LowerShared::node_of(f).irf : nullptr; });
+        for (const auto& [f, th] : prog.native_thunks)
+            if (f->lower_node) {
+                Function* irf = LowerShared::node_of(f).irf;
+                mod.native_thunks[irf] = {th, th.target ? LowerShared::node_of(th.target).irf : nullptr};
+            }
+#if !defined(FTL_OS_LINUX) || defined(HYPERCC_ELF_OBJECT)
+        if (target_has_host_names || parse_setup.itanium)
+            lower_host_names(prog, mod, [](const Func* f) {
+                return f->lower_node ? LowerShared::node_of(f).irf : nullptr;
+            });
 #endif
+        if (prog.native) {
+            Vec<Func*> native;
+            for (auto [g, u] : undefined)
+                if (g->dispatcher || !g->runtime) native.push_back(g);
+            erase_if(undefined, [](const auto& x) { return x.first->dispatcher || !x.first->runtime; });
+            lower_itanium(prog, mod, native, sh.variadic, [](const Func* f) { return LowerShared::node_of(f).irf; });
+        }
         for (auto [address, f] : prog.callbacks)
             if (address->lower_node && f->lower_node)
                 mod.callbacks.push_back({LowerShared::node_of(address).irf, LowerShared::node_of(f).irf});
         auto elsewhere = [&](const Function* f) {
-            return mod.host_imports.contains(f) || any_of(mod.callbacks, [&](const auto& c) { return c.first == f; });
+            return mod.host_imports.contains(f) || mod.native_thunks.contains(f) || any_of(mod.callbacks, [&](const auto& c) { return c.first == f; });
         };
         if (prog.large_strings) [[unlikely]]
             for (usize k = 0; k < mod.strings.size(); ++k)
@@ -515,14 +609,40 @@ class Lowerer {
         if (!undefined.empty()) uncallable = never_taken(sh, mod, seen, undefined);
         for (auto [g, u] : undefined) {
             Function* irf = LowerShared::node_of(g).irf;
+#if defined(HYPERCC_ELF_OBJECT)
+            if (sysv_records(g->ty) && !irf->blocks.empty()) continue;
+#endif
             if (uncallable.contains(g) && !elsewhere(irf)) {
                 trap_body(irf);
                 mod.funcs.push_back(irf);
                 continue;
             }
             irf->undefined = true;
-#if defined(HYPERCC_ANDROID)
+#if defined(HYPERCC_ELF_OBJECT)
+            if (parse_setup.itanium && g->dispatch_of()) {
+                auto slot = prog.itanium_slots.find(g);
+                if (slot == prog.itanium_slots.end())
+                    fatal(g->loc, "--abi=itanium does not support virtual calls on a standard library class");
+                if (g->hidden != 1) fatal(g->loc, "--abi=itanium requires a fixed scalar, pointer or reference signature");
+                irf->android_abi = android_signature(g->ty, g->loc);
+                mod.itanium_slots.emplace(irf, slot->second);
+                continue;
+            }
             if (native_callback(g)) {
+                if (sysv_records(g->ty) && !g->va && g->fp_id + 1u == g->ty->params.size()) {
+                    sysv_adapter(mod, irf, g, false);
+                    continue;
+                }
+                if (g->va && parse_setup.android_c_runtime && !g->hidden && !g->fp_id) {
+                    // Private variadics receive a pointer to the packed tail.
+                    // Move the leading dispatch ID after that pointer, matching
+                    // the call operands below. Host variadics remain invalid.
+                    irf->android_abi = android_signature(g->ty, g->loc, true, true, true);
+                    std::rotate(irf->params.begin(), irf->params.begin() + 1, irf->params.end());
+                    irf->dispatch_arg = i8(irf->params.size() - 1);
+                    mod.packed_calls.insert(irf);
+                    continue;
+                }
                 if (g->hidden || g->va || g->fp_id + 1u != g->ty->params.size())
                     fatal(g->loc, "Android requires a fixed scalar C signature");
                 // This signature already includes the trailing address parameter.
@@ -610,7 +730,8 @@ class Lowerer {
         UnorderedMap<i64, const Func*> ids;
         const Program& prog = sh.prog;
         for (auto [g, u] : undefined)
-            if (!g->runtime && !g->hidden && !(g->attrs & FnAttr::Weak) && u && calls_by_id(u))
+            // A native dispatcher branches to an address and needs no known target.
+            if (!g->runtime && !g->hidden && !(g->attrs & FnAttr::Weak) && u && calls_by_id(u) && !native_callback(g))
                 out.insert(g);
         if (out.empty()) return out;
         UnorderedSet<const Func*> reached;
@@ -852,8 +973,28 @@ class Lowerer {
         }
         return irf;
     }
+    bool native_variadic(const Func* f) const {
+        return prog_.native && f->ty->variadic && !f->body && !f->link && !f->runtime && !f->dispatcher;
+    }
+    Function* variadic_adapter(Func* f, i64 slots) {
+        Guard lock(sh_.mu);
+        for (const VariadicCall& v : sh_.variadic)
+            if (v.fn == f && v.slots == slots) return v.adapter;
+        Function* irf = make_ir_function(f);
+        irf->name += ".variadic." + std::to_string(slots);
+        irf->params.push_back(Ty::I64);
+        sh_.variadic.push_back({f, slots, irf});
+        return irf;
+    }
     Function* func_of(Func* f) {
         while (f->link) f = f->link;
+#if defined(FTL_OS_MACOS)
+        // A private callback need not be an export root. Reach its code
+        // with the getter so dead code cannot pull in a thread dispatcher.
+        if (!f->body && f->runtime && !prog_.callbacks.empty())
+            for (auto [address, entry] : prog_.callbacks)
+                if (address == f) func_of(entry);
+#endif
         std::atomic_ref<void*> slot(f->lower_node);
         if (auto* n = static_cast<const LowerShared::Node*>(slot.load(std::memory_order_acquire))) {
             refs_.nodes.push_back(n->index);
@@ -907,8 +1048,13 @@ class Lowerer {
     }
     Inst* global_addr(i64 id) {
         names_addr_ = true;
+        i32 slot = usize(id) < sh_.slot.size() ? sh_.slot[id] : -1;
         Inst* g = emit(Op::GlobalAddr, ptr_ty);
-        g->imm = id;
+        g->imm = slot >= 0 ? slot : id;
+        if (prog_.native) refs_.globals.push_back(i32(g->imm));
+        if (slot < 0) return g;
+        g = emit(Op::Load, ptr_ty, {g});
+        g->mem = ptr_mem_ty;
         return g;
     }
     Inst* var_addr(const Var* v) {
@@ -2580,18 +2726,16 @@ class Lowerer {
     void cond(Expr* e, Block* t, Block* f) {
         if (dbg_) [[unlikely]] mark_line(e->loc.line);
         switch (e->kind) {
-            case ExprKind::LogAnd: {
-                Block* mid = new_block();
-                cond(e->a, mid, f);
-                set_block(mid);
-                cond(e->b, t, f);
-                return;
-            }
+            case ExprKind::LogAnd:
             case ExprKind::LogOr: {
                 Block* mid = new_block();
-                cond(e->a, t, mid);
+                if (e->kind == ExprKind::LogAnd) cond(e->a, mid, f);
+                else cond(e->a, t, mid);
                 set_block(mid);
-                cond(e->b, t, f);
+                // A constant left operand can leave the RHS without an edge.
+                // Lowering it would record spurious link dependencies at -O0.
+                if (mid->preds.empty()) emit(Op::Unreachable, Ty::None);
+                else cond(e->b, t, f);
                 return;
             }
             case ExprKind::Eq:
@@ -3060,6 +3204,8 @@ class Lowerer {
         if (stack_low()) stack_overflow(src_ ? src_->loc : e->loc);
         switch (e->kind) {
             case ExprKind::Int: {
+                if (prog_.native && e->ival && e->ty->mem_of && e->ty->kind == TypeKind::Ptr && e->ty->base->kind == TypeKind::Func)
+                    fatal(e->loc, "--abi=itanium does not support pointers to member functions as values");
                 Ty t = value_ty(e->ty);
                 if constexpr (target_ptr_size == 4)
                     if (e->ty->kind == TypeKind::Ptr) return iconst(i64(u32(e->ival)), Ty::I64);
@@ -3295,7 +3441,7 @@ class Lowerer {
                     return iconst(0, e->fn->ty->base->kind == TypeKind::Void ? Ty::I64 : abi_ty(e->fn->ty->base));
                 }
                 bool terminate = e->fn == prog_.throw_point && !handlers();
-                Function* callee = func_of(terminate ? prog_.uncaught : e->fn);
+                Function* callee = native_variadic(e->fn) ? variadic_adapter(e->fn, e->ival) : func_of(terminate ? prog_.uncaught : e->fn);
                 f_->calls_vec_alloc |= callee->vec_alloc;
                 Inst* c = mark_narrow(f_->new_inst(Op::Call, callee->ret_ty), e->fn->ty->base);
                 if (e->bit_offset == Expr::musttail_call) [[unlikely]] mark_musttail(*f_, c, e->loc);
@@ -3358,6 +3504,8 @@ class Lowerer {
                     if (raw_call && k && v->ty == Ty::F64 && a->ty->is_float() && a->ty->size == 4) v = to_f32(v);
                     c->ops.push_back(v);
                 }
+                if (parse_setup.android_c_runtime && e->fn->va && native_callback(e->fn) && !c->ops.empty())
+                    std::rotate(c->ops.begin(), c->ops.begin() + 1, c->ops.end());
                 for (usize k = c->ops.size(); e->fn->link && k < callee->params.size(); ++k)
                     c->ops.push_back(zero_of(callee->params[k]));
                 if constexpr (target_has_host_names)
@@ -3452,7 +3600,10 @@ class Lowerer {
             case ExprKind::Fma: {
                 Inst* a = value(e->cargs()[0]);
                 Inst* b = value(e->cargs()[1]);
-                return emit(Op::FFma, Ty::F64, {a, b, value(e->cargs()[2])});
+                Inst* c = value(e->cargs()[2]);
+                if (e->ty->kind == TypeKind::Float)
+                    return emit(Op::FExt, Ty::F64, {emit(Op::FFma, Ty::F32, {to_f32(a), to_f32(b), to_f32(c)})});
+                return emit(Op::FFma, Ty::F64, {a, b, c});
             }
             case ExprKind::FuncRef: fatal(e->loc, "this use of a function pointer is not supported by hypercc yet");
             case ExprKind::InitList:

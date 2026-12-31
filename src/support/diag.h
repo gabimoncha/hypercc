@@ -73,6 +73,7 @@ enum WarnGroups : u16 {
     X(Uninitialized, "uninitialized", WDefault | WAll) \
     X(JoinableThread, "joinable-thread", WDefault | WAll) \
     X(SelfAssign, "self-assign", WDefault | WAll) \
+    X(ObjCMultipleMethodNames, "objc-multiple-method-names", WDefault | WAll) \
     X(DuplicatedCond, "duplicated-cond", WDefault | WAll) \
     X(StaticAssertUnchecked, "static-assert-unchecked", WDefault | WAll) \
     X(DuplicatedBranches, "duplicated-branches", WAll) \

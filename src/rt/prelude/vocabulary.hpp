@@ -649,15 +649,23 @@ template <class _Fp, class _Vp, class... _Vs> decltype(auto) __ftl_visitn(_Fp&& 
 //@section typeinfo typeindex any functional cxxabi.h
 class type_info {
  public:
+  // Null in a standalone program, where each type has exactly one object. A
+  // native type_info has a vtable here and can be duplicated in a shared library.
+  const void* __vptr;
   const char* __n;
   const char* name() const { return __n; }
-  bool operator==(const type_info& o) const { return this == &o; }
-  bool operator!=(const type_info& o) const { return this != &o; }
+  bool operator==(const type_info& o) const { return this == &o || (__vptr && o.__vptr && !strcmp(__n, o.__n)); }
+  bool operator!=(const type_info& o) const { return !(*this == o); }
   bool before(const type_info& o) const {
     int c = strcmp(__n, o.__n);
     return c < 0 || (c == 0 && this < &o);
   }
-  unsigned long hash_code() const { return (unsigned long)(void*)this; }
+  unsigned long hash_code() const {
+    if (!__vptr) return (unsigned long)(void*)this;
+    unsigned long h = 14695981039346656037UL;
+    for (const char* p = __n; *p; ++p) h = (h ^ (unsigned char)*p) * 1099511628211UL;
+    return h;
+  }
 };
 class type_index {
  public:
@@ -665,14 +673,14 @@ class type_index {
   type_index(const type_info& t) noexcept : __t(&t) {}
   const char* name() const { return __t->name(); }
   unsigned long hash_code() const noexcept { return __t->hash_code(); }
-  bool operator==(const type_index& o) const { return __t == o.__t; }
-  bool operator!=(const type_index& o) const { return __t != o.__t; }
+  bool operator==(const type_index& o) const { return *__t == *o.__t; }
+  bool operator!=(const type_index& o) const { return !(*__t == *o.__t); }
   bool operator<(const type_index& o) const { return __t->before(*o.__t); }
   bool operator>(const type_index& o) const { return o.__t->before(*__t); }
   bool operator<=(const type_index& o) const { return !o.__t->before(*__t); }
   bool operator>=(const type_index& o) const { return !__t->before(*o.__t); }
   strong_ordering operator<=>(const type_index& o) const {
-    return __t == o.__t ? strong_ordering::equal : __t->before(*o.__t) ? strong_ordering::less : strong_ordering::greater;
+    return *__t == *o.__t ? strong_ordering::equal : __t->before(*o.__t) ? strong_ordering::less : strong_ordering::greater;
   }
 };
 inline unsigned long __ftl_hash(const type_index& t) noexcept { return t.hash_code(); }

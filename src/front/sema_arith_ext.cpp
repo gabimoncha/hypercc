@@ -51,7 +51,8 @@ void Parser::finish_gates() {
             } else ++i;
         auto it = runtime_.find("__ftl_thread_create");
         // Host threads can enter a module that never creates a thread.
-        bool threads = parse_setup.android_cxx || parse_setup.macho_exceptions
+        bool threads = parse_setup.android_cxx || parse_setup.android_c_runtime || parse_setup.macho_exceptions
+            || parse_setup.itanium
             || (it != runtime_.end() && it->second->body);
         if (threads && !thr_gated_.empty()) {
             for (Func* f : thr_gated_) lazy_queue_.push_back(f), f->gated = false;
@@ -958,17 +959,33 @@ Expr* Parser::cplx_binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
     return to_cplx(rt128(fn, {a, b}, loc), R);
 }
 
+void Parser::check_closed_cast(Expr* e, Type* to) {
+    if (in_runtime() || unevaluated()) return;
+    // Forwarding a function or its pointer keeps the ID inside the module.
+    // Only a value cast can discard it, test it, or create a null pointer.
+    auto code = [](const Type* t) {
+        return t->kind == TypeKind::Func || (t->kind == TypeKind::Ptr && t->base->kind == TypeKind::Func);
+    };
+    Type *from = unref(e->ty), *dest = unref(to);
+    bool src_code = code(from) || e->kind == ExprKind::FuncRef, dst_code = code(dest);
+    // Closed C keeps callback IDs in opaque slots and uses -1 as a sentinel.
+    // The dispatcher traps on unrecognized IDs. C++ references stay typed.
+    auto opaque = [&](const Type* t) { return !cxx() && t->is_ptr() && t->base->kind == TypeKind::Void; };
+    if (src_code && !dst_code && !opaque(to) && to->kind != TypeKind::Bool && to->kind != TypeKind::Void)
+        fatal(e->loc, "--macho-closed cannot expose function IDs");
+    if (dst_code && !src_code && !opaque(from) && (to->kind == TypeKind::Ref || !null_ptr_const(e))
+        && (cxx() || e->kind != ExprKind::Int || e->ival != -1))
+        fatal(e->loc, "--macho-closed cannot call native function pointers");
+    if (to->kind != TypeKind::Ref || !src_code || !dst_code) return;
+    // Let bind_fn_ref resolve overloads. A reference to a pointer aliases its
+    // storage, so even dropping noexcept there would change the slot's type.
+    if (dest->kind == TypeKind::Func && (e->kind == ExprKind::FuncRef || same_or_drops_nx(from, dest))) return;
+    if (!same_type(from, dest))
+        fatal(e->loc, "--macho-closed requires compatible function references");
+}
+
 Expr* Parser::explicit_cast(Expr* e, Type* to) {
-    if (parse_setup.macho_closed && !in_runtime() && !unevaluated()) {
-        auto code = [](const Type* t) {
-            return t->kind == TypeKind::Func || (t->kind == TypeKind::Ptr && t->base->kind == TypeKind::Func);
-        };
-        if ((code(e->ty) || e->kind == ExprKind::FuncRef) && !code(to)
-            && to->kind != TypeKind::Bool && to->kind != TypeKind::Void)
-            fatal(e->loc, "--macho-closed cannot expose function IDs");
-        if (code(to) && !code(e->ty) && e->kind != ExprKind::FuncRef && !null_ptr_const(e))
-            fatal(e->loc, "--macho-closed cannot call native function pointers");
-    }
+    if (parse_setup.macho_closed && !parse_setup.apple_itanium) check_closed_cast(e, to);
     if (sf_excess(e)) e->vec_elem = false;
     if (is_sf(to) && e->ty->is_enum) e = cast(e, promote(e->ty));
     if (!e->ty->is_class()) {
@@ -1165,7 +1182,12 @@ Expr* Parser::cast_full(Expr* e, Type* to, bool expl) {
                     deleted_call(d, e->loc);
                 }
         Expr* a = func_address(f, e->loc);
-        if (a->kind == ExprKind::Int && a->ty != to) a->ty = to;
+        // A relocated code address needs the requested pointer type just as
+        // a dispatcher ID does, including casts through void (*)(void).
+        if (a->ty != to) {
+            if (a->kind == ExprKind::Int) a->ty = to;
+            else if (native_function_addresses()) return un(ExprKind::Cast, to, a);
+        }
         return a;
     }
     if (cxx() && e->ty->is_class() && to->is_class() && e->ty->sd != to->sd

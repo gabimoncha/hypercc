@@ -53,6 +53,8 @@ void Parser::check_assign_in_condition() {
                 }
             }
             if (j != i) return;
+            // `if (self = [super init])` is an Objective-C idiom.
+            if (lex_options.objc && toks_[i + 1].kind == Tok::LBrack && toks_[i - 1].kind == Tok::Ident && interner().name(toks_[i - 1].sym) == "self") return;
             diag_label("this assigns");
             diag_help("to compare, use '=='; if the assignment is intended, wrap it in parentheses");
             diag_fix_replace(toks_[i].loc(), 1, "==");

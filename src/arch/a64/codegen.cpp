@@ -72,6 +72,8 @@ bool near_data(i32 index, bool is_string) {
     return !pie_output && data_span && code_after + data_span->after_text(index, is_string) < adr_reach;
 }
 bool closed_atomics = false;
+// Devices that run iOS 16 can lack the LSE instructions.
+bool exclusive_atomics = false;
 void mov_addr(A64Asm& a, Vec<DataFix>& fixes, u32 r, i32 index, bool is_string, bool tls) {
     if (!tls && near_data(index, is_string)) {
         fixes.push_back({u32(a.pos()), index, 0, is_string, RelocKind::A64Adr21});
@@ -110,6 +112,29 @@ u32 sf_of(Ty t) { return t == Ty::I32 || t == Ty::I16 || t == Ty::I8 ? 0 : 1; }
 u32 dbl_of(Ty t) { return t == Ty::F64 ? 1 : 0; }
 u32 log2_size(Ty t) { return u32(std::countr_zero(ty_size(t))); }
 i32 next_arg(bool fp, u32 (&n)[3]) { return n[fp] < 8 ? i32(n[fp]++) : -1 - i32(n[2]++); }
+// The register of a call's operand k, or -1 - n for stack word n. The operands
+// a platform adapter appends have a fixed place: x8 for an indirect result, a
+// spare stack word for the address that receives register results, which must
+// survive the call, and x9 for the target.
+i32 call_arg(const Inst* c, usize k, u32 (&n)[3]) {
+    const NativeAbi* abi = c->callee ? c->callee->native : nullptr;
+    usize plain = c->ops.size() - (abi ? abi->fixed() : 0);
+    if (k < plain) {
+        bool fp = in_v(c->ops[k]->ty);
+        i32 r = next_arg(fp, n);
+        return r >= 0 && fp ? V + r : r;
+    }
+    k -= plain;
+    if (abi->sret && k-- == 0) return X8;
+    if (abi->ret_count && k-- == 0) return -1 - i32(n[2]++);
+    return T0;
+}
+i32 param_arg(const Function& f, usize k, u32 (&n)[3]) {
+    if (f.native && f.native->sret && k + 1 == f.params.size()) return X8;
+    bool fp = in_v(f.params[k]);
+    i32 r = next_arg(fp, n);
+    return r >= 0 && fp ? V + r : r;
+}
 
 enum class LinkReg : u8 { Reserved, CallerSaved, Preserved };
 const RegisterFile& a64_register_file(LinkReg lr, bool fp_free) {
@@ -344,15 +369,15 @@ class FuncGen : public FuncAlloc<FuncGen> {
             for (usize k = 0; k < i->ops.size() && k < 2; ++k) hint(i->ops[k], result_reg(i->ops[0], k ? i->ops[1] : nullptr));
         if (i->op == Op::Call) {
             u32 n[3] = {};
-            for (Inst* o : i->ops)
-                if (i32 r = next_arg(in_v(o->ty), n); r >= 0) hint(o, in_v(o->ty) ? V + r : r);
+            for (usize k = 0; k < i->ops.size(); ++k)
+                if (i32 r = call_arg(i, k, n); r >= 0) hint(i->ops[k], r);
         }
     }
     void arg_hints() {
         Vec<i32> reg(f_.params.size(), -1);
         u32 n[3] = {};
         for (usize k = 0; k < f_.params.size(); ++k)
-            if (i32 r = next_arg(in_v(f_.params[k]), n); r >= 0) reg[k] = in_v(f_.params[k]) ? V + r : r;
+            if (i32 r = param_arg(f_, k, n); r >= 0) reg[k] = r;
         for (Inst* i : f_.blocks[0]->insts)
             if (i->op == Op::Arg && usize(i->imm) < reg.size() && reg[i->imm] >= 0)
                 intervals_[i->id].fixed_hint = i8(reg[i->imm]);
@@ -611,6 +636,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     bool tail_call(const Inst* c) const {
         if (c->op != Op::Call || !may_tail_ || !c->block) return false;
         if (target_android && (f_.android_abi.result || (c->callee && c->callee->android_abi.result))) return false;
+        if (c->callee && c->callee->native && c->callee->native->fixed()) return false;
         const Vec<Inst*>& v = c->block->insts;
         usize k = v.size();
         while (k > 0 && v[k - 1]->dead) --k;
@@ -654,7 +680,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
         may_tail_ = !alloca && !f_.calls_setjmp;
         u32 n[3] = {};
-        for (Ty t : f_.params) next_arg(in_v(t), n);
+        for (usize k = 0; k < f_.params.size(); ++k) param_arg(f_, k, n);
         stack_params_ = n[2];
         for (Inst* i : insts_of(f_))
             if (!i->dead && i->op == Op::Call && !tail_call(i)) has_call_ = true;
@@ -2198,7 +2224,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (i->dead) continue;
             if (i->op == Op::Call && !tail_call(i)) {
                 u32 n[3] = {};
-                for (Inst* o : i->ops) next_arg(in_v(o->ty), n);
+                for (usize k = 0; k < i->ops.size(); ++k) call_arg(i, k, n);
                 out_area = max<u64>(out_area, 8 * n[2]);
             }
         }
@@ -3729,13 +3755,16 @@ class FuncGen : public FuncAlloc<FuncGen> {
         bool tail = tail_call(i);
         Vec<PMove> moves;
         u32 n[3] = {};
-        for (Inst* o : i->ops) {
-            bool fp = in_v(o->ty);
-            i32 r = next_arg(fp, n);
+        const NativeAbi* abi = i->callee->native;
+        i64 landing = -1;
+        for (usize k = 0; k < i->ops.size(); ++k) {
+            Inst* o = i->ops[k];
+            i32 r = call_arg(i, k, n);
             if (r >= 0) {
-                moves.push_back({fp ? V + r : r, loc_of(o), o});
+                moves.push_back({r, loc_of(o), o});
                 continue;
             }
+            if (abi && abi->ret_count) landing = 8 * i64(-1 - r);
             if (tail && incoming_[-1 - r] == o) continue;
             auto [base, off] = tail ? param_slot(-1 - r) : Pair<u32, i64>{SP, 8 * (-1 - r)};
             i32 l = loc_of(o);
@@ -3753,8 +3782,18 @@ class FuncGen : public FuncAlloc<FuncGen> {
             tail_ret_ = r;
             return;
         }
-        out_.calls.push_back({u32(a_.pos()), i->callee});
-        a_.ins(bl(0));
+        if (abi && abi->indirect) {
+            a_.ins(blr(T0));
+        } else {
+            out_.calls.push_back({u32(a_.pos()), i->callee});
+            a_.ins(bl(0));
+        }
+        if (abi && abi->ret_count) {
+            // The last stack word written holds the destination.
+            mem_access(3, 1, false, S0, SP, landing);
+            for (u32 k = 0; k < abi->ret_count; ++k)
+                a_.ins(ldst_uimm(log2_size(abi->ret_mem), 0, is_fp(abi->ret_mem), k, S0, k * ty_size(abi->ret_mem)));
+        }
         if (target_android) android_extend(X0, i->callee->android_abi.result);
         if (host_int) a_.ins(mov_reg(0, X0, X0));
         Inst* hi = next_inst(i);
@@ -3871,11 +3910,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (plain) return last_.at = SIZE_MAX, access(size, 0, fp, v, address(i)), void(last_.at = SIZE_MAX);
             return a_.ins(stlr(size, v, Rn(i->ops[0], S1)));
         }
-        if (target_android && !parse_setup.android_cxx)
+        if (target_android && !parse_setup.android_cxx && !parse_setup.android_c_runtime && !parse_setup.itanium)
             fatal("Android reserves x18: atomic read-modify-write is unsupported");
         u32 p = Rn(i->ops[k == AsmOp::AtomicCas], S1), v = R(val, S2);
         u32 d = live(i) && !is_fp(i->ty) ? D(i, S0) : S0, e = ZR;
-        if (target_android) {
+        if (target_android || exclusive_atomics) {
             // Android reserves x18. Use baseline LL/SC without the standalone
             // LSE probe. Borrow two registers after materializing stack inputs.
             bool cas = k == AsmOp::AtomicCas;
@@ -4180,6 +4219,13 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case Op::Switch: return jump_table(i);
             case Op::Ret:
                 if (i == tail_ret_) return;
+                if (f_.native && f_.native->ret_count) {
+                    Vec<PMove> moves;
+                    for (usize k = 0; k < i->ops.size(); ++k)
+                        moves.push_back({i32(k) + (in_v(i->ops[k]->ty) ? V : 0), loc_of(i->ops[k]), i->ops[k]});
+                    parallel(moves);
+                    return epilogue();
+                }
                 if (i->ops.size() == 2) {
                     Vec<PMove> moves = {{result_reg(i->ops[0], nullptr), loc_of(i->ops[0]), i->ops[0]},
                                         {result_reg(i->ops[0], i->ops[1]), loc_of(i->ops[1]), i->ops[1]}};
@@ -4922,10 +4968,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
         incoming_.assign(stack_params_, nullptr);
         u32 n[3] = {};
         for (usize k = 0; k < f_.params.size(); ++k) {
-            bool fp = in_v(f_.params[k]);
-            i32 r = next_arg(fp, n);
+            i32 r = param_arg(f_, k, n);
             if (!args[k]) continue;
-            if (r >= 0) moves.push_back({loc_[args[k]->id], fp ? V + r : r, args[k]});
+            if (r >= 0) moves.push_back({loc_[args[k]->id], r, args[k]});
             else if (incoming_[-1 - r] = args[k]; !passes_on(args[k], -1 - r)) stack.push_back({args[k], -1 - r});
         }
         parallel(moves);
@@ -4933,7 +4978,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             i32 l = loc_[arg->id];
             u32 r = l >= V ? u32(l - V) : l >= 0 ? u32(l) : S0;
             auto [base, off] = param_slot(k);
-            mem_access(3, 1, l >= V, r, base, off);
+            mem_access(target_android && arg->ty == Ty::I32 ? 2 : 3, 1, l >= V, r, base, off);
             if (l < 0) mem_access(3, 0, false, S0, SP, slot_off(l));
         }
     }
@@ -5251,6 +5296,60 @@ void emit_memset(A64Asm& a) {
     a.ins(ret());
 }
 
+// Moves values between the Apple arm64 register banks and memory.
+void emit_native_thunk(const Module::Thunk& t, FuncCode& out) {
+    A64Asm& a = out.a;
+    const NativeThunk& h = t.how;
+    const u32 reg = h.reg, frame = 80, home = 16, buffer = 24;
+    const bool leaves = h.kind == NativeThunk::Jump || h.kind == NativeThunk::JumpIndirect || h.kind == NativeThunk::CallStore;
+    if (reg > 7 && !leaves) fatal("internal: a native thunk register is out of range");
+    // An operand past x7 arrives in the caller's outgoing stack area.
+    auto fetch = [&](u32 to, u32 from, u32 pushed) {
+        if (from < 8) a.ins(mov_reg(1, to, from));
+        else a.ins(ldst_uimm(3, true, false, to, SP, pushed + 8 * (from - 8)));
+    };
+    auto results = [&](bool load, u32 base, i32 at) {
+        if (!h.fp) {
+            for (u32 k = 0; k < h.n; ++k) a.ins(ldst_uimm(3, load, false, k, base, u32(at) + 8 * k));
+            return;
+        }
+        for (u32 k = 0; k < h.n; ++k) a.ins(ldst_uimm(h.fp == 8 ? 3 : 2, load, true, k, base, u32(at) + h.fp * k));
+    };
+    switch (h.kind) {
+        case NativeThunk::Jump: fetch(T0, reg, 0), a.ins(br(T0)); return;
+        case NativeThunk::JumpIndirect:
+            fetch(T0, reg, 0);
+            fetch(X8, h.buffer, 0);
+            a.ins(br(T0));
+            return;
+        case NativeThunk::EnterIndirect:
+        case NativeThunk::EnterVariadic:
+            if (h.kind == NativeThunk::EnterIndirect) a.ins(mov_reg(1, reg, X8));
+            else a.ins(add_imm(1, reg, SP, 0));
+            out.calls.push_back({u32(a.pos()), t.target});
+            a.ins(b(0));
+            return;
+        case NativeThunk::CallStore:
+        case NativeThunk::EnterStore: break;
+    }
+    a.ins(ldstp(false, false, 3, FP, LR, SP, -i32(frame)));
+    a.ins(mov_sp(FP, SP));
+    if (h.kind == NativeThunk::CallStore) {
+        fetch(9, h.buffer, frame);
+        a.ins(ldst_uimm(3, 0, false, 9, SP, home));
+        fetch(T0, reg, frame);
+        a.ins(0xD63F0000u | T0 << 5);
+        a.ins(ldst_uimm(3, 1, false, 9, SP, home));
+        results(false, 9, 0);
+    } else {
+        a.ins(add_imm(1, reg, SP, buffer));
+        emit_call(out, t.target);
+        results(true, SP, i32(buffer));
+    }
+    a.ins(ldstp(true, false, 1, FP, LR, SP, i32(frame)));
+    a.ins(ret());
+}
+
 bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
     if (!f->is_runtime || f->user_body) return false;
     A64Asm& a = out.a;
@@ -5348,14 +5447,16 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
         return true;
     }
     if (n == "__ftl_fnptr_raw") {
+        for (u32 w : {0xF140401Fu, 0x54000103u, 0xAA0003F0u, 0xAA0103E0u, 0xAA0203E1u, 0xAA0303E2u, 0xAA0403E3u,
+                      0xAA0503E4u, 0xD61F0200u})
+            a.ins(w);
         // A private dispatcher must never treat an unknown ID as host code.
+        // A libc++ control block does hold the host's code addresses.
         if (target_android && parse_setup.android_cxx) {
             a.ins(brk0());
             return true;
         }
-        for (u32 w : {0xF140401Fu, 0x54000103u, 0xAA0003F0u, 0xAA0103E0u, 0xAA0203E1u, 0xAA0303E2u, 0xAA0403E3u,
-                      0xAA0503E4u, 0xD61F0200u, 0xD2800000u, 0x2F00E400u, 0xD65F03C0u})
-            a.ins(w);
+        for (u32 w : {0xD2800000u, 0x2F00E400u, 0xD65F03C0u}) a.ins(w);
         return true;
     }
     if (n == "__ftl_fnptr_raw_wide") {
@@ -5508,7 +5609,8 @@ void Executable::begin(IR::Module& m) {
     m_ = &m;
     A64Asm& a = s_->entry.a;
     pie_output = target_os_macos || opts_.pie;
-    closed_atomics = opts_.macho_closed;
+    closed_atomics = opts_.macho_closed && !m.apple_itanium;
+    exclusive_atomics = (m.apple_itanium || opts_.objc) && opts_.macho_object == MachOPlatform::IOS;
     if (target_android || opts_.macho_object != MachOPlatform::None) return;
     Function* exit_fn = find_function(m, "__ftl_exit");
     s_->tcb = add_tcb_global(m);
@@ -5680,8 +5782,32 @@ static u32 split_loops(const Vec<u32>& code, u64 addr) {
     return n;
 }
 
+// Thunks stay opaque to the optimizer. Emit the ones the finished code uses.
+static void emit_native_thunks(IR::Module& m) {
+    if (m.native_thunks.empty()) return;
+    UnorderedSet<const Function*> done;
+    auto need = [&](Function* f) {
+        auto t = m.native_thunks.find(f);
+        if (t == m.native_thunks.end() || !done.insert(f).second) return;
+        auto* code = new FuncCode;
+        emit_native_thunk(t->second, *code);
+        f->code = code, f->undefined = false;
+        m.funcs.push_back(f);
+    };
+    for (usize k = 0; k < m.funcs.size(); ++k)
+        if (const auto* fc = static_cast<const FuncCode*>(m.funcs[k]->code))
+            for (const CallFix& c : fc->calls) need(c.target);
+#if defined(HYPERCC_ELF_OBJECT) || defined(FTL_OS_MACOS)
+    for (const IR::Global& g : m.globals)
+        for (const auto& r : g.relocs)
+            if (r.callback) need(r.callback);
+#endif
+    for (const auto& [f, name] : m.host_exports) need(f);
+}
+
 void Executable::write(const char* path) {
     IR::Module& m = *m_;
+    emit_native_thunks(m);
     LinkImage link;
     link.tcb = s_->tcb;
     link.debug = opts_.debug, link.input = opts_.input, link.cxx = opts_.cxx;
@@ -5756,6 +5882,7 @@ void Executable::write(const char* path) {
     }
     link.code = reinterpret_cast<u8*>(text.data()), link.code_size = text.size() * 4;
 #if defined(FTL_OS_MACOS)
+    if (opts_.objc) return write_objc_object(path, link, m, opts_.macho_object, opts_.macho_min);
     if (opts_.macho_object != MachOPlatform::None)
         return write_macho_object(path, link, m, opts_.macho_object, opts_.macho_closed);
 #endif

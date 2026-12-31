@@ -20,7 +20,7 @@ class weak_ptr {
   template <class U> requires __ftl_sp_compat<U, T> weak_ptr(const shared_ptr<U>& s) noexcept : __p(s.__p), __n(s.__n) { __inc(); }
   ~weak_ptr() { __dec(); }
   void __inc() {
-    if (__n) __ftl_cb_inc(&((__ftl_cb*)__n)->w);
+    if (__n) __ftl_cb_inc_weak(__n);
   }
   void __dec() {
     if (__n) __ftl_cb_weak_release(__n);
@@ -28,7 +28,7 @@ class weak_ptr {
   weak_ptr& operator=(const weak_ptr& o) noexcept {
     element_type* p = o.__p;
     long* n = o.__n;
-    if (n) __ftl_cb_inc(&((__ftl_cb*)n)->w);
+    if (n) __ftl_cb_inc_weak(n);
     __dec();
     __p = p;
     __n = n;
@@ -49,13 +49,13 @@ class weak_ptr {
   template <class U> weak_ptr& operator=(const shared_ptr<U>& s) noexcept {
     element_type* p = s.__p;
     long* n = s.__n;
-    if (n) __ftl_cb_inc(&((__ftl_cb*)n)->w);
+    if (n) __ftl_cb_inc_weak(n);
     __dec();
     __p = p;
     __n = n;
     return *this;
   }
-  bool expired() const { return !__n || __builtin_ftl_asm(11 | 8 << 8, 0, __n) == 0; }
+  bool expired() const { return !__n || __ftl_cb_use_count(__n) == 0; }
   void reset() {
     __dec();
     __p = nullptr;
@@ -69,7 +69,7 @@ class weak_ptr {
     o.__p = p;
     o.__n = n;
   }
-  long use_count() const { return __n ? (long)__builtin_ftl_asm(11 | 8 << 8, 0, __n) : 0; }
+  long use_count() const { return __n ? __ftl_cb_use_count(__n) : 0; }
   shared_ptr<T> lock() const {
     shared_ptr<T> r;
     if (__n && __ftl_cb_inc_nz(__n)) {
@@ -130,31 +130,28 @@ template <class T> void __ftl_vec_erase_mv(T* d, long size, long at, long n) {
   for (long k = at; n && k + n < size; k++) d[k] = static_cast<T&&>(d[k + n]);
   __ftl_destroy_nx(d + size - n, n);
 }
-struct __ftl_vraw {
-  char* p;
-  long n, cap;
-};
+using __ftl_vraw = __ftl_vec;
 template <class T, class X, class F = void*> T* __ftl_vec_insert_obs(void* vp, long at, X* val, F make = nullptr) {
   constexpr bool rv = !is_const_v<X>;
   __ftl_vraw* v = (__ftl_vraw*)vp;
   T* d = (T*)v->p;
-  long n = v->n;
-  if (n < v->cap) {
+  long n = __ftl_vec_count(v, sizeof(T));
+  if (n < __ftl_vec_room(v, sizeof(T))) {
     if (at == n) {
       if constexpr (rv) new (d + n) T(static_cast<T&&>(*val));
       else new (d + n) T(*val);
-      v->n = n + 1;
+      __ftl_vec_set_count(v, n + 1, sizeof(T));
       return d + at;
     }
     if constexpr (rv) {
       new (d + n) T(static_cast<T&&>(d[n - 1]));
-      v->n = n + 1;
+      __ftl_vec_set_count(v, n + 1, sizeof(T));
       for (long k = n - 1; k > at; k--) d[k] = static_cast<T&&>(d[k - 1]);
       d[at] = static_cast<T&&>(*val);
     } else {
       T tmp(*val);
       new (d + n) T(static_cast<T&&>(d[n - 1]));
-      v->n = n + 1;
+      __ftl_vec_set_count(v, n + 1, sizeof(T));
       for (long k = n - 1; k > at; k--) d[k] = static_cast<T&&>(d[k - 1]);
       d[at] = static_cast<T&&>(tmp);
     }
@@ -203,9 +200,7 @@ template <class T, class X, class F = void*> T* __ftl_vec_insert_obs(void* vp, l
     for (long k = 0; k < n; k++) d[k].~T();
   }
   ::free(d);
-  v->p = (char*)nb;
-  v->n = n + 1;
-  v->cap = nc;
+  __ftl_vec_adopt(v, (char*)nb, n + 1, nc, sizeof(T));
   return nb + at;
 }
 [[ftl::hooks(lib_vec_reloc_copy = __ftl_vec_reloc_copy)]];
@@ -226,8 +221,8 @@ template <class T> void __ftl_vec_reloc_copy(T* d, T* s, long n, T* x) {
 template <class V, class X> void __ftl_vec_put(V& v, X&& x) {
   using E = remove_cvref_t<decltype(v[0])>;
   __ftl_vraw* r = (__ftl_vraw*)(void*)&v;
-  ::new ((void*)((E*)r->p + r->n)) E(static_cast<X&&>(x));
-  r->n++;
+  ::new ((void*)((E*)r->p + __ftl_vec_count(r, sizeof(E)))) E(static_cast<X&&>(x));
+  __ftl_vec_set_count(r, __ftl_vec_count(r, sizeof(E)) + 1, sizeof(E));
 }
 template <bool End = false, class V, class It> void __ftl_insert_k(V& v, long at, long k, It src) {
   long old = v.size(), tail = old - at;
@@ -240,9 +235,9 @@ template <bool End = false, class V, class It> void __ftl_insert_k(V& v, long at
       static_assert(ok || drops, "invalid conversion of the range's element to the vector's element type (no direct-initialization of the element from it)");
       auto put = [&](V& o) {
         __ftl_vraw* r = (__ftl_vraw*)(void*)&o;
-        E* d = (E*)r->p + r->n;
+        E* d = (E*)r->p + __ftl_vec_count(r, sizeof(E));
         for (long i = 0; i < k; i++) d[i] = static_cast<E>(src[i]);
-        r->n += k;
+        __ftl_vec_set_count(r, __ftl_vec_count(r, sizeof(E)) + k, sizeof(E));
       };
       if ((long)v.capacity() >= old + k) return put(v);
       V nv;
@@ -621,7 +616,7 @@ template <class C> struct __ftl_str_members {
     if (n > __s().max_size()) throw length_error("basic_string::_M_create");
     if ((long)n > __ftl_slen(__r())) __ftl_str_reserve(__r(), (long)n);
     long k = (long)static_cast<Op&&>(op)(__ftl_sdata(__r()), static_cast<unsigned long&&>(n));
-    if (__r()->cap < 0) __ftl_ssetlen(__r(), k);
+    if (__ftl_str_is_heap(__r())) __ftl_ssetlen(__r(), k);
     else __ftl_spad(__r(), k);
   }
   string& __s() { return *(string*)(void*)this; }
@@ -1018,6 +1013,7 @@ template <class R, class... A> struct __ftl_function_base<R(A...)> {
     return __id < 0 ? (const T*)__ftl_callable_manage(__id, (void*)&__obj, 3) : (const T*)(const void*)&__id;
   }
 };
+const type_info* __ftl_exc_info(int id, const type_info* target, long* offset) noexcept;
 [[ftl::hooks(exc_obj = __o, exc_type = __t)]];
 struct exception_ptr {
   void* __o = nullptr;
@@ -1045,6 +1041,16 @@ struct exception_ptr {
   ~exception_ptr() { __builtin_ftl_exc_unref(__o, __t); }
   explicit operator bool() const noexcept { return __o != nullptr; }
   bool operator==(const exception_ptr& b) const noexcept { return __o == b.__o; }
+  const type_info* __type() const noexcept {
+    long offset;
+    return __o ? __ftl_exc_info(__t, nullptr, &offset) : nullptr;
+  }
+  void* __object(const type_info* target) const noexcept {
+    if (!__o || !target) return __o;
+    long offset = -1;
+    __ftl_exc_info(__t, target, &offset);
+    return offset < 0 ? nullptr : static_cast<char*>(__o) + offset;
+  }
 };
 template <class E> exception_ptr __ftl_make_eptr_copy(E e) noexcept {
   try { throw e; } catch (...) { return current_exception(); }
@@ -1208,6 +1214,227 @@ template <class T> requires(__ftl_lt_el<T> && !__ftl_partial_el<T>) bool operato
   }
   return a.size() < b.size();
 }
+//@section *
+#if __FTL_LIBCXX_LAYOUT
+// libc++'s vector<bool>: packed words, a count of bits and a capacity in words.
+struct __ftl_bit_ref {
+  unsigned long* __w;
+  unsigned long __m;
+  constexpr __ftl_bit_ref(unsigned long* w, unsigned long i) noexcept : __w(w + i / 64), __m(1UL << i % 64) {}
+  constexpr __ftl_bit_ref(const __ftl_bit_ref&) noexcept = default;
+  constexpr operator bool() const noexcept { return *__w & __m; }
+  constexpr bool operator~() const noexcept { return !(*__w & __m); }
+  constexpr const __ftl_bit_ref& operator=(bool v) const noexcept {
+    v ? *__w |= __m : *__w &= ~__m;
+    return *this;
+  }
+  constexpr const __ftl_bit_ref& operator=(const __ftl_bit_ref& o) const noexcept { return *this = bool(o); }
+  constexpr void flip() const noexcept { *__w ^= __m; }
+  friend constexpr void swap(__ftl_bit_ref a, __ftl_bit_ref b) noexcept {
+    bool t = a;
+    a = bool(b), b = t;
+  }
+  friend constexpr void swap(__ftl_bit_ref a, bool& b) noexcept {
+    bool t = a;
+    a = b, b = t;
+  }
+  friend constexpr void swap(bool& a, __ftl_bit_ref b) noexcept {
+    bool t = a;
+    a = b, b = t;
+  }
+};
+template <bool Const> struct __ftl_bit_iter {
+  using iterator_category = random_access_iterator_tag;
+  using value_type = bool;
+  using difference_type = long;
+  using pointer = void;
+  using reference = conditional_t<Const, bool, __ftl_bit_ref>;
+  unsigned long* __w = nullptr;
+  long __i = 0;
+  constexpr __ftl_bit_iter() = default;
+  constexpr __ftl_bit_iter(unsigned long* w, long i) noexcept : __w(w), __i(i) {}
+  constexpr __ftl_bit_iter(const __ftl_bit_iter<!Const>& o) noexcept requires Const : __w(o.__w), __i(o.__i) {}
+  constexpr reference operator*() const noexcept { return __ftl_bit_ref(__w, (unsigned long)__i); }
+  constexpr reference operator[](long n) const noexcept { return *(*this + n); }
+  constexpr __ftl_bit_iter& operator++() noexcept { return ++__i, *this; }
+  constexpr __ftl_bit_iter& operator--() noexcept { return --__i, *this; }
+  constexpr __ftl_bit_iter operator++(int) noexcept { return {__w, __i++}; }
+  constexpr __ftl_bit_iter operator--(int) noexcept { return {__w, __i--}; }
+  constexpr __ftl_bit_iter& operator+=(long n) noexcept { return __i += n, *this; }
+  constexpr __ftl_bit_iter& operator-=(long n) noexcept { return __i -= n, *this; }
+  constexpr __ftl_bit_iter operator+(long n) const noexcept { return {__w, __i + n}; }
+  constexpr __ftl_bit_iter operator-(long n) const noexcept { return {__w, __i - n}; }
+  friend constexpr __ftl_bit_iter operator+(long n, __ftl_bit_iter i) noexcept { return i + n; }
+  template <bool C> constexpr long operator-(const __ftl_bit_iter<C>& o) const noexcept { return __i - o.__i; }
+  template <bool C> constexpr bool operator==(const __ftl_bit_iter<C>& o) const noexcept { return __i == o.__i; }
+  template <bool C> constexpr strong_ordering operator<=>(const __ftl_bit_iter<C>& o) const noexcept { return __i <=> o.__i; }
+};
+template <class A> class vector<bool, A> {
+  unsigned long* __p = nullptr;
+  unsigned long __n = 0, __cap = 0;
+  __ftl_no_unique_address A __a;
+  using __W = typename allocator_traits<A>::template rebind_alloc<unsigned long>;
+  void __drop() {
+    if (__p) __W(__a).deallocate(__p, __cap);
+    __p = nullptr, __n = __cap = 0;
+  }
+  void __grow(unsigned long n) {
+    if (n > max_size()) throw length_error("vector<bool>");
+    if (n > capacity()) reserve(n < 2 * capacity() ? 2 * capacity() : n);
+  }
+  void __take(vector& o) noexcept {
+    __p = o.__p, __n = o.__n, __cap = o.__cap;
+    o.__p = nullptr, o.__n = o.__cap = 0;
+  }
+
+ public:
+  using value_type = bool;
+  using allocator_type = A;
+  using size_type = unsigned long;
+  using difference_type = long;
+  using reference = __ftl_bit_ref;
+  using const_reference = bool;
+  using iterator = __ftl_bit_iter<false>;
+  using const_iterator = __ftl_bit_iter<true>;
+  using pointer = iterator;
+  using const_pointer = const_iterator;
+  using reverse_iterator = std::reverse_iterator<iterator>;
+  using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+  constexpr vector() noexcept {}
+  explicit vector(const A& a) noexcept : __a(a) {}
+  explicit vector(unsigned long n, const A& a = A()) : __a(a) { resize(n); }
+  vector(unsigned long n, bool v, const A& a = A()) : __a(a) { resize(n, v); }
+  template <class It> requires(__ftl_iter_arg<It>) vector(It f, It l, const A& a = A()) : __a(a) { assign(f, l); }
+  vector(initializer_list<bool> il, const A& a = A()) : __a(a) { assign(il.begin(), il.end()); }
+  vector(const vector& o) : __a(o.__a) { *this = o; }
+  vector(vector&& o) noexcept : __a(o.__a) { __take(o); }
+  ~vector() { __drop(); }
+  vector& operator=(const vector& o) {
+    if (this == &o) return *this;
+    __n = 0;
+    __grow(o.__n);
+    for (unsigned long i = 0; i < (o.__n + 63) / 64; ++i) __p[i] = o.__p[i];
+    __n = o.__n;
+    return *this;
+  }
+  vector& operator=(vector&& o) noexcept {
+    if (this != &o) __drop(), __take(o);
+    return *this;
+  }
+  vector& operator=(initializer_list<bool> il) { return assign(il.begin(), il.end()), *this; }
+  template <class It> requires(__ftl_iter_arg<It>) void assign(It f, It l) {
+    vector t(__a);
+    for (; f != l; ++f) t.push_back(bool(*f));
+    swap(t);
+  }
+  void assign(unsigned long n, bool v) { __n = 0, resize(n, v); }
+  void assign(initializer_list<bool> il) { assign(il.begin(), il.end()); }
+  A get_allocator() const noexcept { return __a; }
+  unsigned long size() const noexcept { return __n; }
+  unsigned long max_size() const noexcept { return 0x7fffffffffffffffUL; }
+  unsigned long capacity() const noexcept { return __cap * 64; }
+  bool empty() const noexcept { return !__n; }
+  iterator begin() noexcept { return {__p, 0}; }
+  iterator end() noexcept { return {__p, (long)__n}; }
+  const_iterator begin() const noexcept { return {__p, 0}; }
+  const_iterator end() const noexcept { return {__p, (long)__n}; }
+  const_iterator cbegin() const noexcept { return begin(); }
+  const_iterator cend() const noexcept { return end(); }
+  reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+  reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+  const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+  const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+  const_reverse_iterator crbegin() const noexcept { return rbegin(); }
+  const_reverse_iterator crend() const noexcept { return rend(); }
+  reference operator[](unsigned long i) noexcept { return {__p, i}; }
+  bool operator[](unsigned long i) const noexcept { return __p[i / 64] >> i % 64 & 1; }
+  reference at(unsigned long i) { return __ftl_check_index((long)i, (long)__n, 2), (*this)[i]; }
+  bool at(unsigned long i) const { return __ftl_check_index((long)i, (long)__n, 2), (*this)[i]; }
+  reference front() noexcept { return (*this)[0]; }
+  bool front() const noexcept { return (*this)[0]; }
+  reference back() noexcept { return (*this)[__n - 1]; }
+  bool back() const noexcept { return (*this)[__n - 1]; }
+  void reserve(unsigned long n) {
+    if (n > max_size()) throw length_error("vector::reserve");
+    if (n <= capacity()) return;
+    unsigned long c = (n + 63) / 64, used = (__n + 63) / 64;
+    unsigned long* p = __W(__a).allocate(c);
+    for (unsigned long i = 0; i < c; ++i) p[i] = i < used ? __p[i] : 0;
+    if (__p) __W(__a).deallocate(__p, __cap);
+    __p = p, __cap = c;
+  }
+  void shrink_to_fit() {
+    if ((__n + 63) / 64 == __cap) return;
+    vector t(__a);
+    t.reserve(__n), t = *this;
+    swap(t);
+  }
+  void resize(unsigned long n, bool v = false) {
+    __grow(n);
+    for (unsigned long i = __n; i < n;)
+      if (i % 64 == 0 && n - i >= 64) __p[i / 64] = v ? ~0UL : 0, i += 64;
+      else (*this)[i++] = v;
+    __n = n;
+  }
+  void push_back(bool v) {
+    __grow(__n + 1);
+    (*this)[__n++] = v;
+  }
+  template <class... X> reference emplace_back(X&&... x) {
+    push_back(bool(static_cast<X&&>(x)...));
+    return back();
+  }
+  void pop_back() noexcept { --__n; }
+  void clear() noexcept { __n = 0; }
+  iterator insert(const_iterator at, unsigned long n, bool v) {
+    const unsigned long k = (unsigned long)at.__i, old = __n;
+    resize(old + n);
+    for (unsigned long i = old; i-- > k;) (*this)[i + n] = bool((*this)[i]);
+    for (unsigned long i = 0; i < n; ++i) (*this)[k + i] = v;
+    return begin() + (long)k;
+  }
+  iterator insert(const_iterator at, bool v) { return insert(at, 1UL, v); }
+  template <class X> iterator emplace(const_iterator at, X&& x) { return insert(at, bool(static_cast<X&&>(x))); }
+  template <class It> requires(__ftl_iter_arg<It>) iterator insert(const_iterator at, It f, It l) {
+    const vector t(f, l, __a);
+    iterator r = insert(at, t.size(), false);
+    for (unsigned long i = 0; i < t.size(); ++i) r[(long)i] = t[i];
+    return r;
+  }
+  iterator insert(const_iterator at, initializer_list<bool> il) { return insert(at, il.begin(), il.end()); }
+  iterator erase(const_iterator f, const_iterator l) {
+    const unsigned long k = (unsigned long)f.__i, n = (unsigned long)(l - f);
+    for (unsigned long i = k; n && i + n < __n; ++i) (*this)[i] = bool((*this)[i + n]);
+    __n -= n;
+    return begin() + (long)k;
+  }
+  iterator erase(const_iterator at) { return erase(at, at + 1); }
+  void flip() noexcept {
+    for (unsigned long i = 0; i < (__n + 63) / 64; ++i) __p[i] = ~__p[i];
+  }
+  static void swap(reference a, reference b) noexcept {
+    bool t = a;
+    a = bool(b), b = t;
+  }
+  void swap(vector& o) noexcept {
+    vector t(static_cast<vector&&>(o));
+    o.__take(*this), __take(t);
+  }
+  friend void swap(vector& a, vector& b) noexcept { a.swap(b); }
+  friend bool operator==(const vector& a, const vector& b) {
+    if (a.__n != b.__n) return false;
+    for (unsigned long i = 0; i < a.__n / 64; ++i)
+      if (a.__p[i] != b.__p[i]) return false;
+    const unsigned long rest = a.__n % 64;
+    return !rest || !((a.__p[a.__n / 64] ^ b.__p[a.__n / 64]) << (64 - rest));
+  }
+  friend strong_ordering operator<=>(const vector& a, const vector& b) {
+    for (unsigned long i = 0; i < a.__n && i < b.__n; ++i)
+      if (a[i] != b[i]) return a[i] <=> b[i];
+    return a.__n <=> b.__n;
+  }
+};
+#endif
 //@section vector deque queue stack list forward_list map set
 template <class A, class B> int __ftl_seq_cmp3(const A& a, const B& b) {
   auto i = a.begin();

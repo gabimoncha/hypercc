@@ -662,7 +662,7 @@ u8 Parser::scan_std_usings() {
 }
 
 void Parser::check_std_prefix(usize at) {
-    if (!cxx()) std_prefix_state_ = 1;
+    if (!cxx() || parse_setup.sdk_library) std_prefix_state_ = 1;
     if (std_prefix_state_ == 1 || soft_depth > 0) return;
     if (at >= toks_.size() || (at > 0 && toks_[at - 1].kind == Tok::ColonColon)) return;
     const Token& t = toks_[at];

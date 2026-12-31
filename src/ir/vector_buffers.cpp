@@ -22,6 +22,8 @@ constexpr i64 vs_budget = 64;
 }
 
 bool promote_vector_buffers(Function& f) {
+    // The promotion models a count and a capacity, which libc++ headers do not store.
+    if constexpr (target_libcxx_layout) return false;
     auto candidate = [](const Inst* i) {
         if (i->op != Op::Call || i->ops.size() != 4 || i->ops[0]->op != Op::Alloca || i->ops[0]->imm != 24
             || !i->ops[2]->is_const() || !i->ops[3]->is_const() || !i->callee->vec_alloc)

@@ -1,9 +1,86 @@
 // MIT License, see LICENSE
 // Build with Apple Clang and link once per host. No hypercc C++ types cross here.
+#include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <new>
+#include <os/lock.h>
 #include <pthread.h>
+#include <time.h>
+
+// The private chrono implementation numbers clocks as in macos_sys.h.
+extern "C" long hypercc_macho_clock_gettime(long id, long* out) noexcept {
+    constexpr clockid_t clocks[] = {CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID,
+        CLOCK_THREAD_CPUTIME_ID, CLOCK_MONOTONIC_RAW, CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC};
+    if (id < 0 || id >= 8) return -EINVAL;
+    timespec ts{};
+    if (clock_gettime(clocks[id], &ts)) return -errno;
+    out[0] = ts.tv_sec;
+    out[1] = ts.tv_nsec;
+    return 0;
+}
+
+extern "C" int hypercc_macho_create(unsigned long* out, const void* attr, long id, void* arg,
+                                    void* (*dispatch)(long, void*)) noexcept {
+    // The bundled attribute layout is private. Only default attributes
+    // can be passed through without translating scheduling and stack state.
+    if (attr) return EINVAL;
+    struct Task {
+        long id;
+        void* arg;
+        void* (*run)(long, void*);
+    };
+    auto* task = new (std::nothrow) Task{id, arg, dispatch};
+    if (!task) return 11; // bundled EAGAIN
+    pthread_t thread;
+    int rc = pthread_create(&thread, nullptr, [](void* data) -> void* {
+        Task t = *static_cast<Task*>(data);
+        delete static_cast<Task*>(data);
+        return t.run(t.id, t.arg);
+    }, task);
+    if (rc) {
+        delete task;
+        return rc == EAGAIN ? 11 : rc;
+    }
+    *out = reinterpret_cast<unsigned long>(thread);
+    return 0;
+}
+
+extern "C" int hypercc_macho_join(unsigned long thread, void** result) noexcept {
+    int rc = pthread_join(reinterpret_cast<pthread_t>(thread), result);
+    return rc == EDEADLK ? 35 : rc; // bundled EDEADLK
+}
+
+// The bundled POSIX layer translates Darwin errors to its own errno values.
+extern "C" int* hypercc_macho_errno() noexcept {
+    static thread_local int value;
+    return &value;
+}
+
+extern "C" int hypercc_macho_gettid() noexcept {
+    return static_cast<int>(pthread_mach_thread_np(pthread_self()));
+}
+
+extern "C" int hypercc_macho_trylock(os_unfair_lock_t lock) noexcept {
+    return os_unfair_lock_trylock(lock);
+}
+
+extern "C" void hypercc_macho_flush() noexcept {
+    std::fflush(stdout);
+}
+
+// Native extension entry points cannot be represented by private dispatcher IDs.
+static thread_local bool loader_error;
+extern "C" void* hypercc_macho_dlopen(const char*, int) noexcept { loader_error = true; return nullptr; }
+extern "C" void* hypercc_macho_dlsym(void*, const char*) noexcept { loader_error = true; return nullptr; }
+extern "C" int hypercc_macho_dlclose(void*) noexcept { loader_error = true; return -1; }
+extern "C" char* hypercc_macho_dlerror() noexcept {
+    if (!loader_error) return nullptr;
+    loader_error = false;
+    static thread_local char error[] = "dynamic loading disabled in closed modules";
+    return error;
+}
 
 // A function-local static's fast path reads its guard with LDAR. Zero
 // permits initialization, negative means busy, positive means complete.
@@ -72,6 +149,33 @@ extern "C" void* hypercc_macho_aligned_alloc(std::size_t alignment, std::size_t 
     std::size_t rounded;
     if (__builtin_add_overflow(size, alignment - 1, &rounded)) return nullptr;
     return std::aligned_alloc(alignment, rounded & ~(alignment - 1));
+}
+
+// Publish only allocation errors to the module. A successful allocation
+// or an implementation-defined null result for zero bytes preserves errno.
+static void* allocation_result(void* p, bool nonzero) noexcept {
+    if (!p && nonzero) *hypercc_macho_errno() = ENOMEM;
+    return p;
+}
+
+extern "C" void* hypercc_macho_malloc(std::size_t n) noexcept {
+    return allocation_result(std::malloc(n), n != 0);
+}
+
+extern "C" void* hypercc_macho_calloc(std::size_t count, std::size_t n) noexcept {
+    return allocation_result(std::calloc(count, n), count && n);
+}
+
+extern "C" void* hypercc_macho_realloc(void* p, std::size_t n) noexcept {
+    return allocation_result(std::realloc(p, n), n != 0);
+}
+
+extern "C" void* hypercc_macho_c_aligned_alloc(std::size_t alignment, std::size_t n) noexcept {
+    if (!alignment || (alignment & (alignment - 1))) {
+        *hypercc_macho_errno() = EINVAL;
+        return nullptr;
+    }
+    return allocation_result(hypercc_macho_aligned_alloc(alignment, n), n != 0);
 }
 
 extern "C" void hypercc_macho_free_later(void* p) noexcept {

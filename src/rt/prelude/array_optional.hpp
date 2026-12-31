@@ -355,10 +355,10 @@ template <class T, class It> void __ftl_vec_extend(vector<T>& v, It f, It l, uns
   if constexpr (__ftl_wrapped_v<It>) return __ftl_vec_extend(v, f.p, l.p, k);
   else {
   __ftl_vec* r = (__ftl_vec*)(void*)&v;
-  T* d = (T*)r->p + r->n;
+  T* d = (T*)r->p + __ftl_vec_count(r, sizeof(T));
   if constexpr (__ftl_direct_v<It> && is_same_v<remove_const_t<__ftl_elem_t<It>>, T> && is_trivially_constructible_v<T, decltype(*f)>) {
     if (k) __builtin_memcpy((void*)d, (const void*)__ftl_raw_it(f), k * sizeof(T));
-    r->n += (long)k;
+    __ftl_vec_set_count(r, __ftl_vec_count(r, sizeof(T)) + (long)k, sizeof(T));
   } else if constexpr (is_scalar_v<T>) {
     constexpr bool ok = is_constructible_v<T, decltype(*f)>;
     constexpr bool drops = is_pointer_v<T> && is_convertible_v<decltype(*f), const volatile remove_pointer_t<T>*>;
@@ -371,13 +371,13 @@ template <class T, class It> void __ftl_vec_extend(vector<T>& v, It f, It l, uns
       }
     else if constexpr (__ftl_direct_v<It>) for (unsigned long i = 0; i < k; i++) d[i] = static_cast<T>(f[i]);
     else for (unsigned long i = 0; i < k; i++, (void)++f) d[i] = static_cast<T>(*f);
-    r->n += (long)k;
+    __ftl_vec_set_count(r, __ftl_vec_count(r, sizeof(T)) + (long)k, sizeof(T));
   } else if constexpr (is_rvalue_reference_v<decltype(*f)> && is_move_constructible_v<T>) {
     for (; f != l; ++f) v.emplace_back(*f);
   } else {
     for (; f != l; ++f, (void)++d) {
       ::new ((void*)d) T(*f);
-      r->n++;
+      __ftl_vec_set_count(r, __ftl_vec_count(r, sizeof(T)) + 1, sizeof(T));
     }
   }
   }

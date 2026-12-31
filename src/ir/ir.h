@@ -466,10 +466,23 @@ inline void missed_tail(ThinVec<MustTail>& list, const Inst* c, TailMiss why) {
 struct AndroidAbi {
     i8 gp[8] = {};
     i8 result = 0;
+    bool variadic = false;
+};
+
+// Operands of a call, or parameters of an entry point, with a fixed place in
+// the platform ABI. They follow the ordinary ones in this order.
+struct NativeAbi {
+    bool sret = false;          // The address of an indirect class result.
+    u8 ret_count = 0;           // The address that receives register results. An entry returns the values.
+    bool indirect = false;      // The address to call.
+    Ty ret_mem = Ty::None;
+    [[nodiscard]] u32 fixed() const { return u32(sret) + (ret_count && !entry) + indirect; }
+    bool entry = false;
 };
 
 struct Function {
-#if defined(HYPERCC_ANDROID)
+    const NativeAbi* native = nullptr;
+#if defined(HYPERCC_ELF_OBJECT)
     AndroidAbi android_abi;
 #else
     static constexpr AndroidAbi android_abi{};
@@ -543,6 +556,7 @@ struct Function {
     bool calls_setjmp = false;
     bool never_entered = false;
     bool weak_inline : 1 = false;
+    bool weak_import : 1 = false;
     bool no_popcnt : 1 = false;
     bool exc_entry_clear = false;
     bool keeps_exc_flag = false;
@@ -618,7 +632,8 @@ struct Function {
     }
 };
 #ifndef FTL_CHECKED
-static_assert(sizeof(void*) != 8 || sizeof(Function) == 496 + sizeof(String) + (target_android ? 16 : 0),
+static_assert(sizeof(void*) != 8 || sizeof(Function) == 504 + sizeof(String)
+                  + ((target_android || (target_os_linux && target_is_x64)) ? 16 : 0),
               "unexpected Function layout");
 #endif
 [[nodiscard, gnu::always_inline]] inline usize id_count(const Function& f, const Inst*) { return usize(f.next_id); }
@@ -856,14 +871,20 @@ struct Global {
     bool tls = false;
     bool lazy_guard = false;
     bool readonly = false;
+    u8 linkage = 0; // ElfLinkage of a C++ ABI object
+    // The loader or another image can change this global.
+    bool host = false;
+    HostVar place;
+    // Linkage outside the module. Code reaches such a variable through a
+    // pointer slot, so no pass can assume it sees every access.
+    enum Link : u8 { Private, Import, Strong, Weak } link = Private;
+    String symbol;
     struct Reloc {
         u32 offset;
         i32 string_index;
         i32 global_index = -1;
         i64 addend = 0;
-#if defined(HYPERCC_ANDROID)
         Function* callback = nullptr;
-#endif
     };
     Vec<Reloc> relocs;
 };
@@ -897,6 +918,8 @@ struct Module {
     Function* exc_lookup = nullptr;
     i32 exc_descriptor = -1;
 #endif
+    Function* initializer = nullptr;
+    bool apple_itanium = false;
     bool lazy_guards = false;
     bool global_uses_ready = false;
     bool avx2 = false;
@@ -916,7 +939,18 @@ struct Module {
     u64 max_memory = 0;
     UnorderedMap<const Function*, Pair<String, String>> host_imports;
     Vec<Pair<Function*, String>> host_exports;
+#if defined(HYPERCC_ELF_OBJECT)
+    UnorderedMap<const Function*, u32> itanium_slots;
+    // Address-taken private variadics, and the dispatchers that call them
+    // with a packed list instead of the platform's variadic registers.
+    UnorderedSet<const Function*> packed_targets, packed_calls, typed_variadics, integer_variadics;
+#endif
     Vec<Pair<Function*, Function*>> callbacks;
+    struct Thunk {
+        NativeThunk how;
+        Function* target;
+    };
+    UnorderedMap<const Function*, Thunk> native_thunks;
     i64 fn_ids = 0;
     Vec<i32> const_pool;
     UnorderedMap<u64, Vec<i32>> const_pool_index;

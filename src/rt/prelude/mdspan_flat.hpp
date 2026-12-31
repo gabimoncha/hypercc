@@ -712,8 +712,8 @@ template <class T> void __ftl_flat_weave(vector<T>& d, vector<T>& add, const vec
       if (e != at[i]) memmove((void*)(p + at[i] + i + 1), (const void*)(p + at[i]), (unsigned long)(e - at[i]) * sizeof(T));
       __builtin_memcpy((void*)(p + at[i] + i), (const void*)(add.data() + i), sizeof(T));
     }
-    ((__ftl_vec*)&d)->n = n + m;
-    ((__ftl_vec*)&add)->n = 0;
+    __ftl_vec_set_count((__ftl_vec*)&d, n + m, sizeof(T));
+    __ftl_vec_set_count((__ftl_vec*)&add, 0, sizeof(T));
   } else if (at[0] == n) {
     for (long i = 0; i < m; ++i) d.push_back(static_cast<T&&>(add[i]));
   } else {

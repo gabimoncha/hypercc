@@ -1,5 +1,106 @@
 # Build from source
 
+## Experimental Itanium C++ objects
+
+Use the Linux x86-64 compiler or either Android compiler below. This
+mode compiles each C++ source to a PIC ELF relocatable object with native
+code, C++ names and relocations. Ordinary Linux `-c` still writes serialized
+translation units. Use the platform C++ linker for the final program.
+
+```bash
+build/hypercc --abi=itanium -std=c++23 -O3 -c tests/itanium.cpp -o build/native.o
+clang++ -std=c++23 -O3 tests/itanium-peer.cpp build/native.o -o build/peer
+build/peer
+bash tests/itanium.sh build/hypercc
+# With ANDROID_NDK_HOME set, exercise Bionic and NDK libc++ on Linux too.
+bash tests/itanium.sh build/hypercc-x64-android
+QEMU_AARCH64=/path/to/qemu-aarch64 bash tests/itanium.sh build/hypercc-a64-android
+```
+
+Use non-template free functions, methods, constructors and destructors. Pass
+scalar values, pointers and references. Integers of 32 or 64 bits and
+pointers may spill to the stack. Keep exceptions on one side of every call,
+including callbacks. Native objects have no unwind information, so an
+exception that reaches one terminates the process. That includes a failed
+allocation and `typeid` of a null pointer.
+
+### Classes, ownership and type information
+
+A class with public single inheritance can cross the boundary in both
+directions. Either compiler can define it, derive from it, call it, cast it
+and delete it.
+
+```bash
+bash tests/itanium-vtable.sh build/hypercc
+bash tests/itanium-vtable.sh build/hypercc-x64-android
+QEMU_AARCH64=/path/to/qemu-aarch64 bash tests/itanium-vtable.sh build/hypercc-a64-android
+```
+
+Objects hold a real vtable pointer. The object that defines the key
+function, the first virtual function that is neither pure nor inline, emits
+strong `_ZTV`, `_ZTI` and `_ZTS` symbols. Other objects import them. A class
+without a key function gets weak definitions everywhere. `new` and `delete`
+call the host's operators, `typeid` and `dynamic_cast` on pointers use its
+C++ runtime, and `delete` goes through the deleting destructor.
+
+These are rejected: multiple, virtual and non-public inheritance, a
+non-polymorphic base of a polymorphic class, bases from the standard library,
+covariant returns that adjust a pointer, a `dynamic_cast` to a reference,
+nothrow `new`, `typeid` of pointers and enumerations, and global objects that
+need a constructor call, which includes every polymorphic one.
+Members of template classes stay private to the object that uses them.
+`type_info::hash_code` differs from the host library's.
+
+### Shared records and containers
+
+Both compilers must agree on every record that crosses the boundary. These
+library classes have one layout in both. Share them by reference or inside a
+record or polymorphic class, if their elements can be shared too. Either side
+may grow or free them.
+
+- `std::vector`, except `vector<bool>`
+- `std::array`, `std::pair`, `std::initializer_list` and dynamic `std::span`
+- `std::unique_ptr` with the default deleter
+- `std::atomic` of 1, 2, 4 or 8 bytes
+- `std::string_view` with NDK libc++. Linux libstdc++ orders it differently.
+
+Exported and imported signatures, virtual functions and their records are
+checked. Other library classes are rejected there, including `std::string`,
+`std::optional`, `std::function`, maps, locks and `FILE`. They work inside
+the module. Keep functions that take them static or in an anonymous
+namespace. A user class behind a pointer field is treated as private to one
+side and is not checked.
+
+The environment, `errno`, `exit`, `atexit` and `rand` belong to the host.
+Shared state always synchronizes. Paths that print through hypercc's own
+stdio and local statics with a dynamic initializer are rejected.
+
+Variables stay private. Mutable inline variables, inline static members and
+statics in inline functions or templates are rejected when used, since each
+side would update its own copy. External data, aggregates by value, variadic
+functions, user TLS and unwinding are outside this experimental subset.
+
+### Additional x86-64 Android layout support
+
+For the NDK r27b x86-64 compiler, add `-DHYPERCC_LIBCXX_LAYOUT=1` when
+building **both** mkimage and unity.cpp. Regenerate the library image.
+This opts into libc++ layout for strings, packed boolean vectors and
+shared ownership. The default configuration stays unchanged. This mode
+also handles a subset of small trivial records passed by value, including
+mixed floating and integer fields, and direct outgoing variadic calls.
+Use `-fno-exceptions` on the hypercc side. Keep exceptions within one
+compiler and avoid passing objects through erased pointers, where type and
+layout checks cannot protect the caller.
+
+Run these checks on x86-64 Linux. The Yoga test takes an optional second
+argument pointing at the ReactCommon/yoga directory. Otherwise it downloads
+the pinned React Native sources.
+
+```bash
+bash tests/libcxx-abi.sh build/hypercc-x64-android
+bash tests/itanium-yoga.sh build/hypercc-x64-android
+```
+
 ## Android shared libraries
 
 These experimental **hypercc** cross compilers build on Apple silicon and
@@ -69,9 +170,10 @@ Use `--import=NAME` for a declared external C function, or use
 different name. Supply extra DSOs with `--android-lib=/absolute/path/libname.so`.
 Each must have a matching SONAME and be packaged by the caller.
 
-Use C input with fixed scalar or pointer arguments and results. All native
-arguments must fit in registers. Callbacks also need a free integer register
-for their code pointer. Integer arguments and results of 8, 16 and 32 bits
+Use C input with fixed scalar or pointer arguments and results. Integer
+arguments of 32 or 64 bits, pointers and the callback address may spill
+to the stack. Floating-point and smaller integer arguments must fit in
+registers. Integer arguments and results of 8, 16 and 32 bits
 are normalized at native boundaries. Android uses real relocated function
 addresses, including in file-scope aggregate initializers. In Android C,
 `__builtin_ftl_callback` returns the function pointer unchanged.
@@ -87,6 +189,52 @@ global initialization, aggregates by value, weak symbols and assembly.
 Use explicit imports for Bionic functions, with aliases to avoid builtin names.
 Both Android modes reject long double at native boundaries and AArch64
 16-byte compare and exchange.
+
+### Experimental Android C runtime
+
+Use `--android-c-runtime --android-object` for C modules needing the host
+heap, Bionic errno, file I/O and private runtime TLS. Link with the NDK
+Clang driver to supply compiler-rt. The Linux frontend still supplies
+its own headers, types and constants. This is a tested subset of the
+LP64 interfaces. User TLS, instrumentation and process startup remain
+unsupported.
+
+Pass null attributes to `pthread_create`. The bundled `pthread_attr_t`
+has a different layout from Bionic's. The wrapper returns `EINVAL` for
+every non-null attribute pointer, including calls through function tables.
+Keep the bundled declarations for runtime functions. Incompatible
+prototypes and explicit imports bypassing this wrapper are rejected.
+
+Bionic owns environment changes, calendar conversions, time zone selection
+and `atexit`, `at_quick_exit` and `pthread_atfork` registration. Use `getenv`,
+`setenv`, `putenv`, `unsetenv`, `clearenv` and `tzset`. Read the offset and zone from `localtime_r`'s `struct tm`.
+Direct access to `environ`, `timezone`, `daylight` and `tzname` is unsupported.
+
+Thread cancellation, `pthread_tryjoin_np`, thread-specific keys and default
+thread attributes are rejected. The bundled versions keep records that Bionic
+threads do not use.
+
+The bundled loader cannot open shared libraries on Android. Its `dlopen`
+and `dlsym` return null and `dlerror` reports the limitation. Linking
+`-ldl` leaves those bundled calls in place. The Linux `-fdlopen` bridge
+requires glibc and is unavailable here. SQLite's Unix VFS can expose its
+loader callbacks while extension loading still fails. Use
+`SQLITE_OMIT_LOAD_EXTENSION` to omit them when building SQLite without
+dynamic extensions.
+
+The bundled open, fcntl and mremap wrappers use the Linux kernel ABI.
+Fixed callbacks use native addresses. Variadic functions use a private packed
+argument list, but their addresses are native entries. Native code can call
+one from an erased table, or replace it with a fixed or variadic function of
+its own. The arguments must be integers or pointers when native code calls in.
+An entry traps if its function reads any other type with `va_arg` or passes its
+list on, because the types are unknown there. Calls from the module to native
+variadics also accept up to eight floating-point arguments. With more, or with
+an argument wider than eight bytes or an aggregate, the call traps before it
+reaches a native target. The module's own functions still accept it.
+Variadic pointers in exported or imported signatures are still rejected.
+Pass them through a fixed function pointer type or `void *`. The tests in
+`tests/android-abi.sh` exercise these paths with static Bionic at API 29.
 
 ### Isolated Android C++
 

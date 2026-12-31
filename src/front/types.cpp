@@ -371,8 +371,10 @@ Type* vector(Type* elem) {
     sd->hidden_fields = true;
     sd->dsize = sd->nvsize = vector_size;
     sd->fields.push_back(Field(interner().intern("__data"), ptr(elem), 0));
-    sd->fields.push_back(Field(interner().intern("__size"), long_type, 8));
-    sd->fields.push_back(Field(interner().intern("__cap"), long_type, 16));
+    // The libc++ layout has end pointers here.
+    Type* word = target_libcxx_layout ? ptr(elem) : long_type;
+    sd->fields.push_back(Field(interner().intern("__size"), word, 8));
+    sd->fields.push_back(Field(interner().intern("__cap"), word, 16));
     for (const Field& f : sd->fields) mark_member_name(f.name);
     t->sd = sd;
     return t;

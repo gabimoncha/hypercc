@@ -168,6 +168,7 @@ String file_id(const String& path, usize* size = nullptr, int at = -1, const cha
 }
 bool file_exists(const String& path) { return !file_id(path).empty(); }
 
+Vec<String> framework_dirs;
 struct IncludeFiles {
     Vec<String> dirs;
     usize quote_dirs = 0;
@@ -228,6 +229,23 @@ struct IncludeFiles {
                 if (at) *at = int(k);
                 return path;
             }
+        if (from < 0 && Ftl::lex_options.objc)
+            if (String path = framework_header(n, dir); !path.empty()) {
+                if (at) *at = int(dirs.size());
+                return path;
+            }
+        return "";
+    }
+    // <X/Y.h> names X.framework/Headers/Y.h in a framework directory or
+    // inside the umbrella framework that holds the including header.
+    String framework_header(const String& n, const String& dir) {
+        usize slash = n.find('/');
+        if (slash == String::npos || slash == 0) return "";
+        String inside = n.substr(0, slash) + ".framework/Headers/" + n.substr(slash + 1);
+        for (const String& f : framework_dirs)
+            if (String path = f + "/" + inside; exists(path)) return path;
+        for (usize h = dir.rfind(".framework/"); h != String::npos && h; h = dir.rfind(".framework/", h - 1))
+            if (String path = dir.substr(0, h) + ".framework/Frameworks/" + inside; exists(path)) return path;
         return "";
     }
     struct Probe {
@@ -1063,7 +1081,7 @@ struct IncludePlan : Ftl::ProgramFiles {
                 continue;
             }
             bool next = rest.starts_with("include_next");
-            usize kw = next ? 12 : 7, q = kw;
+            usize kw = next ? 12 : rest.starts_with("import") ? 6 : 7, q = kw;
             if (kw < rest.size() && is_ident_char(rest[kw])) continue;
             while (q < rest.size() && blank_char(rest[q])) ++q;
             if (q >= rest.size()) continue;
@@ -1197,7 +1215,7 @@ struct IncludePlan : Ftl::ProgramFiles {
             const MarkKind kind = rest.starts_with("if") ? if_value(rest).empty() ? MarkIf : MarkIfValue
                 : rest.starts_with("el") ? MarkElse
                 : IncludeText::word(rest, 0) == "endif" ? MarkEndif
-                : rest.starts_with("include") ? MarkInclude
+                : rest.starts_with("include") || (Ftl::lex_options.objc && rest.starts_with("import")) ? MarkInclude
                 : rest[0] == '/' || rest[0] == '\\' ? MarkOdd
                 : IncludeText::word(rest, 0) == "undef" && IncludeText::word(rest, 5) == "__FTLC__" ? MarkUndef : MarkDefine;
             if (kind == MarkDefine) continue;
@@ -1291,7 +1309,7 @@ struct IncludePlan : Ftl::ProgramFiles {
                 if (m.kind != MarkInclude) continue;
                 StringView rest(text.data() + begin[i] + m.at, m.size);
                 bool next = rest.starts_with("include_next");
-                usize q = next ? 12 : 7;
+                usize q = next ? 12 : rest.starts_with("import") ? 6 : 7;
                 while (q < rest.size() && blank_char(rest[q])) ++q;
                 if (q >= rest.size() || (rest[q] != '"' && rest[q] != '<')) continue;
                 usize c = rest.find(rest[q] == '<' ? '>' : '"', q + 1);

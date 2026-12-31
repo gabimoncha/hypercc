@@ -133,10 +133,10 @@ TemplateDef* Parser::member_var_template_ooc(TemplateDef* td, usize* init) {
             continue;
         usize q = decl_qual_at(m->pos, ct->name), e = q ? angle_end(q + 1) : 0;
         if (!e || toks_[e + 1].kind != Tok::Ident || toks_[e + 1].sym != td->name
-            || (toks_[e + 2].kind != Tok::Assign && toks_[e + 2].kind != Tok::LBrace)
+            || (toks_[e + 2].kind != Tok::Assign && toks_[e + 2].kind != Tok::LBrace && toks_[e + 2].kind != Tok::Semi)
             || !written_for_instance(m, m->outer, owner))
             continue;
-        *init = e + 3;
+        *init = toks_[e + 2].kind == Tok::Semi ? e + 2 : e + 3;
         return m;
     }
     return nullptr;
@@ -168,15 +168,30 @@ void Parser::define_pending_var_templates() {
         this_var_ = nullptr;
         pos_ = var_init;
         usize tmark = temps_.size();
-        bool brace = toks_[pos_ - 1].kind == Tok::LBrace || is(Tok::LBrace);
-        if (toks_[pos_ - 1].kind == Tok::LBrace) --pos_;
-        Expr* init = brace ? initializer() : assignment();
         Var* g = pv.g;
+        bool no_init = is(Tok::Semi);
+        if (no_init) check_default_init(g->ty, false, pv.loc);
+        if (no_init && !g->ty->is_class()) {
+            pop_scope();
+            restore(st);
+            continue;
+        }
+        bool brace = no_init || toks_[pos_ - 1].kind == Tok::LBrace || is(Tok::LBrace);
+        if (toks_[pos_ - 1].kind == Tok::LBrace) --pos_;
+        Expr* init = no_init ? mk(ExprKind::InitList, void_type, pv.loc) : brace ? initializer() : assignment();
         if (brace && init->args().empty() && !g->ty->is_class()) init->args().push_back(cast(int_lit(0, int_type, pv.loc), g->ty));
         Expr* c = g->ty->is_class() ? init_object(g, init, pv.loc)
             : g->ty->is_scalar()    ? assign(var_ref(g, pv.loc), cast(rvalue(brace ? init->args()[0] : init), g->ty))
                                     : assign(var_ref(g, pv.loc), brace ? init->args()[0] : init);
-        global_init_->body->list().push_back(expr_stmt(c, pv.loc));
+        if (!g->ty->is_owning() && const_eval_into(g, c, g->data())) {
+            g->has_init = true;
+            static_dtor_only(g, static_objs_.size(), pv.loc, false, false);
+        } else if (g->tls) {
+            fatal(pv.loc, "static member variable template '{}' is used before its definition",
+                  String(interner().name(td->name)));
+        } else {
+            global_init_->body->list().push_back(expr_stmt(register_static_dtor(g, constinit_dynamic(g, c, pv.loc), pv.loc), pv.loc));
+        }
         global_temps(tmark, pv.loc);
         pop_scope();
         restore(st);
@@ -206,6 +221,9 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc) {
             shown += (i ? ", " : "<") + (targs[i].ty ? Types::gxx_display(targs[i].ty)
                                          : targ_value_text(targs[i], targs[i].vty ? Types::unqual(targs[i].vty) : nullptr, 0, nullptr));
         vtmpl_names_[g] = shown + ">";
+        if ((parse_setup.itanium || parse_setup.apple_itanium) && !td->runtime && !in_pattern_
+            && (td->owner || !td->is_static))
+            itanium_merged_.push_back({g, td->ns, nullptr});
         return g;
     };
     if (vtmpl_any_pending_ && var_init && !any_dependent(targs))
@@ -237,6 +255,7 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc) {
                 fatal(loc, "static member variable template '{}' is used before its definition",
                       String(interner().name(td->name)));
             g = new_object(Types::unqual(vt));
+            g->tls = vds.is_tls && !in_runtime();
         }
         if (!(cxx() && unevaluated()) && vtmpl_used_.insert(g).second) vtmpl_pending_.push_back({td, targs, g, loc});
         return var_ref(g, loc);
@@ -405,6 +424,9 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc) {
     }
     usize init_at = pos_, tmark = temps_.size();
     bool no_init = is(Tok::Semi);
+    if (no_init && cxx() && !any_dep && !in_runtime())
+        check_default_init(vt, declared_constexpr || (vds.is_constexpr && !vds.is_constinit)
+                                   || ((vcv | vt->elem()->cv) & Type::cv_const), loc);
     if (vt->kind == TypeKind::Array && !any_dep
         && (toks_[pos_ - 1].kind == Tok::LBrace || is(Tok::LBrace) || no_init || is(Tok::StrLit))) {
         Var*& g = var_tmpl_objects_[tkey("arr:")];
@@ -581,6 +603,8 @@ Expr* Parser::vtmpl_object(Expr* e, SrcLoc loc) {
 }
 
 Expr* Parser::construct(Type* cls, Expr* obj, Vec<Expr*>& args, SrcLoc loc, InitKind k) {
+    if (objc_ready_ && cls->is_struct()) [[unlikely]]
+        objc_check_fields(cls, loc);
     if (view_on_) [[unlikely]]
         return construct_noted(cls, obj, args, loc, k);
     if (args.size() == 1 && obj && is_sf(cls) && args[0]->kind != ExprKind::InitList && !same_sf(args[0]->ty, cls)
@@ -670,6 +694,10 @@ LexResult::AttrRec Parser::attrs_in(usize from, usize to) const {
         r.fn |= it->fn;
         r.align = max(r.align, it->align);
         r.nonnull |= it->nonnull;
+        r.weak_import |= it->weak_import;
+        r.retained |= it->retained, r.unretained |= it->unretained;
+        r.consumes_self |= it->consumes_self, r.consumed |= it->consumed, r.inner_ptr |= it->inner_ptr;
+        if (it->method_family) r.method_family = it->method_family;
         r.isa |= it->isa;
         auto take = [](u32& to, u32 v) { to = v ? v : to; };
         take(r.init_prio, it->init_prio), take(r.alias, it->alias), take(r.format, it->format), take(r.msg, it->msg);
@@ -684,6 +712,7 @@ u16 Parser::declaration_attrs(Func* f, usize from, usize to) {
     if (lx_.attrs.empty() || in_runtime()) return 0;
     LexResult::AttrRec a = attrs_in(from, to);
     if (!a.at) return 0;
+    if (objc_ready_ && a.weak_import && cxx() && !f->extern_c) objc_weak_cxx_.insert(f);
     if (a.fn & FnAttr::AlwaysInline) f->always_inline = true;
     f->attrs |= u16(a.fn & ~FnAttr::AlwaysInline);
     if (a.format) format_attr_[f] = a.format;
@@ -801,6 +830,8 @@ void Parser::push_bit_field(StructDef* sd, Field& fl, bool is_const, bool is_vol
 
 Func* Parser::make_method(Type* cls, u32 name, Type* fty, Vec<Var*>& params, bool is_static) {
     if (fty->kind != TypeKind::Func || !fty->base) fatal(peek().loc(), "expected a function declarator");
+    if (lex_options.objc_arc && !in_runtime() && objc_consumed_ty_.contains(fty))
+        fatal(peek().loc(), "'ns_consumed' on C++ member function parameters is not supported yet");
     if (fty->params.empty() && !is_static && interner().name(name) == "operator&") amp_op_ = true;
     if (is_static && (fty->fn_const || fty->fn_vol || fty->mref) && !in_runtime())
         fatal(peek().loc(), "static member function '{}' cannot have {}", String(interner().name(name)),
@@ -2228,9 +2259,18 @@ Type* Parser::class_body(Type* st, u32 name) {
         sd->cid_offset = 0;
         off = 8;
     }
+    // The primary base shares the table pointer at offset zero, even when a
+    // base without one is declared first.
+    bool primary_first = parse_setup.apple_itanium && base_poly;
+    if (primary_first) off = base_extent(bases[poly_base]), align = max(align, bases[poly_base]->align);
     for (usize i = 0; i < bases.size(); ++i) {
         Type* b = bases[i];
         const BaseFlags& f = flags[i];
+        if (primary_first && i == poly_base) {
+            sd->bases.push_back({b, 0, false, f.access == 0, f.dependent, f.access});
+            if (cxx() && provisional_.contains(b->sd)) laid_out_with_[b->sd].push_back(st);
+            continue;
+        }
         u32 ba = sd->pragma_pack ? min<u32>(sd->pragma_pack, b->align) : b->align;
         if (f.is_virtual) {
             sd->bases.push_back({b, 0, true, f.access == 0, f.dependent, f.access});
@@ -3149,6 +3189,9 @@ Type* Parser::class_body(Type* st, u32 name) {
                 if (cxx() && !in_runtime() && ft->kind != TypeKind::Ref)
                     g->cv = dcv | (ds.is_constexpr || is_constexpr ? Var::obj_const : 0);
                 g->loc = dloc;
+                if ((parse_setup.itanium || parse_setup.apple_itanium) && !in_runtime()
+                    && (is_inline || ds.is_inline || sd->tmpl))
+                    itanium_merged_.push_back({g, sd->ns, sd->local_fn});
                 g->undefined = cxx() && !in_runtime() && !is_inline && !ds.is_inline && !is_constexpr && !ds.is_constexpr
                     && !is(Tok::Assign) && !is(Tok::LBrace) && !at_load();
                 struct InitRedirect {
@@ -3167,7 +3210,10 @@ Type* Parser::class_body(Type* st, u32 name) {
                 bool named = false;
                 bool lazy_inst = implicit_instance(sd);
                 auto name_static = [&] {
-                    if (!exchange(named, true)) sd->statics.push_back({fname, g}), mark_member_name(fname);
+                    if (exchange(named, true)) return;
+                    sd->statics.push_back({fname, g}), mark_member_name(fname);
+                    if (parse_setup.apple_itanium) native_statics_[g] = {st, fname};
+                    if (parse_setup.apple_itanium && (ds.is_inline || ds.is_constexpr || is_constexpr)) native_inline_vars_.insert(g);
                 };
                 auto add_static = [&] {
                     prog_.globals.push_back(g);
@@ -3618,6 +3664,8 @@ Type* Parser::class_body(Type* st, u32 name) {
             if (cxx() && laid_out_early(sd, ft))
                 laid_out_with_[ft->elem()->sd].push_back(st);
             if (decl_from >= user_start_ && !in_runtime()) dup_member(fname, dloc);
+            if (objc_ready_ && objc_retainable(ft->elem()) && !diag_line_in_header(dloc.line)) [[unlikely]]
+                fatal(dloc, "an object in a struct or C++ class field is not supported with -fobjc-arc yet: mark it __unsafe_unretained");
             if (sd->is_union && cxx() && (dflt || dflt_pos) && !in_runtime()
                 && any_of(sd->fields, [](const Field& f) { return f.init || f.init_pos; }))
                 fatal(dloc, "initializations for multiple members of '{}'", Types::display(st));
@@ -4437,6 +4485,7 @@ void Parser::member_tail_rest(Func* f, Vec<Var*>& params, bool listed) {
                 sd->sm.declared = true;
                 u8 bit = k == SpecialMember::MoveAssign ? u8{SmMoveAssign} : sm_bit(k);
                 sd->sm.deleted |= bit;
+                if (parse_setup.apple_itanium && k == SpecialMember::CopyCtor) native_deleted_copies_.insert(sd);
                 if (reason) deleted_special_reasons_.push_back({f, bit});
                 if (!in_runtime()) deleted_sms_.push_back(f);
             }
@@ -4810,6 +4859,9 @@ bool Parser::subobject_downcast(Type* c, Type* from, u32 s, Type* target, u32* a
 
 Expr* Parser::store_class_id(Type* cls, Expr* obj) {
     if (!cls->sd->polymorphic) return nullptr;
+    if (parse_setup.itanium && cls->sd->user_class)
+        return assign(member(obj, 0, long_type), itanium_vptr(cls, obj->loc));
+    if (parse_setup.apple_itanium) return store_vtable(cls, obj);
     if (!cls->sd->has_objects) cls->sd->has_objects = true, object_classes_.push_back(cls->sd);
     Expr* r = assign(member(obj, cls->sd->cid_offset, int_type), int_lit(word_class_id(cls, cls->sd->cid_offset), int_type));
     Vec<u32> offs;
@@ -7096,8 +7148,9 @@ Expr* Parser::destroy_any(Expr* obj) {
     if (obj->ty->is_string()) {
         Override no_check(no_exc_check_, true);
         return guarded(
-            bin(ExprKind::Lt, cmp_type(), cast(member(obj, str_flag_off(), schar_type), int_type),
-                int_lit(0, int_type)),
+            target_libcxx_layout == 1
+                ? str_is_heap(obj)
+                : bin(ExprKind::Lt, cmp_type(), cast(member(obj, str_flag_off(), schar_type), int_type), int_lit(0, int_type)),
             rt_call(HookId::rt_str_free, {addr_of(obj)}, obj->loc)
         );
     }
@@ -7131,7 +7184,7 @@ Expr* Parser::destroy_any(Expr* obj) {
     Expr* elems = call(
         f,
         {member(v, vec_off(HookId::vec_data), ptr(et)),
-         cast(member(deref(var_ref(pv, obj->loc), obj->loc), vec_off(HookId::vec_size), ulong_type), long_type)},
+         cast(vec_size(deref(var_ref(pv, obj->loc), obj->loc)), long_type)},
         obj->loc
     );
     Override no_check(no_exc_check_, true);
@@ -7871,6 +7924,7 @@ void Parser::out_of_class_body(Type* cls, u32 name, Type* fty, Vec<Var*>& params
                 ix->ctor_defaults_changed = ctor_defaults_changed_ = true;
             }
         }
+    if ((parse_setup.apple_itanium || parse_setup.itanium) && !in_runtime()) native_defs_.push_back(target);
     if (is(Tok::Assign) && peek(1).kind == Tok::KwDefault) {
         pos_ += 2;
         expect(Tok::Semi);
@@ -7973,6 +8027,7 @@ Expr* Parser::rebase(Type* c, Type* from, Var* p, u32 at, u32 io, SrcLoc loc) {
 }
 
 void Parser::build_dispatcher(Func* f, Func* d) {
+    if (parse_setup.apple_itanium) return build_native_dispatcher(f, d, false);
     SrcLoc loc = f->loc;
     Override in_d(fn_, d);
     d->locals.resize(d->params.size());
@@ -8137,6 +8192,20 @@ Expr* Parser::dynamic_cast_to(Expr* v, Type* to, SrcLoc loc) {
     }
     if (!from->sd->polymorphic) fatal(loc, "dynamic_cast from a non-polymorphic class");
     if (is_ref) ++not_noexcept_;
+    if (parse_setup.itanium) {
+        if (is_ref) fatal(loc, "--abi=itanium does not support a dynamic_cast to a reference, which can throw");
+        return cast(itanium_dynamic_cast(p, target, loc), to);
+    }
+    if (parse_setup.apple_itanium) {
+        Var *pv = new_temp(p->ty, loc), *rv = new_temp(ptr(void_type), loc);
+        Expr* set = assign(var_ref(pv, loc), p);
+        Expr* c = cond_of({ptr(void_type), bin(ExprKind::Ne, int_type, cast(var_ref(pv, loc), long_type), int_lit(0, long_type)),
+            cast(native_dynamic_cast(var_ref(pv, loc), from, target, loc), ptr(void_type)), int_lit(0, ptr(void_type), loc)}, loc);
+        if (!is_ref) return cast(comma(set, c), to);
+        Expr* bad = call(native_import_function("__cxa_bad_cast", void_type, {}), {}, loc);
+        Expr* check = when(bin(ExprKind::Eq, int_type, cast(var_ref(rv, loc), long_type), int_lit(0, long_type)), bad, loc);
+        return un(ExprKind::Deref, target, comma(comma(comma(set, assign(var_ref(rv, loc), c)), check), cast(var_ref(rv, loc), ptr(target))));
+    }
     if (to_void) {
         Var* pv = new_temp(p->ty, loc);
         Func* off = dynamic_cast_offset_func(from, nullptr);
@@ -8166,10 +8235,14 @@ Expr* Parser::typeid_object(Type* t, SrcLoc loc) {
     t = Types::unqual(t);
     if (t->kind == TypeKind::Array && t->elem()->cv)
         if (Type* s = array_minus_cv(t, t->elem()->cv)) t = s;
+    if (parse_setup.apple_itanium && !in_runtime())
+        if (Type* ti = sdk_class("type_info"))
+            return un(ExprKind::Deref, Types::qual(ti, Type::cv_const), cast(addr_of(var_ref(typeinfo_of_any(t), loc)), ptr(ti)));
     const Entry* e = std_entry(interner().intern("type_info"));
     if (!e || e->kind != EntryKind::Type || !static_cast<Type*>(e->p)->sd->complete)
         fatal(loc, "'typeid' needs <typeinfo>, which is not included");
     Type* ti = static_cast<Type*>(e->p);
+    if (parse_setup.itanium) return un(ExprKind::Deref, ti, cast(itanium_typeinfo(t, loc), ptr(ti)));
     StructDef* sd = t->is_struct() ? t->sd : nullptr;
     if (sd)
         if (auto it = class_typeids_.find(sd); it != class_typeids_.end()) return var_ref(it->second, loc);
@@ -8191,7 +8264,8 @@ Expr* Parser::typeid_object(Type* t, SrcLoc loc) {
         g->global = true;
         g->data().assign(ti->size, 0);
         g->has_init = true;
-        g->relocs().push_back({0, i32(str_literal(m, loc)->ival)});
+        // A native type_info starts with a vtable pointer, null in ours.
+        g->relocs().push_back({u32(target_ptr_size), i32(str_literal(m, loc)->ival)});
         prog_.globals.push_back(g);
     }
     if (sd) class_typeids_[sd] = g;
@@ -8206,7 +8280,8 @@ Expr* Parser::typeid_dynamic(Expr* v, SrcLoc loc) {
     Type* from = v->ty;
     while (from->kind == TypeKind::Ref) from = from->base;
     Type* ti = typeid_object(from, loc)->ty;
-    if (!dyn_typeid_) dyn_typeid_ = class_id_func("__ftl_dyn_typeid", ptr(ti));
+    if (parse_setup.apple_itanium && !in_runtime() && !sdk_class("type_info")) fatal(loc, "--abi=itanium needs -stdlib=libc++ and <typeinfo> for this 'typeid'");
+    if (!parse_setup.itanium && !dyn_typeid_) dyn_typeid_ = class_id_func("__ftl_dyn_typeid", ptr(ti));
     bool of_ref = v->kind == ExprKind::Deref && v->a->ty->kind == TypeKind::Ref;
     bool null_check = v->kind == ExprKind::Deref && !of_ref
         && !(v->a->kind == ExprKind::Var && v->a->var->ty->kind == TypeKind::Ref);
@@ -8216,7 +8291,20 @@ Expr* Parser::typeid_dynamic(Expr* v, SrcLoc loc) {
     Expr* set = assign(var_ref(pv, loc), p);
     if (null_check)
         set = comma(set, when(bin(ExprKind::Eq, int_type, cast(var_ref(pv, loc), long_type), int_lit(0, long_type)),
-                              lib_call(HookId::lib_throw_bad_typeid, {}, loc), loc));
+                              parse_setup.itanium ? call(itanium_import("__cxa_bad_typeid", nullptr, void_type, {}), {}, loc)
+                                                  : lib_call(HookId::lib_throw_bad_typeid, {}, loc), loc));
+    if (parse_setup.itanium) {
+        itanium_check(from, loc);
+        Expr* vptr = member(un(ExprKind::Deref, from, var_ref(pv, loc)), 0, ptr(long_type));
+        Expr* type = deref(bin(ExprKind::Sub, ptr(long_type), vptr, int_lit(8, long_type)), loc);
+        return un(ExprKind::Deref, ti, comma(set, cast(type, ptr(ti))));
+    }
+    if (parse_setup.apple_itanium && !in_runtime()) {
+        // The word before the address point holds the object's type.
+        Expr* table = un(ExprKind::Deref, ptr(char_type), cast(var_ref(pv, loc), ptr(ptr(char_type))));
+        Expr* info = un(ExprKind::Deref, ptr(ti), cast(bin(ExprKind::Sub, ptr(char_type), table, int_lit(8, long_type, loc)), ptr(ptr(ti))));
+        return un(ExprKind::Deref, ti, comma(set, info));
+    }
     Expr* cid = member(un(ExprKind::Deref, from, var_ref(pv, loc)), from->sd->cid_offset, int_type);
     return un(ExprKind::Deref, ti, comma(set, call(dyn_typeid_, {cid}, loc)));
 }
@@ -8283,7 +8371,10 @@ String Parser::mangle_plain(Type* t) {
         case TypeKind::Array:
             return "A" + (t->count == Type::unknown_count ? "" : std::to_string(t->count)) + "_"
                  + mangle_plain(t->base);
-        case TypeKind::String: return "NSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE";
+        case TypeKind::String:
+            if (parse_setup.itanium && target_ndk_sysv)
+                return "NSt6__ndk112basic_stringIcNSt6__ndk111char_traitsIcEENSt6__ndk19allocatorIcEEEE";
+            return "NSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE";
         case TypeKind::Func: {
             String r = (t->nx ? "DoF" : "F") + mangle_plain(t->base);
             for (Type* p : t->params) r += mangle_plain(p);
@@ -8343,7 +8434,13 @@ String Parser::mangle_plain(Type* t) {
                 ++depth;
                 in_std = true;
             }
-            if (in_std && depth == 1 && !t->sd->user_class) {
+            if (in_std && depth == 1 && !t->sd->user_class && parse_setup.itanium && target_android) {
+                // Android libc++ uses an inline ABI namespace for everything
+                // except the types shared with its C++ runtime.
+                if (!t->sd->tmpl && n == "string_view")
+                    return "NSt6__ndk117basic_string_viewIcNSt6__ndk111char_traitsIcEEEE";
+                if (n != "initializer_list" && n != "type_info") r += "6__ndk1", depth = 2;
+            } else if (in_std && depth == 1 && !t->sd->user_class) {
                 if (!t->sd->tmpl)
                     for (auto& c : lib_classes)
                         if (n == c.spelled) return String(c.mangled);
@@ -8623,6 +8720,130 @@ struct ItaniumSubst {
 };
 }
 
+static StringView itanium_operator(StringView op, usize arity) {
+    if (op == "+") return arity == 1 ? "ps" : "pl";
+    if (op == "-") return arity == 1 ? "ng" : "mi";
+    if (op == "*") return arity == 1 ? "de" : "ml";
+    if (op == "&") return arity == 1 ? "ad" : "an";
+    static constexpr Pair<StringView, StringView> codes[] = {
+        {" new", "nw"}, {" new[]", "na"}, {" delete", "dl"}, {" delete[]", "da"},
+        {"()", "cl"}, {"[]", "ix"}, {"->", "pt"}, {"->*", "pm"}, {"=", "aS"}, {"==", "eq"}, {"!=", "ne"},
+        {"<", "lt"}, {">", "gt"}, {"<=", "le"}, {">=", "ge"}, {"<=>", "ss"}, {"!", "nt"}, {"~", "co"},
+        {"++", "pp"}, {"--", "mm"}, {"/", "dv"}, {"%", "rm"}, {"|", "or"}, {"^", "eo"}, {",", "cm"},
+        {"&&", "aa"}, {"||", "oo"}, {"<<", "ls"}, {">>", "rs"}, {"+=", "pL"}, {"-=", "mI"}, {"*=", "mL"},
+        {" new", "nw"}, {" new[]", "na"}, {" delete", "dl"}, {" delete[]", "da"},
+        {"/=", "dV"}, {"%=", "rM"}, {"&=", "aN"}, {"|=", "oR"}, {"^=", "eO"}, {"<<=", "lS"}, {">>=", "rS"}
+    };
+    for (auto [spelling, code] : codes)
+        if (op == spelling) return code;
+    return {};
+}
+
+// The class/namespace prefix and every parameter share one substitution
+// table. The unqualified function name and the implicit this argument do
+// not enter the table. Keep the frontend's lookup names unchanged.
+void Parser::itanium_symbols() {
+    itanium_merged_vars();
+    auto part = [](StringView s) { return std::to_string(s.size()) + String(s); };
+    for (Func* f : prog_.funcs) {
+        bool special = f->is_ctor || f->method == S_dtor;
+        bool virtual_dtor = f->is_virtual && f->method == S_dtor;
+        if (f->runtime || f->link || (f->implicit && !virtual_dtor) || f->dispatcher || f->dispatch_of() || f->fp_thunk
+            || f->inst_of || f->tmpl_inst || (f->cls && f->cls->sd->tmpl)
+            || (f->attrs & FnAttr::Internal) || !f->loc.line || (!f->body && (f->lazy || f->is_pure))
+            || (f->cls && (f->cls->sd->local_fn || f->cls->sd->is_closure))) continue;
+        StringView name = interner().name(f->cls ? f->method : f->name);
+        // A conversion function's own type can contain a qualified name.
+        usize conv = name.find("operator ");
+        if (usize pos = name.substr(0, conv).rfind("::"); pos != StringView::npos) name.remove_prefix(pos + 2);
+        if (name.empty() || name.starts_with("__ftl_")) continue;
+        String owner;
+        bool local = false;
+        for (u32 ns = f->ns; ns; ns = nss_[ns].parent) {
+            if (!nss_[ns].sym || interner().name(nss_[ns].sym).starts_with("(tu")) {
+                local = true;
+                break;
+            }
+            owner = part(interner().name(nss_[ns].sym)) + owner;
+        }
+        // The host emits its own copy of an inline function not used here.
+        if (local || (f->body && itanium_inline(f) && !f->referenced && !f->address_used)) continue;
+        if (f->attrs & FnAttr::Weak) fatal(f->loc, "--abi=itanium does not support weak declarations");
+        if (prog_.host_names.contains(f)) fatal(f->loc, "--abi=itanium conflicts with explicit host names");
+        if (f->cls) itanium_storage(f->cls, f->loc);
+        itanium_signature(f->ty, f->hidden, f->loc);
+        // Members defaulted in the class are inline, so other objects have them too.
+        if (f->implicit || f->defaulted) f->in_class = true;
+        String symbol(name);
+        if (f != prog_.main && !f->extern_c) {
+            if (f->cls) owner = mangle_plain(f->cls);
+            else if (!owner.empty()) owner = "N" + owner + "E";
+            StringView op = name.starts_with("operator") ? name.substr(8) : StringView();
+            // A conversion function is named by its result type, which shares
+            // substitutions with the class and the parameters.
+            bool conversion = f->cls && op.starts_with(' ') && itanium_operator(op, 0).empty();
+            String plain = owner;
+            if (conversion) plain += mangle_plain(f->ty->base);
+            for (usize k = f->hidden; k < f->ty->params.size(); ++k)
+                plain += mangle_plain(Types::unqual(f->ty->params[k]));
+            ItaniumSubst subst{plain, {}, false};
+            usize i = 0;
+            symbol = "_Z";
+            if (!owner.empty()) {
+                String prefix = subst.type(i);
+                if (subst.bad || i != owner.size()) fatal(f->loc, "unsupported Itanium name '{}'", name);
+                if (prefix.starts_with('N')) prefix = prefix.substr(1, prefix.size() - 2);
+                symbol += "N";
+                if (f->vol_method) symbol += "V";
+                if (f->const_method) symbol += "K";
+                if (f->ref_qual) symbol += f->ref_qual == 1 ? "R" : "O";
+                symbol += prefix;
+            }
+            // A peer omits the complete constructor of an abstract class and
+            // may trap in its complete destructor. Only the base variants run.
+            bool abstract = f->cls && any_of(f->cls->sd->vtable, [](const Func* m) { return m->is_pure; });
+            if (special) symbol += String(f->is_ctor ? "C" : "D") + (abstract ? "2" : "1");
+            else if (conversion) symbol += "cv" + subst.type(i);
+            else if (op.starts_with("\"\"")) symbol += "li" + part(op.substr(op.find_first_not_of("\" ")));
+            else if (!op.empty() && op[0] != '_' && !std::isalnum(u8(op[0]))) {
+                StringView code = itanium_operator(op, f->ty->params.size() - f->ty->base->is_aggregate());
+                if (code.empty()) fatal(f->loc, "unsupported Itanium operator '{}'", name);
+                symbol += code;
+            } else symbol += part(name);
+            usize variant = symbol.size() - 1;
+            if (!owner.empty()) symbol += "E";
+            if (i == plain.size() && !f->ty->variadic) symbol += "v";
+            while (!subst.bad && i < plain.size()) symbol += subst.type(i);
+            if (f->ty->variadic) symbol += "z";
+            if (subst.bad || i != plain.size()) fatal(f->loc, "unsupported Itanium parameter in '{}'", name);
+            // Without virtual bases, complete and base constructors/destructors
+            // have identical calling conventions and share a single body.
+            if (special && !f->cls->sd->vbases.empty())
+                fatal(f->loc, "--abi=itanium does not support virtual bases");
+            if (special && f->body && !(abstract && f->is_ctor)) {
+                String other = symbol;
+                other[variant] = abstract ? '1' : '2';
+                prog_.itanium_aliases.push_back({f, std::move(other)});
+            }
+            if (auto it = itanium_.find(f->cls ? f->cls->sd : nullptr);
+                virtual_dtor && it != itanium_.end() && it->second.deleting) {
+                Func* d0 = it->second.deleting;
+                symbol[variant] = '0';
+                prog_.host_names[d0][d0->body ? 2 : 1] = interner().intern(symbol) + 1;
+                if (d0->body) prog_.roots.push_back(d0);
+                symbol[variant] = abstract ? '2' : '1';
+            }
+        }
+        prog_.host_names[f][f->body ? 2 : 1] = interner().intern(symbol) + 1;
+        if (f->body) prog_.roots.push_back(f);
+    }
+    for (auto [g, f] : itanium_variadics_) {
+        if (f->body || !prog_.host_names.contains(f) || !prog_.host_names.at(f)[1])
+            fatal(g->loc, "--abi=itanium requires an imported variadic declaration");
+        prog_.host_names[g][1] = prog_.host_names.at(f)[1];
+    }
+}
+
 String Parser::mangle(Type* t) {
     String plain = mangle_plain(t);
     ItaniumSubst s{plain, {}, false};
@@ -8685,6 +8906,7 @@ Vec<Type*> Parser::poly_family(Type* t) {
 }
 
 void Parser::finish_polymorphism() {
+    if (parse_setup.itanium) return; // itanium_vtables runs once at the end
     SrcLoc loc{};
     list_poly_bases();
     u32 epoch = poly_epoch_;
@@ -8927,6 +9149,7 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
     Pair<Var*, Var*>* fs = field_static();
     Var* g = fs && fs->first ? fs->first : new_global(uname, ty);
     g->loc = loc;
+    bool shared = (parse_setup.itanium || parse_setup.apple_itanium) && fn_ && !in_runtime();
     Var* guard = fs && fs->second ? fs->second : new_global(uname + ".guard", long_type);
     if (fs) *fs = {g, guard}, g->relocs().clear();
     g->tls = guard->tls = tls;
@@ -8974,6 +9197,8 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
         g->ty = ty;
         g->data().assign(ty->size, 0);
     }
+    bool shared_const = shared && decl_const(ty, ds);
+    if (shared && !shared_const) itanium_merged_.push_back({g, fn_->ns, fn_});
     auto image = [&] {
         Type* e = ty->elem();
         g->has_init = true;
@@ -9013,6 +9238,10 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
             return image();
         }
     }
+    if (objc_ready_ && init) [[unlikely]]
+        init = objc_static_init(init, ty, loc);
+    else if (objc_ready_ && paren)
+        for (Expr*& a : args) a = objc_static_init(a, ty, loc);
     flex_storage(g, ty, init);
     Expr* c;
     if (ty->kind == TypeKind::Ref) {
@@ -9098,20 +9327,37 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
     if (in_runtime() && et->is_class() && derives_from_named(et, "basic_streambuf")) observable_dtor = false;
     bool constexpr_obj = is_const && !no_ptr_int && et == ty;
     if (c && ty->kind != TypeKind::Ref) constinit_dynamic(g, c, loc);
-    if (c && (et->is_class() || (ty->is_ptr() && !in_runtime())) && (!observable_dtor || constexpr_obj)
-        && (ds.is_constexpr || (temps_.size() == tm && !never_constant(c, g)))
-        && const_eval_into(g, c, g->data())) {
-        if (is_const) g->const_agg = true;
-        temps_.resize(tm);
-        return image();
+    {
+        // Folding a non-constexpr constructor is insufficient proof. A constant
+        // initializer may still require a guard for destructor registration.
+        Override strict(ce_strict_, ce_strict_ || shared_const);
+        if (c && (et->is_class() || (ty->is_ptr() && !in_runtime())) && (!observable_dtor || constexpr_obj)
+            && (ds.is_constexpr || (temps_.size() == tm && !never_constant(c, g)))
+            && const_eval_into(g, c, g->data())) {
+            if (is_const) g->const_agg = true;
+            temps_.resize(tm);
+            return image();
+        }
+        if (shared_const && c && !ds.is_constexpr && !ds.is_constinit) {
+            Vec<u8> data;
+            Vec<Var::Reloc> relocs;
+            if (!const_eval_into(g, c, data, &relocs)) itanium_merged_.push_back({g, fn_->ns, fn_});
+        }
     }
     if (Expr* e = static_ref_temps(rb, tm, fn_, loc)) c = comma(c, e);
     if (Expr* t = flush_temps(tm)) c = comma(c, t);
+    if (observable_dtor && parse_setup.apple_itanium && !in_runtime()) c = comma(c, native_static_dtor(g, loc));
     Stmt* s = mk_stmt(StmtKind::If, loc);
     Expr* seen = var_ref(guard, loc);
     if (arch_info.arch == Arch::A64 && !tls)
         seen = asm_expr(AsmOp::AtomicLoad, 8, {int_lit(0, long_type), cast(addr_of(seen), long_type)}, loc);
     s->expr = bin(tls ? ExprKind::Eq : ExprKind::Le, int_type, seen, int_lit(0, long_type));
+    // Only the first byte of a native guard says that the object is built.
+    // The C++ runtime keeps its own state in the others while a thread builds.
+    if (parse_setup.apple_itanium && !in_runtime() && !tls) {
+        seen = asm_expr(AsmOp::AtomicLoad, 1, {int_lit(0, long_type), cast(addr_of(var_ref(guard, loc)), long_type)}, loc);
+        s->expr = bin(ExprKind::Eq, int_type, bin(ExprKind::BitAnd, long_type, seen, int_lit(255, long_type)), int_lit(0, long_type));
+    }
     if (tls) {
         Expr* seq = comma(
             c,

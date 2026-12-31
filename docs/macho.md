@@ -80,6 +80,45 @@ bash tests/macho-cxx.sh build/hypercc
 
 The arm64 lowering can materialize direct reads of immutable floating constants and emit hardware rounding for the built-in double `trunc`. Taking a constant's address still needs storage. The existing text-only, runtime, initialization, TLS and function-ID restrictions apply at both optimization levels. A library helper may disappear at `-O3` and fail at `-O0`. Never unwind across this boundary or pass native C++ objects through opaque pointers.
 
+## Closed C modules
+
+Use `--macho-closed` with C sources for private static data and callback tables.
+Compile the entire module in one invocation and link the Apple adapter once.
+
+```sh
+build/hypercc --emit-macho=arm64-macos --macho-closed --export=compute -O3 module.c -o module.o
+xcrun clang -arch arm64 -c host.c -o host.o
+xcrun clang++ -arch arm64 -std=c++17 -fno-exceptions host.o module.o src/os/macos/closed.cpp -o host
+bash tests/macho-closed-c.sh build/hypercc
+```
+
+Exports take arithmetic values up to eight bytes or pointers to those values.
+Return an arithmetic value or `void`. Keep ownership, structures and callbacks
+inside the module. User imports, arbitrary TLS, pointer results and native
+callbacks are rejected. Private data must fit in less than 8 MiB.
+
+Internal function pointers, including addresses of supported library functions,
+use dispatcher IDs. C can store these in opaque `void *` slots and use `-1` as a
+sentinel. Calling an unknown ID traps. Never encode a callback in a host buffer
+or integer. The compiler cannot validate the contents of host buffers.
+
+Only selected runtime helpers are supported. The bundled POSIX layer converts
+file flags, locking requests, file metadata and error numbers for Darwin.
+The adapter supplies thread-local storage for the translated `errno`. The host
+heap backs allocation. Failed nonzero `malloc`, `calloc`, `realloc` and
+`aligned_alloc` requests set the module's `errno` to `ENOMEM`. Invalid
+alignment sets `EINVAL`. Default-attribute `pthread_create` uses a private
+compiler trampoline and supports `pthread_join`. Other thread attributes return
+`EINVAL`. Join workers before unloading the module and serialize host entry
+unless the module supplies its own synchronization. Dynamic extension loading
+is disabled. `dlopen` and `dlsym` fail with a diagnostic available via `dlerror`.
+
+For example, Expo SQLite's `loadExtensionAsync` and `loadExtensionSync` cannot
+load native extensions in a closed module. Enabling extension loading in SQLite
+does not change that restriction. Keep update hooks and changeset conflict
+handlers inside the module. Return event data through caller-owned buffers.
+Registering a Swift function pointer directly requires a separate native bridge.
+
 ## Closed C++ modules
 
 Add `--macho-closed` for a self-contained algorithm that needs static storage, internal function pointers or a subset of the bundled containers. Compile every translation unit in one invocation. For example, with the compiler built as above and a C caller in `host.c`:
@@ -96,8 +135,10 @@ xcrun clang++ -arch arm64 host.o module.o closed.o -Wl,-dead_strip -o host
 For iOS, change the emitter target and compile the adapter and caller with Apple's matching SDK and deployment target. Link the adapter once. The host provides process startup and libSystem. The adapter handles delayed frees during container growth, assertion and termination diagnostics, and standard output/error routing. Only use ordinary scalar or pointer formatting arguments. Other streams and general I/O are unsupported.
 
 - Use `extern "C"` definitions with `export_name`, scalar or void results, and scalar or flat data-buffer parameters. The caller owns all buffers. Never encode a callback or C++ object in a buffer or integer. Internal function pointers are dispatcher IDs. Unknown IDs trap. The compiler cannot validate the contents of host buffers.
+- Closed C++ rejects type-changing `std::bit_cast` and `__builtin_bit_cast` operations involving function pointers, including those in arrays and aggregate fields. This check covers typed casts. Byte copies, aliasing and the contents of host buffers remain the caller's responsibility.
 - The mode undefines `__cpp_exceptions` and `__EXCEPTIONS` and rejects programs requiring the exception runtime, even if an exception path would be optimized out. Bundled library failures that would throw terminate instead. No user imports, custom terminate handlers, virtual calls, module TLS, global dynamic initialization or C++ unwinding.
 - Private data, including string literals, uses a local Mach-O section symbol and must fit in less than 8 MiB. Alignment above 16 KiB is unsupported. Only a limited set of runtime helpers is accepted. Keep memory ownership inside the module.
+- Bundled float and double calls to `sin`, `cos` and `tan` resolve to the matching libSystem functions.
 - Plain atomic loads and stores and 32/64-bit compare-exchange are supported. Compare-exchange uses an exclusive load/store loop on all three targets. Other read-modify-write operations are rejected. This keeps the device code compatible with iOS 16 CPUs without LSE.
 - Serialize calls into a module in the host. The compiler rejects references to the executable's thread flag because host threads bypass its startup hooks. The adapter uses a pthread key for delayed frees so a host destructor can call an export during thread teardown. Aligned allocations round up with overflow checking before calling Darwin.
 
@@ -125,3 +166,45 @@ The host can call independent exports concurrently. Synchronize shared applicati
 Library support depends on which runtime helpers remain after optimization. Calls such as `vector::at`, `vector::reserve` and `std::stoi` can require unsupported string or TLS helpers. The adapter does not implement `try_lock`, recursive or shared mutexes, condition variables or `std::call_once`. Check each optimization level you intend to use.
 
 The [exception regression](../tests/macho-exceptions.sh) covers concurrent nested throws, rethrows, destructor cleanup, contended static initialization with two failed attempts, uncaught termination and invalid exports at both optimization levels.
+
+## Native C++ objects
+
+`--abi=itanium -c` compiles one C++ file to an arm64 Mach-O object that links with Clang++ objects directly. No `extern "C"`, `export_name` or adapter library is involved. Names, class layouts, calls, vtables and type information follow the platform's Itanium C++ ABI.
+
+```sh
+sdk=$(xcrun --show-sdk-path)
+build/hypercc --abi=itanium -c -std=c++20 -O3 -stdlib=libc++ -isysroot "$sdk" part.cpp -o part.o
+xcrun clang++ -std=c++20 main.cpp part.o -o app
+bash tests/macho-itanium.sh build/hypercc
+```
+
+The target is macOS 11 unless `--emit-macho=arm64-ios-simulator` or `--emit-macho=arm64-ios` selects iOS 16. Pass that platform's SDK with `-isysroot`.
+
+`-stdlib=libc++` compiles the SDK's own libc++ and C headers, so `std::string`, `std::vector` and the rest have the platform's layout and names. Without it the bundled library is used. Its classes have a private layout. Naming one in an external signature is an error, but **a bundled container inside a class that other files also use is not detected**. Use `-stdlib=libc++` whenever a shared class has a standard-library member.
+
+Every external, non-inline definition is exported. To export only some, repeat `--export=` with the native name, for example `--export=_ZN4Node3addEPS_m`. The name also selects the overload, and inline functions can be exported this way.
+
+What works, in both directions with Clang++:
+
+- Free functions, overloads, methods, constructors, destructors, operators, references, enumerations and data, including static members.
+- Classes by value: floating-point aggregates, small aggregates in registers, large and non-trivial classes by address, and Apple's packed stack arguments.
+- Function pointers. A pointer is the function's real address.
+- Member functions as template arguments, called as `(object.*Member)()`.
+- Direct variadic calls, including the C library. A variadic definition needs all fixed parameters in registers and one spare integer register.
+- Single and multiple inheritance, virtual calls, thunks, covariant results, deleting destructors, `dynamic_cast` and `typeid`. The file with a class's key function owns its table.
+- Dynamic initialization, thread-safe local statics and destruction at exit through the C++ runtime. `new` and `delete` call the program's operators.
+
+Limits:
+
+- Exceptions are disabled, as with `-fno-exceptions`. The object has no unwind tables, so an exception from another file must not pass through it.
+- The compiler rejects virtual bases, pointers to members across files, pointers to member functions as runtime values, variadic calls through pointers, `thread_local`, SIMD vectors by value, and `::delete` of a polymorphic object.
+- Inline variables and static locals of inline functions are private to each object. The compiler rejects uses of mutable shared instances. Define shared state once in a separate implementation file.
+- Implicit template instantiations stay private. An undefined function template specialization cannot be named.
+- libc++ headers parse without `__clang__`. Some constructs in other headers can still fail to compile.
+- One file per invocation, without debug information.
+
+Run `bash tests/macho-itanium.sh HYPERCC` and
+`bash tests/macho-variadic.sh HYPERCC` for direct C++ peer coverage.
+See [Objective-C objects](objc.md) for mixed-language files.
+
+The code is split by target. `src/front/itanium.cpp` holds names, tables and type information. `src/ir/itanium_abi.cpp` assigns arguments and results to registers. The Mach-O writer adds relocations.

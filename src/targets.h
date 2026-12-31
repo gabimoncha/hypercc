@@ -14,7 +14,24 @@
 #define FTL_OS_LINUX 1
 #endif
 
+// The x86-64 Linux driver can also emit native relocatable objects.
+#if defined(HYPERCC_ANDROID) || (defined(FTL_ARCH_X64) && defined(FTL_OS_LINUX))
+#define HYPERCC_ELF_OBJECT 1
+#endif
+
+// Layout of std::vector, std::string and std::shared_ptr:
+//   0  private to this compiler
+//   1  libc++ ABI version 1, as in the NDK
+//   2  the same with libc++'s alternate string layout (Apple arm64)
+// Define it as 1 on Linux to test the Android layout in host executables.
+#if !defined(HYPERCC_LIBCXX_LAYOUT)
+#define HYPERCC_LIBCXX_LAYOUT 0
+#endif
+
 namespace Ftl {
+
+inline constexpr int target_libcxx_layout = HYPERCC_LIBCXX_LAYOUT;
+static_assert(target_libcxx_layout >= 0 && target_libcxx_layout <= 2, "HYPERCC_LIBCXX_LAYOUT is 0, 1 or 2");
 
 #if defined(HYPERCC_ANDROID)
 inline constexpr bool target_android = true;
@@ -100,6 +117,7 @@ inline bool target_host_function(StringView name) {
 inline bool plain_char_signed = arch_info.char_signed;
 inline constexpr LongDouble target_long_double = arch_info.long_double;
 inline constexpr bool target_is_x64 = arch_info.arch == Arch::X64;
+inline constexpr bool target_ndk_sysv = target_android && target_is_x64 && target_libcxx_layout == 1;
 
 template <class T>
 constexpr T per_arch(T x64, T a64, T wasm) {
@@ -187,6 +205,7 @@ inline constexpr int target_fp_arg_regs = 8;
 inline constexpr u32 target_ptr_size = arch_info.ptr_size;
 inline constexpr u32 target_long_size = 8;
 inline constexpr bool target_lp64 = target_ptr_size == 8;
+static_assert(!target_libcxx_layout || target_lp64, "the libc++ container layouts are LP64 only");
 inline i64 target_char_min() { return plain_char_signed ? -128 : 0; }
 inline i64 target_char_max() { return plain_char_signed ? 127 : 255; }
 inline constexpr i64 target_wchar_min = arch_info.wchar_signed ? -2147483647LL - 1 : 0;

@@ -27,8 +27,24 @@ struct ParseSetup {
     bool macho_closed = false;
     bool macho_exceptions = false;
     bool android_cxx = false;
+    bool android_c_runtime = false;
+    bool itanium = false;
+    bool apple_itanium = false;
+    bool sdk_library = false;
 };
 extern ParseSetup parse_setup;
+inline bool native_elf_object() { return target_android || parse_setup.itanium; }
+const char* itanium_class_error(const StructDef* sd);
+// Function pointers are code addresses that the loader relocates, not IDs.
+inline bool native_function_addresses() { return (native_elf_object() && !parse_setup.android_cxx) || lex_options.objc || parse_setup.apple_itanium; }
+
+// C library functions the optimizer knows. They have no state, so a private
+// copy behaves like the platform's.
+inline bool inlined_c_function(StringView n) {
+    static constexpr StringView names[] = {"memcpy", "memmove", "memset", "strlen", "memchr"};
+    for (StringView x : names) if (n == x) return true;
+    return n.starts_with("__builtin_");
+}
 
 void report_unused_functions(const Program& prog, const UnorderedSet<const Func*>& reached);
 void report_inline_notes(const Program& prog, Vec<IR::InlineNote> notes);

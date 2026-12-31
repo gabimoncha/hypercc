@@ -783,6 +783,7 @@ typedef long __kernel_long_t;
 typedef unsigned long __kernel_ulong_t;
 typedef unsigned long __kernel_size_t;
 typedef long __kernel_ssize_t;
+typedef int __kernel_clockid_t;
 typedef signed char __s8;
 typedef short __s16;
 typedef __u16 __le16;

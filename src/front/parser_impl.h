@@ -11,11 +11,24 @@
 #include "front/ldouble.h"
 #include "front/unsupported.h"
 #include "front/libimage.h"
+#include "front/objc.h"
 
 namespace Ftl {
 
 using TBound = SmallVec<bool, 16>;
 using CtadFixed = Vec<Pair<usize, TArg>>;
+
+// These fixed LP64 prototypes can cross into Bionic. The bundled
+// variadic open/fcntl wrappers use a different argument list.
+inline constexpr StringView android_c_imports[] = {
+    "getenv", "setenv", "putenv", "unsetenv", "clearenv", "atexit", "at_quick_exit",
+    "pthread_join", "pthread_atfork",
+    "localtime", "localtime_r", "gmtime", "gmtime_r", "mktime", "timegm", "tzset",
+    "strftime", "asctime", "asctime_r", "ctime", "ctime_r",
+    "time", "gettimeofday", "getpagesize", "getpid", "nanosleep", "raise",
+    "access", "close", "fchmod", "fchown", "fstat", "fsync", "ftruncate",
+    "getcwd", "geteuid", "lstat", "mkdir", "mmap", "munmap", "pread", "pwrite",
+    "read", "readlink", "rmdir", "stat", "unlink", "utimensat", "write"};
 
 constexpr i64 ref_nttp_mark = 1;
 constexpr i64 ref_nttp_const = 2;
@@ -422,8 +435,10 @@ struct DeclSpec {
     bool is_inline = false;
     bool const_kw = false, is_mutable = false;
     u8 cv = 0;
+    u8 object_cv = 0;
     bool packed = false;
     bool own_cleanup = false;
+    bool byref = false;
     Func* cleanup = nullptr;
     Func* spec_cleanup = nullptr;
     Type* auto_first = nullptr;
@@ -615,7 +630,7 @@ class Parser : TokenCursor, ParseState, SoftState {
             for (usize i = settled() ? toks_.size() : user_start; i < toks_.size(); ++i) {
                 if (toks_[i].kind != Tok::Ident) continue;
                 if (toks_[i].sym == S_throw || toks_[i].sym == S_try
-                    || (lib_words && !has_exc_ && exc_library_word(toks_[i].sym)))
+                    || (lib_words && !has_exc_ && !parse_setup.apple_itanium && exc_library_word(toks_[i].sym)))
                     has_exc_ = true;
                 if (toks_[i].sym - S_contract_assert <= S_pre - S_contract_assert) [[unlikely]]
                     contract_word(i, user_start);
@@ -942,6 +957,117 @@ class Parser : TokenCursor, ParseState, SoftState {
     Expr* typeid_dynamic(Expr* v, SrcLoc loc);
     Func* dyn_typeid_ = nullptr;
     String mangle(Type* t);
+    void itanium_symbols();
+    Vec<Pair<Func*, Func*>> itanium_variadics_;
+    Func* va_foreign_ = nullptr;
+    Expr* va_foreign_call(Var* f, SrcLoc loc);
+    void build_va_foreign();
+    struct ItaniumClass {
+        Var *vtable = nullptr, *vptr = nullptr, *type = nullptr, *type_slot = nullptr;
+        Func *deleting = nullptr, *destroy = nullptr;
+    };
+    OrderedMap<const StructDef*, ItaniumClass> itanium_;
+    Vec<Type*> itanium_pending_, itanium_types_;
+    UnorderedMap<String, Func*> itanium_imports_;
+    OrderedMap<String, Var*> itanium_foreign_, itanium_scalars_;
+    // Variables that every translation unit defines and the linker merges.
+    struct MergedVar { const Var* var; u32 ns; const Func* fn; };
+    Vec<MergedVar> itanium_merged_;
+    UnorderedSet<const StructDef*> itanium_shared_;
+    void itanium_merged_vars();
+    static bool itanium_inline(const Func* f);
+    void itanium_storage(Type* t, SrcLoc at, bool nested = false);
+    void itanium_signature(const Type* fn, usize hidden, SrcLoc at);
+    void itanium_check(Type* cls, SrcLoc loc);
+    u32 itanium_slot(const Func* f) const;
+    bool itanium_internal(const StructDef* sd) const;
+    u8 itanium_linkage(const StructDef* sd) const;
+    Var* itanium_data(const String& name, u32 words);
+    Func* itanium_import(StringView symbol, const char* name, Type* ret, ListRef<Type*> ps);
+    Var* itanium_foreign(StringView symbol);
+    Expr* itanium_address(Var*& slot, const char* prefix, Type* cls, Var* to, i64 addend, SrcLoc loc);
+    Expr* itanium_vptr(Type* cls, SrcLoc loc);
+    static const char* itanium_type_error(const Type* t);
+    Expr* itanium_typeinfo(Type* t, SrcLoc loc);
+    Var* itanium_type_object(Type* cls);
+    void itanium_vtables();
+    void itanium_vtable(Type* cls);
+    void itanium_type(Type* cls);
+    Func* itanium_deleting_dtor(Type* cls);
+    Expr* itanium_delete(Type* t, Expr* object, SrcLoc loc);
+    Expr* itanium_dynamic_cast(Expr* p, Type* target, SrcLoc loc);
+    Expr* itanium_alloc(const char* op, const Vec<Expr*>& args, Expr* align, SrcLoc loc);
+    friend class ItaniumMangler;
+    // Definitions of this file and the symbols of --abi=itanium.
+    Vec<Func*> native_defs_;
+    Vec<Var*> native_var_defs_;
+    UnorderedMap<const Func*, String> native_names_;
+    UnorderedMap<const Var*, String> native_var_names_;
+    UnorderedMap<const Var*, Pair<Type*, u32>> native_statics_;
+    UnorderedSet<const StructDef*> native_extern_templates_;
+    UnorderedMap<const Var*, u32> native_var_ns_;
+    String native_symbol(Func* f);
+    String native_variable(Var* g);
+    Var* code_slot(Func* f);
+    bool native_external(Func* f);
+    void use_native_definitions();
+    void finish_native();
+    enum class CopyState : u8 { Trivial, Provided, Unusable };
+    bool user_provided(const Func* f);
+    bool native_trivial_dtor(Type* t);
+    CopyState copy_state(Type* t, bool move);
+    bool passed_by_address(Type* t);
+    bool native_copies(Type* t);
+    UnorderedSet<const StructDef*> native_deleted_copies_;
+    struct VirtualSlot {
+        Func* decl;
+        bool deleting;
+    };
+    struct VirtualThunk {
+        Func* impl;
+        i64 delta;
+        Type* ret;
+        Func* fn;
+    };
+    UnorderedMap<const StructDef*, Unique<Vec<VirtualSlot>>> virtual_slots_;
+    UnorderedMap<const StructDef*, Var*> vtables_, typeinfos_;
+    UnorderedMap<const StructDef*, Func*> deleting_dtors_;
+    UnorderedMap<const Func*, Func*> deleting_dispatchers_;
+    UnorderedMap<String, Var*> native_var_imports_;
+    UnorderedMap<String, Func*> native_import_functions_;
+    UnorderedSet<const Var*> native_strong_, native_inline_vars_;
+    Vec<VirtualThunk> virtual_thunks_;
+    Vec<Func*> native_thunks_;
+    UnorderedSet<const Func*> thunk_checked_;
+    Vec<Type*> vtable_order_;
+    usize vtables_done_ = 0, native_variants_ = 0;
+    bool covariant_adjusts(Type* from, Type* to);
+    static const BaseSpec* primary_base(const StructDef* sd);
+    const Vec<VirtualSlot>& virtual_slots(Type* cls);
+    i64 virtual_slot(Func* f, bool deleting);
+    void build_native_dispatcher(Func* f, Func* d, bool deleting);
+    Func* native_variant(Func* f, StringView suffix);
+    Func* deleting_dispatcher(Func* dtor);
+    bool native_elsewhere(Func* f);
+    Func* deleting_dtor(Type* cls);
+    Func* virtual_thunk(Func* impl, i64 delta, Type* ret);
+    void table_views(Type* cls, u32 at, bool shared, Vec<Pair<Type*, u32>>& out);
+    Var* vtable_of(Type* cls);
+    i64 address_point(Type* cls, u32 at);
+    Expr* store_vtable(Type* cls, Expr* obj);
+    Func* key_function(Type* cls);
+    Var* native_import(const String& symbol);
+    Func* native_import_function(const String& symbol, Type* ret, ListRef<Type*> ps);
+    Var* typeinfo_of(Type* cls);
+    bool finish_vtables();
+    Expr* native_static_dtor(Var* g, SrcLoc loc);
+    Expr* native_alloc_call(bool is_new, bool array, const Vec<Expr*>& args, SrcLoc loc);
+    Expr* native_rt_call(StringView name, const Vec<Expr*>& args, SrcLoc loc);
+    UnorderedMap<String, Var*> other_typeinfos_;
+    Type* sdk_class(StringView name);
+    Expr* sdk_ordering(Expr* e, SrcLoc loc);
+    Var* typeinfo_of_any(Type* t);
+    Expr* native_dynamic_cast(Expr* p, Type* from, Type* target, SrcLoc loc);
     String mangle_plain(Type* t);
     UnorderedMap<String, Var*> typeids_;
     UnorderedMap<String, u32> typeid_names_;
@@ -1642,6 +1768,8 @@ class Parser : TokenCursor, ParseState, SoftState {
     void note_tmpl_friends();
     bool var_template_decl(TemplateDef* td);
     bool member_var_template_def(TemplateDef* td);
+    bool check_member_var_template(TemplateDef* old, TemplateDef* td, Type* cls, bool no_init, SrcLoc loc);
+    void check_default_init(Type* t, bool is_const, SrcLoc loc);
     TemplateDef* extern_var_template(const TemplateDef* td) const;
     bool earlier_unit_template(const TemplateDef* td) const;
     bool base_pack_pattern(Vec<Type*>& bases);
@@ -1666,7 +1794,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     Type* ctad_inherited(TemplateDef* td, Vec<Expr*>& args, bool copy_init, Vec<ConvSeq>& ranks, int depth0 = 0);
     UnorderedMap<TemplateDef*, usize> no_inherit_;
     void deduce_tables(TemplateDef* td);
-    Type* value_type_pattern(TemplateDef* td, usize pos);
+    Type* value_type_pattern(TemplateDef* td, usize pos, DeclSpec* spec = nullptr);
     [[gnu::noinline]] Type* value_type_pat(TemplateDef* td, usize at);
     [[gnu::noinline]] bool type_names_tparam(const TemplateDef* td, usize pos) const;
     UnorderedMap<const TemplateDef*, Vec<Pair<usize, Type*>>> value_type_pats_;
@@ -1813,6 +1941,7 @@ class Parser : TokenCursor, ParseState, SoftState {
         bool default_ref = false, default_val = false;
         bool star_this = false;
         bool coro_body = false;
+        bool block = false;
         Vec<Pair<Var*, bool>> explicit_caps;
         Vec<Pair<Var*, Expr*>> init_exprs;
         Vec<Cap> caps;
@@ -4359,8 +4488,16 @@ class Parser : TokenCursor, ParseState, SoftState {
         return f->ty->variadic && (!f->cls || !f->runtime);
     }
     Vec<Expr*> pack_varargs(Vec<Expr*> args, usize fixed, SrcLoc loc);
-    Expr* rt_call(StringView name, Vec<Expr*> args, SrcLoc loc) { return call(rt(name), std::move(args), loc); }
-    Expr* rt_call(HookId h, Vec<Expr*> args, SrcLoc loc) { return call(rt(h), std::move(args), loc); }
+    i64 vararg_slots_ = 0;
+    Expr* rt_call(StringView name, Vec<Expr*> args, SrcLoc loc) {
+        if (parse_setup.apple_itanium && !in_runtime())
+            if (Expr* e = native_rt_call(name, args, loc)) return e;
+        return call(rt(name), std::move(args), loc);
+    }
+    Expr* rt_call(HookId h, Vec<Expr*> args, SrcLoc loc) {
+        if (h == HookId::rt_alloc && parse_setup.apple_itanium && !in_runtime()) return native_rt_call("alloc", args, loc);
+        return call(rt(h), std::move(args), loc);
+    }
     Expr* ref_bind_addr(Expr* e, Type* rt = nullptr);
     Expr* addr_of(Expr* e);
     Expr* partial_address(Expr* e);
@@ -4418,6 +4555,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     bool distinct_pointees(Type* a, Type* b);
     static bool same_type_cv(Type* a, Type* b) { return a->cv == b->cv && same_type(a, b); }
     static bool same_type_exact(Type* a, Type* b);
+    static bool surely_differ(Type* a, Type* b);
     static bool same_or_drops_nx(Type* from, Type* to);
     static bool same_but_pcv(Type* a, Type* b);
     static bool similar_ptr(Type* a, Type* b);
@@ -4553,6 +4691,7 @@ class Parser : TokenCursor, ParseState, SoftState {
                 && designates_lvalue(e));
         return lv && e->ty->is_scalar() && e->ty->kind != TypeKind::Ref ? un(ExprKind::Cast, Types::unqual(e->ty), e) : e;
     }
+    void check_closed_cast(Expr* e, Type* to);
     Expr* explicit_cast(Expr* e, Type* to);
     bool static_cast_classes_ok(Expr* v, Type* ty);
     bool mem_ptr_base(Type* base, Type* derived);
@@ -4812,7 +4951,10 @@ class Parser : TokenCursor, ParseState, SoftState {
     Expr* lib_call(StringView fn, Vec<Expr*> args, SrcLoc loc);
     u32 str_off(HookId f) { return layout_off(HookId::str_layout, f); }
     u32 str_flag_off() { return layout_off(HookId::str_inline, HookId::str_inline_len); }
-    Expr* str_flag(Expr* s) { return cast(member(s, str_flag_off(), schar_type), long_type); }
+    Expr* str_flag(Expr* s) {
+        return cast(member(s, str_flag_off(), target_libcxx_layout == 1 ? uchar_type : schar_type), long_type);
+    }
+    Expr* str_is_heap(Expr* s);
     Expr* str_data(Expr* s);
     Expr* str_size(Expr* s);
     Expr* evaluate_first(Expr* arg, Expr** pre, SrcLoc loc);
@@ -4894,7 +5036,9 @@ class Parser : TokenCursor, ParseState, SoftState {
         return d;
     }
     static bool vector_bool_element(const Expr* e);
-    Expr* vec_size(Expr* v) { return vec_word(v, HookId::vec_size); }
+    Expr* vec_size(Expr* v) { return vec_count(v, HookId::vec_size); }
+    Expr* vec_count(Expr* v, HookId f);
+    Expr* vec_shrink(Expr* v, bool all, SrcLoc loc);
     Expr* vec_word(Expr* v, HookId f) {
         Expr* e = member(v, vec_off(f), ulong_type);
         e->ty = ulong_type;
@@ -6129,7 +6273,10 @@ class Parser : TokenCursor, ParseState, SoftState {
     Func* placement_delete(Type* t, bool global, Func* alloc, const char* op, const Vec<Expr*>& pargs);
     Expr* new_unwind_release(Type* t, Expr* mem, Expr* size, const char* op, bool global, SrcLoc loc,
                              bool nothrow = false, bool sized_first = false);
+    bool array_needs_dtor(Type* t);
     u32 array_cookie(Type* t);
+    Expr* array_cookie_count(Expr* p, u32 cookie, SrcLoc loc);
+    Expr* store_array_cookie(Var* p, Var* cnt, Type* t, u32 cookie, SrcLoc loc);
     Expr* array_bytes(Expr* n, i64 size, i64 header, SrcLoc loc);
     Expr* array_new(Type* t, Expr* n, SrcLoc loc, Expr* list = nullptr, bool zero = true, bool global = false, Expr* align = nullptr);
     Expr* new_list_elem(Type* t, Expr* el, Expr* a, Expr* list, SrcLoc loc, bool list_ctor);
@@ -6319,6 +6466,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     Expr* condition_or_decl(Stmt* s, bool decl_only = false);
     bool declares_condition() const;
     UnorderedMap<u32, Func*> array_helpers_;
+#include "front/objc_members.h"
 };
 
 }

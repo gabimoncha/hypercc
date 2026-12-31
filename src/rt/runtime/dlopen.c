@@ -13,11 +13,13 @@ __attribute__((noinline, cold)) void __ftl_foreign_bad_call(long fn) {
   abort();
 }
 void __ftl_callback_prepare(long fn) {
+#if !defined(__ANDROID__)  // a library's image starts out threaded
   if (__ftl_threaded || (unsigned long)fn < 16) return;
 #if defined(__linux__)
   __FTL_OSB(1), __ftl_sin_share();
 #endif
   __ftl_threaded = 1;
+#endif
 }
 long __ftl_callback_other(long fn) {
   if ((unsigned long)fn < 16 || (unsigned long)fn >= 0x10000) return fn;
@@ -252,7 +254,9 @@ char* dlerror(void) {
   if (__builtin_ftl_glibc_bridge()) return __ftl_glibc_bridge_error();
   int failed = __ftl_dl_failed;
   __ftl_dl_failed = 0;
-#if defined(__linux__)
+#if defined(__ANDROID__)
+  return failed ? "hypercc does not support dynamic loading on Android" : 0;
+#elif defined(__linux__)
   return failed ? "hypercc loads shared libraries only in a program built with -fdlopen" : 0;
 #else
   return failed ? "hypercc does not support dynamic loading" : 0;

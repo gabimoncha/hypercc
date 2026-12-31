@@ -1194,6 +1194,8 @@ Expr* Parser::if_flag(Var* flag, Expr* d, SrcLoc loc) {
 }
 
 Expr* Parser::temp_destroy(Var* t) {
+    if (!objc_cleanups_.empty()) [[unlikely]]
+        if (Expr* e = objc_destroy(t)) return e;
     if (t->alias || t->in_return_slot || t->no_dtor) return nullptr;
     Expr* d = t->ty->kind == TypeKind::Array ? destroy_var(t)->expr : destroy_any(var_ref(t, t->loc));
     if (d && t->dtor_flag()) d = if_flag(t->dtor_flag(), d, t->loc);
@@ -1295,7 +1297,7 @@ Expr* Parser::flush_inner_temps(usize mark) {
 }
 
 Expr* Parser::arm_flags(Expr* sel, usize a0, usize a1, usize b0, usize b1) {
-    if (!cxx() || !fn_ || (a1 <= a0 && b1 <= b0)) return sel;
+    if ((!cxx() && !objc_ready_) || !fn_ || (a1 <= a0 && b1 <= b0)) return sel;
     SrcLoc loc = sel->loc;
     Var* fa = new_temp(int_type, loc);
     Var* fb = new_temp(int_type, loc);
@@ -1441,6 +1443,8 @@ Expr* Parser::vla_elems_call(Var* v, bool destroy, SrcLoc loc) {
 }
 
 Stmt* Parser::destroy_live(const LiveObj& o) {
+    if (o.cleanup && !objc_cleanups_.empty()) [[unlikely]]
+        if (Expr* e = objc_destroy(o.v)) return expr_stmt(e, o.v->loc);
     if (!o.cleanup && o.v->dtor_flag() && o.v->is_temp) {
         Stmt* s = destroy_var(o.v);
         s->expr = if_flag(o.v->dtor_flag(), s->expr, o.v->loc);
@@ -1838,6 +1842,8 @@ Stmt* Parser::local_decl() {
     decl_ptr_lazy_ = cxx() && !in_runtime();
     DeclSpec ds = decl_spec();
     decl_types_lazy_ = decl_ptr_lazy_ = false;
+    ds.byref = exchange(objc_byref_next_, false);
+    if (ds.byref && (ds.is_static || ds.is_extern)) fatal(loc, "'__block' needs an automatic variable");
     if (ds.is_constinit && !ds.const_kw) ds.is_constexpr = false;
     Override cx_init(c_constexpr_init_, !cxx() && ds.is_constexpr);
     note_spelled_alias(spec_from, ds.ty);
@@ -1977,6 +1983,8 @@ Stmt* Parser::local_decl() {
             if (last_contracts_) [[unlikely]]
                 declare_contracts(df, last_contracts_, fparams, redeclares(df, dloc));
             declaration_attrs(df, ds.from);
+            if (objc_ready_ && !in_runtime() && attrs_in(ds.from, pos_).weak_import)
+                prog_.weak_imports.insert(objc_symbol(df));
             for (BlockDefaults& o : outer)
                 if (o.f == df) block_defaults_.push_back(std::move(o));
                 else o.f->defaults = std::move(o.outer);
@@ -2021,6 +2029,8 @@ Stmt* Parser::local_decl() {
                 }
             }
             if (!asm_blobs_.empty()) retype_asm_data(g, ty);
+            if (objc_ready_ && !in_runtime() && attrs_in(ds.from, pos_).weak_import)
+                prog_.weak_imports.insert(objc_symbol(g->name));
             if (!cxx() && g->ty->kind == TypeKind::Array && g->ty->count < 0 && ty->kind == TypeKind::Array
                 && ty->count >= 0)
                 g->ty = ty, g->data().resize(max<usize>(g->cdata().size(), ty->size));
@@ -2059,6 +2069,8 @@ Stmt* Parser::local_decl() {
             g->global = true;
             g->tls = ds.is_tls;
             g->is_const = cxx() ? decl_const(ty, ds) : c_const;
+            if ((parse_setup.itanium || parse_setup.apple_itanium) && fn_ && !in_runtime())
+                itanium_merged_.push_back({g, fn_->ns, fn_});
             Type* elem = ty->elem();
             g->const_image = elem->is_ptr() ? ptr_const : ds.is_const;
             bool early = !cxx() || !(ty->kind == TypeKind::Array && ty->count < 0);
@@ -2177,7 +2189,10 @@ Stmt* Parser::local_decl() {
                 if (Expr* pre = freeze_vla_bounds(ty, dloc)) group->list().push_back(expr_stmt(pre, dloc));
             Var* early = nullptr;
             bool sized_array = ty->kind == TypeKind::Array && ty->count >= 0 && (!cxx() || ty->base->is_scalar());
-            if (!ds.is_auto && (ty->is_scalar() || (!cxx() && ty->is_struct()) || sized_array) && is(Tok::Assign))
+            if (ds.byref) [[unlikely]] {
+                if (ds.is_auto || (ty->kind == TypeKind::Array && ty->count < 0)) fatal(dloc, "a '__block' variable needs a complete type");
+                early = objc_byref_declare(name, ty, group, dloc);
+            } else if (!ds.is_auto && (ty->is_scalar() || (!cxx() && ty->is_struct()) || sized_array) && is(Tok::Assign))
                 early = add_local(name, ty, dloc);
             else if (!cxx() && ty->kind == TypeKind::Array && ty->count < 0 && is(Tok::Assign) && name && fn_) {
                 self_decl_ = new_var(name, ty);
@@ -2487,6 +2502,10 @@ void Parser::finish_local(const LocalDeclarator& ld) {
         fatal(dloc, "call to deleted default constructor of '{}'{}", Types::display(ty), deleted_special_reason(ty, SmCtor));
     }
     ty = complete_array(ty, init);
+    if (objc_ready_) [[unlikely]] {
+        if (ds.byref) return objc_byref_local(ld, early);
+        if (objc_local(ld)) return;
+    }
     if (cxx()) check_abstract(ty, name, dloc);
     if (wall_ && warn_on(Warn::IteratorInvalidation) && init && !paren && pos_ > init_from + 1)
         note_iterator_decl(ty, name, init_from);
@@ -2975,11 +2994,11 @@ void Parser::goto_destroys(GotoSite& g, const Vec<LiveObj>& at_label, ListRef<Va
             && !contains(g.vars, *lv))
             crosses(*lv);
     for (const LiveObj& l : at_label)
-        if (l.cleanup && vla_types_.contains(l.v)
+        if (l.cleanup && (vla_types_.contains(l.v) || objc_cleanups_.contains(l.v))
             && none_of(g.live, [&](const LiveObj& o) { return o.v == l.v; })) {
             StringView n = interner().name(g.label), v = interner().name(l.v->name);
-            fatal(g.block->loc, "jump to label '{}' into the scope of the variable-length array '{}'",
-                  n, v);
+            fatal(g.block->loc, "jump to label '{}' into the scope of the {} '{}'",
+                  n, vla_types_.contains(l.v) ? "variable-length array" : "object variable", v);
         }
     if (!ds.empty()) g.block->list().insert(g.block->list().begin(), ds.begin(), ds.end());
 }
@@ -3023,6 +3042,15 @@ Stmt* Parser::block() {
 }
 
 bool Parser::starts_decl() {
+    if (objc_ready_ && cxx() && !in_runtime() && is_type_start(0)) [[unlikely]] {
+        // `void (^name)(int)` declares a block. It is not a cast to void.
+        usize k = pos_;
+        while (toks_[k].kind == Tok::Ident || toks_[k].kind == Tok::Star || toks_[k].kind == Tok::Lt || toks_[k].kind == Tok::Gt
+               || toks_[k].kind == Tok::Comma || (toks_[k].kind >= Tok::KwInt && toks_[k].kind <= Tok::KwFloat)
+               || toks_[k].kind == Tok::KwVoid || toks_[k].kind == Tok::KwConst || toks_[k].kind == Tok::KwBool)
+            ++k;
+        if (k > pos_ && toks_[k].kind == Tok::LParen && toks_[k + 1].kind == Tok::Caret && toks_[closer(k) + 1].kind == Tok::LParen) return true;
+    }
     Tok first = peek().kind;
     if (first == Tok::Ident && (peek().sym == S_alignas || peek().sym == S__Alignas)
         && peek(1).kind == Tok::LParen && !lookup(peek().sym))
@@ -3338,9 +3366,15 @@ Stmt* Parser::stmt_expr_tail(Stmt* s, usize mark, Var** keep) {
         stmt_expr_value_ = var_ref(t, loc);
         return s;
     }
-    if (temps_.size() <= mark) return s;
+    if (temps_.size() <= mark && !(objc_ready_ && objc_retainable(e->ty))) return s;
     e = rvalue(e);
     Var* t = new_temp(e->ty, loc);
+    if (objc_ready_ && objc_retainable(e->ty)) [[unlikely]] {
+        // The value outlives the locals and temporaries of its block.
+        t->ty = objc_qualified(Types::unqual(e->ty), ObjCNone);
+        e = objc_retained(e, loc);
+        objc_cleanups_[t] = ObjCStrong, *keep = t;
+    }
     s->expr = assign(var_ref(t, loc), e);
     stmt_expr_value_ = var_ref(t, loc);
     return s;
@@ -3453,6 +3487,8 @@ Stmt* Parser::finish_return(Expr* e, const ReturnSyntax& syntax) {
     auto [loc, e_from, parens, id_var] = syntax;
     Stmt* s = mk_stmt(StmtKind::Return, loc);
     Stmt* value_stmt = nullptr;
+    bool arc_later = false;
+    auto hand_over = [&](Expr* v) { return arc_later ? objc_rt("objc_autorelease", v->ty, {v}, loc) : v; };
     Var* nrvo_cand = nullptr;
     Var* tmp = nullptr;
     if (e && e->kind == ExprKind::InitList && !ret_slot_ && fn_->ty->base != auto_ret_) {
@@ -3472,7 +3508,8 @@ Stmt* Parser::finish_return(Expr* e, const ReturnSyntax& syntax) {
     if (fn_->ty->base == auto_ret_ || fn_->ty->base == auto_ref_ret_ || fn_->ty->base == decltype_auto_ret_) {
         fn_->ret_by_auto = fn_->ty->base == auto_ret_, fn_->written_auto = written_auto(fn_);
         deduce_return(e, parens, id_var);
-    } else if (fn_->ret_by_auto && cxx() && !in_runtime() && e && e->kind != ExprKind::InitList) {
+    } else if (fn_->ret_by_auto && (cxx() || (objc_ready_ && !lambdas_.empty() && lambdas_.back()->fn == fn_))
+               && !in_runtime() && e && e->kind != ExprKind::InitList) {
         Type* t = e->ty->kind == TypeKind::Ref ? e->ty->base : e->ty;
         if (t->kind == TypeKind::Array) t = ptr(t->base);
         if (t->kind == TypeKind::Func) t = ptr(t);
@@ -3591,6 +3628,8 @@ Stmt* Parser::finish_return(Expr* e, const ReturnSyntax& syntax) {
             if (cxx() && rt->kind == TypeKind::Ptr) check_qual_drop(e, rt);
             if (rt->is_enum) check_enum_conv(e, rt);
             else if (e->ty->is_enum && rt->is_arith()) check_scoped_from(e, rt);
+            if (objc_ready_) [[unlikely]]
+                e = objc_returned(e, rt, arc_later, loc);
             check_implicit_conv(e, rt);
             s->expr = cast(e, rt);
         }
@@ -3642,14 +3681,18 @@ Stmt* Parser::finish_return(Expr* e, const ReturnSyntax& syntax) {
         for (Stmt* c : cleanup)
             if (!Stmt::has_list(c->kind) && c->var == nrvo_cand) nrvo_stmts_.push_back(c);
     if (post_exit_ && post_exit_->fn == fn_) [[unlikely]] return_to_post(s, value_stmt);
-    if (!value_stmt && cleanup.empty()) return s;
+    if (!value_stmt && cleanup.empty()) {
+        if (arc_later) [[unlikely]]
+            s->expr = hand_over(s->expr);
+        return s;
+    }
     Stmt* b = mk_stmt(StmtKind::Block, loc);
     if (value_stmt) {
         b->list().push_back(value_stmt);
     } else if (s->expr && !cleanup.empty()) {
         tmp = new_temp(s->expr->ty, loc);
         b->list().push_back(expr_stmt(assign(var_ref(tmp, loc), s->expr), loc));
-        s->expr = var_ref(tmp, loc);
+        s->expr = hand_over(var_ref(tmp, loc));
     }
     b->list().insert(b->list().end(), cleanup.begin(), cleanup.end());
     b->list().push_back(s);
@@ -3757,6 +3800,8 @@ Stmt* Parser::statement_inner() {
                 p->c_block_edge(false);
         }
     };
+    if (objc_ready_ && (t.kind == Tok::At || t.kind == Tok::KwFor) && !in_runtime()) [[unlikely]]
+        if (Stmt* s = objc_statement(loc)) return s;
     switch (t.kind) {
         case Tok::LBrace: return block();
         case Tok::Semi: next(); return mk_stmt(StmtKind::Empty, loc);
@@ -4213,12 +4258,12 @@ Stmt* Parser::statement_inner() {
                 for (Var* v : scope_vars(switch_depth_.back() + 1))
                     if (StringView n = interner().name(v->name); bypass_ill_formed(v, true))
                         fatal(lloc, "jump to case label crosses initialization of '{}'", n);
-                if (!vla_types_.empty()) [[unlikely]]
+                if (!vla_types_.empty() || !objc_cleanups_.empty()) [[unlikely]]
                     for (const LiveObj& l : live_)
-                        if (l.cleanup && l.depth > switch_depth_.back() && vla_types_.contains(l.v)) {
+                        if (l.cleanup && l.depth > switch_depth_.back() && (vla_types_.contains(l.v) || objc_cleanups_.contains(l.v))) {
                             StringView n = interner().name(l.v->name);
-                            fatal(lloc, "jump to case label into the scope of the variable-length array '{}'",
-                                  n);
+                            fatal(lloc, "jump to case label into the scope of the {} '{}'",
+                                  vla_types_.contains(l.v) ? "variable-length array" : "object variable", n);
                         }
                 if (w_fallthrough_) [[unlikely]]
                     fall_labels_.push_back({s, label_at, pos_ - 1});

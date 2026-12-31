@@ -679,7 +679,7 @@ Type* Parser::value_type_pat(TemplateDef* td, usize at) {
     return p;
 }
 
-Type* Parser::value_type_pattern(TemplateDef* td, usize pos) {
+Type* Parser::value_type_pattern(TemplateDef* td, usize pos, DeclSpec* spec) {
     SavedState s = save();
     push_floor_scope();
     fn_ = nullptr;
@@ -693,7 +693,9 @@ Type* Parser::value_type_pattern(TemplateDef* td, usize pos) {
     if (!softly([&] {
         DeclSpec ds = decl_spec();
         u32 name = 0;
-        return (t = declarator(ds, &name, nullptr)) != nullptr;
+        t = declarator(ds, &name, nullptr);
+        if (spec) *spec = ds, spec->object_cv = top_cv_;
+        return t != nullptr;
     }, true)) t = nullptr;
     in_pattern_ = sv_pat;
     if (td->owner) pop_scope();

@@ -172,6 +172,9 @@ struct SymbolData {
 [[gnu::always_inline]] static inline void mark_live(const LinkImage& img, const IR::Module& m, Vec<u8>& glob_live,
                                                    Vec<u8>& str_live) {
     Vec<i32> work;
+    // Other objects refer to these even when this one does not.
+    for (usize g = 0; g < m.globals.size(); ++g)
+        if (m.globals[g].linkage == ElfGlobal) glob_live[g] = 1, work.push_back(i32(g));
     for (auto& r : img.relocs) {
         if (r.kind != RelocKind::Abs32 && r.kind != RelocKind::Rel32 && r.kind != RelocKind::TpOff32
             && r.kind != RelocKind::A64MovAbs32 && r.kind != RelocKind::ImageOff32
@@ -228,7 +231,7 @@ usize text_start(const LinkImage& img) {
     usize align = max<usize>(img.code_align, 16), headers = (img.pie ? 8 : 4) + 3 * glibc_bridge;
     return target_os_windows ? page : (64 + headers * 56 + align - 1) & ~(align - 1);
 }
-#if defined(HYPERCC_ANDROID)
+#if defined(HYPERCC_ELF_OBJECT)
 static void write_android_object(const char* path, LinkImage& img, IR::Module& m);
 #endif
 
@@ -236,6 +239,9 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
 #if defined(HYPERCC_ANDROID)
     return write_android_object(path, img, m);
 #else
+#if defined(HYPERCC_ELF_OBJECT)
+    if (parse_setup.itanium) return write_android_object(path, img, m);
+#endif
     const u64 image_base = img.pie ? 0 : fixed_image_base;
     const StartFixups need = start_fixups(img, m);
     [[maybe_unused]] const u16 headers = u16(4 + 3 * glibc_bridge + img.pie + need.relocates() + 2 * need.relro);

@@ -55,6 +55,8 @@ Expr* Parser::use_var(Var* v, SrcLoc loc) {
     if (!asm_end_labels_.empty() && contains(asm_end_labels_, v))
         fatal(loc, "file-scope asm: label '{}' marks the end of the data before it: not supported by hypercc yet",
               String(interner().name(v->name)));
+    if (!objc_byrefs_.empty() && objc_byrefs_.contains(v)) [[unlikely]]
+        return objc_byref_value(v, loc);
     if (v->tls_dyn || v->tls_undef) {
         Func* lazy = tls_lazy_func(loc);
         Expr* first = bin(ExprKind::Eq, int_type, var_ref(tls_flag_, loc), int_lit(0, int_type, loc));
@@ -112,6 +114,8 @@ Type* Parser::ref_capture_elems(const Var* v, Type* vt, Expr* e) {
 
 Expr* Parser::captured_ref(Var* v, usize level, SrcLoc loc) {
     LambdaCtx* L = lambdas_[level];
+    if (!objc_byrefs_.empty() && !L->block && (objc_byrefs_.contains(v) || objc_byref_info_.contains(v))) [[unlikely]]
+        fatal(loc, "a lambda cannot capture a '__block' variable");
     LambdaCtx::Cap* cap = nullptr;
     for (auto& c : L->caps)
         if (c.var == v) cap = &c;
@@ -121,6 +125,8 @@ Expr* Parser::captured_ref(Var* v, usize level, SrcLoc loc) {
             if (ev == v) by_ref = r;
         bool is_this = v->name == S_this || v == this_var_;
         if (is_this) by_ref = false;
+        // A block shares the object that a reference names.
+        if (L->block && v->ty->kind == TypeKind::Ref && !v->ty->copy_in) by_ref = true;
         Expr* init = nullptr;
         for (auto& [iv, ie] : L->init_exprs)
             if (iv == v) init = ie;
@@ -506,6 +512,8 @@ Expr* Parser::capture_init(Expr* m, Expr* src, bool by_ref, SrcLoc loc) {
 }
 
 const Field& Parser::closure_field(LambdaCtx* L, u32 name, Type* ft, bool is_const, bool vol) {
+    if (objc_ready_ && !L->block && name && objc_retainable(ft)) [[unlikely]]
+        fatal(peek().loc(), "capturing the object '{}' by value is not supported with -fobjc-arc yet", String(interner().name(name)));
     StructDef* sd = L->cls->sd;
     complete_lazy(ft);
     L->off = (L->off + ft->align - 1) & ~(ft->align - 1);
@@ -780,6 +788,8 @@ Expr* Parser::generic_lambda(LambdaCtx* L, Vec<Pair<u32, Var*>>& init_vars, SrcL
                     if (Var* v = static_cast<Var*>(e->p); !v->global && !owns_var(fn_, v) && !captured(v))
                         see_unevaluated(v);
     if (L->default_ref || L->default_val) {
+        // An SDK's library uses reserved names for its own variables.
+        auto own_temporary = [](StringView n) { return n.starts_with(parse_setup.sdk_library ? "__ftl_" : "__"); };
         auto mentioned = [&](u32 sym) { return named.contains(sym) || named.contains(pack_of(sym)); };
         for (Var* v : fn_->locals) {
             if (!v->name || v->name == sym_ret_) continue;
@@ -788,7 +798,7 @@ Expr* Parser::generic_lambda(LambdaCtx* L, Vec<Pair<u32, Var*>>& init_vars, SrcL
                 continue;
             }
             StringView n = interner().name(v->name);
-            if (n.starts_with("__") && v != this_var_) continue;
+            if (own_temporary(n) && v != this_var_) continue;
             const Entry* e = lookup(v == this_var_ ? S_this : v->name);
             if (!e || e->kind != EntryKind::Var || e->p != v) continue;
             if (captured(v) || constexpr_image_of_.contains(v)) continue;
@@ -801,7 +811,7 @@ Expr* Parser::generic_lambda(LambdaCtx* L, Vec<Pair<u32, Var*>>& init_vars, SrcL
                 const Entry* e = lookup(sym);
                 if (!e || e->depth != d || e->kind != EntryKind::Var) continue;
                 Var* v = static_cast<Var*>(e->p);
-                if (v->global || interner().name(sym).starts_with("__")) continue;
+                if (v->global || own_temporary(interner().name(sym))) continue;
                 if (!v->bf() && !owns_var(fn_, v) && !mentioned(sym)) see_unevaluated(v);
                 if (v->bf() ? !v->bf()->bit_width || v->bf_obj()->global : !in_lambda || owns_var(fn_, v)) continue;
                 const bool self = v->name == S_this || sym == S_this;

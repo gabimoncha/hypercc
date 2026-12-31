@@ -17,6 +17,8 @@ struct CodegenOptions {
     bool optimize = false;
     bool pie = false;
     bool macho_closed = false;
+    bool objc = false;
+    u32 macho_min = 0;
     MachOPlatform macho_object = MachOPlatform::None;
     u64 isa = 0;
     bool debug = false;
@@ -203,6 +205,7 @@ StartFixups start_fixups(const LinkImage& img, const IR::Module& m);
 usize text_start(const LinkImage& img);
 void write_executable(const char* path, LinkImage& img, IR::Module& m);
 void write_macho_object(const char* path, LinkImage& img, const IR::Module& m, MachOPlatform platform, bool closed);
+void write_objc_object(const char* path, LinkImage& img, const IR::Module& m, MachOPlatform platform, u32 minimum);
 
 String object_file(const String& payload);
 StringView object_unit_section(StringView o);

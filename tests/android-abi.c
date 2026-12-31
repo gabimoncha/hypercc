@@ -39,6 +39,14 @@ struct Ops { Unary f; };
 struct Nested { long tag; struct Ops ops[2]; };
 static int twice(int x) { return x * 2; }
 static int thrice(int x) { return x * 3; }
+// A unix VFS stores heterogeneously typed functions in erased slots.
+typedef void (*Erased)(void);
+static struct { Erased method; } methods[] = {{(Erased)twice}, {(Erased)thrice}};
+typedef unsigned long (*Wide)(long, long, long, long, long, long, long, long, unsigned);
+unsigned long dispatch_wide(Wide f, unsigned n) { return f(1, 2, 3, 4, 5, 6, 7, 8, n); }
+unsigned long stack_word(long a, long b, long c, long d, long e, long f, long g, long h, unsigned i) {
+    return a + b + c + d + e + f + g + h + (unsigned long)i;
+}
 static const Unary fixed = twice;
 static const struct Ops fixed_ops = { twice };
 static Unary scalar_copy = fixed;
@@ -54,6 +62,7 @@ static struct Nested table[] = {
     (struct Nested){ 2, { (struct Ops){ twice }, (struct Ops){ thrice } } }
 };
 int copied(int i) {
+    if (((Unary)methods[i].method)(7) != (i ? 21 : 14)) return 0;
     // Check address identity before calling so a leaked dispatcher ID fails cleanly.
     if (__builtin_ftl_callback(scalar_copy) != twice || __builtin_ftl_callback(thrice) != thrice)
         return 0;

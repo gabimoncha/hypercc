@@ -1449,6 +1449,10 @@ struct ConstEval {
             }
             case ExprKind::Sqrt: return bits(std::sqrt(dbl(eval(e->a))));
             case ExprKind::Fma: {
+                if (e->ty->kind == TypeKind::Float) {
+                    f32 x = f32_value(dbl(eval(e->args()[0]))), y = f32_value(dbl(eval(e->args()[1])));
+                    return bits(f32_as_f64(std::fma(x, y, f32_value(dbl(eval(e->args()[2]))))));
+                }
                 f64 x = dbl(eval(e->args()[0])), y = dbl(eval(e->args()[1]));
                 return bits(std::fma(x, y, dbl(eval(e->args()[2]))));
             }
@@ -1623,7 +1627,7 @@ struct ConstEval {
             // An Android callback read from a const object already has a
             // symbolic address. Wrapping it as an integer ID loses the symbol.
             if (from->is_ptr() && from->base->kind == TypeKind::Func
-                && (!target_android || parse_setup.android_cxx || blk_of(v) >= mem.size()))
+                && (!native_function_addresses() || blk_of(v) >= mem.size()))
                 v = fn_block(v);
             if (from->is_ptr() && blk_of(v) < mem.size() && mem[blk_of(v)].named && depth == 0) {
                 if (e->ty->size < target_ptr_size) return fail(), 0;
@@ -1990,8 +1994,17 @@ struct ConstEval {
         bool regrow = f->name == p->hook(HookId::rt_vec_regrow);
         if ((regrow || f->name == p->hook(HookId::rt_vec_reserve)) && v.size() == 3) {
             i64 data_off = p->vec_off(HookId::vec_data), cap_off = p->vec_off(HookId::vec_cap);
-            i64 cap = load(v[0] + cap_off, Types::long_type);
-            i64 cnt = load(v[0] + p->vec_off(HookId::vec_size), Types::long_type);
+            const i64 size_off = p->vec_off(HookId::vec_size);
+            i64 cap, cnt;
+            if constexpr (target_libcxx_layout) {
+                if (v[2] <= 0) return fail();
+                i64 begin = load(v[0] + data_off, Types::char_ptr_type);
+                cap = (load(v[0] + cap_off, Types::char_ptr_type) - begin) / v[2];
+                cnt = (load(v[0] + size_off, Types::char_ptr_type) - begin) / v[2];
+            } else {
+                cap = load(v[0] + cap_off, Types::long_type);
+                cnt = load(v[0] + size_off, Types::long_type);
+            }
             *out = 0;
             if (!ok || v[1] <= cap) return ok;
             i64 c = regrow ? v[1] : std::max(cnt * 2, v[1]);
@@ -2004,7 +2017,10 @@ struct ConstEval {
             if (op && cnt) copy(np, op, usize(cnt * v[2]));
             if (!free_block(op)) return false;
             store(v[0] + data_off, Types::char_ptr_type, np);
-            store(v[0] + cap_off, Types::long_type, c);
+            if constexpr (target_libcxx_layout) {
+                store(v[0] + size_off, Types::char_ptr_type, np + cnt * v[2]);
+                store(v[0] + cap_off, Types::char_ptr_type, np + bytes);
+            } else store(v[0] + cap_off, Types::long_type, c);
             return ok;
         }
         if (k == NatFree) {
@@ -2342,6 +2358,7 @@ struct ConstEval {
     Func* devirtualize(Func* f, Args vals) {
         Type* base = f->cls;
         if (!base || !base->sd || !f->hidden || vals.size() < f->hidden) return nullptr;
+        if (parse_setup.itanium || parse_setup.apple_itanium) return nullptr; // the object holds an address, not an ID
         i64& self = vals[f->hidden - 1];
         i64 cid = load(self + base->sd->cid_offset, Types::int_type);
         if (!ok) return nullptr;

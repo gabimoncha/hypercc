@@ -721,6 +721,11 @@ inline ostream& operator<<(ostream& os, const char* s) {
 }
 inline ostream& operator<<(ostream& os, const signed char* s) { return os << (const char*)s; }
 inline ostream& operator<<(ostream& os, const unsigned char* s) { return os << (const char*)s; }
+// libstdc++ compatibility for counted, formatted character sequences.
+template <class C, class Tr>
+basic_ostream<C, Tr>& __ostream_insert(basic_ostream<C, Tr>& os, const C* s, streamsize n) {
+  return os.__put(s, n);
+}
 template <class Tr, class Tr2, class A>
 basic_ostream<char, Tr>& operator<<(basic_ostream<char, Tr>& os, const basic_string<char, Tr2, A>& s) {
   return os.__put(s.data(), (long)s.size());
@@ -1605,10 +1610,7 @@ template <> class basic_stringbuf<char, char_traits<char>, allocator<char>> : pu
   string str() && {
     long n = __hi();
     string r;
-    if (__d != __sso && n > 22 && __cap > n) {
-      __d[n] = 0;
-      __ftl_string* t = (__ftl_string*)(void*)&r;
-      t->p = __d, t->n = n, t->cap = __cap | (1L << 63);
+    if (__d != __sso && __ftl_str_adopt((__ftl_string*)(void*)&r, __d, n, __cap)) {
       __d = __sso, __cap = sizeof __sso;
     } else {
       r.assign(__d, n);

@@ -1312,6 +1312,7 @@ struct RawLexer {
     usize include_keyword() const {
         usize n = end - p >= 12 && std::memcmp(p, "include_next", 12) == 0 ? 12
             : end - p >= 7 && std::memcmp(p, "include", 7) == 0          ? 7
+            : lex_options.objc && end - p >= 6 && std::memcmp(p, "import", 6) == 0 ? 6
                                                                           : 0;
         return n && (end - p == isize(n) || !is_id_char(p[n])) ? n : 0;
     }
@@ -1334,7 +1335,7 @@ struct RawLexer {
             else ++p;
     }
 
-    bool program_file_include(Token t, bool next) {
+    bool program_file_include(Token t, bool next, bool once) {
         if (!lex_options.files) return false;
         u32 line = t.line + (chunk ? chunk->line0 : 0);
         i32 f = lex_options.files->target(line);
@@ -1346,7 +1347,7 @@ struct RawLexer {
         while (p < end && *p != (angle ? '>' : '"') && *p != '\n') ++p;
         StringView name(s, usize(p - s));
         if (p < end && *p != '\n') ++p;
-        include_tokens(t, f, u8(angle | next << 1), name);
+        include_tokens(t, f, u8(angle | next << 1 | once << 2), name);
         return true;
     }
     void include_tokens(Token t, i32 f, u8 flags, StringView name) {
@@ -1360,7 +1361,7 @@ struct RawLexer {
         toks.push_back(t);
     }
 
-    bool unknown_include(Token t) {
+    bool unknown_include(Token t, bool once) {
         while (p < end && (*p == ' ' || *p == '\t')) ++p;
         char close = *p == '<' ? '>' : '"';
         const char* s = p + 1;
@@ -1369,7 +1370,7 @@ struct RawLexer {
         if (builtin_header(StringView(s, usize(e - s)), lex_options.cxx, close == '>')) return false;
         p = e;
         drop_line();
-        include_tokens(t, ProgramFiles::Unseen, 0, StringView(s, usize(e - s)));
+        include_tokens(t, ProgramFiles::Unseen, u8((close == '>') | once << 2), StringView(s, usize(e - s)));
         return true;
     }
 
@@ -2347,7 +2348,7 @@ struct RawLexer {
                 in_if = (end - p >= 2 && p[0] == 'i' && p[1] == 'f') || (end - p >= 4 && std::memcmp(p, "elif", 4) == 0);
                 if (usize kw = include_keyword(); kw && include_name_follows(kw)) {
                     p += kw;
-                    if (program_file_include(t, kw == 12) || unknown_include(t)) continue;
+                    if (program_file_include(t, kw == 12, kw == 6) || unknown_include(t, kw == 6)) continue;
                     include();
                     header_identity_macros(t);
                     continue;
@@ -2457,6 +2458,7 @@ struct RawLexer {
             return kind;
         };
         switch (c) {
+            case '@': return lex_options.objc ? Tok::At : Tok::Eof;
             case '{': return Tok::LBrace;
             case '#': return Tok::Hash;
             case '.': return n == '.' && n2 == '.' ? take(2, Tok::Ellipsis) : Tok::Dot;

@@ -424,6 +424,8 @@ String gxx_display(const Type* t);
 void gxx_anon(String& s, const char* as = "{anonymous}");
 }
 
+enum ElfLinkage : u8 { ElfLocal, ElfWeak, ElfGlobal, ElfUndefined };
+
 struct Var {
     u32 name;
     i32 id = -1;
@@ -465,6 +467,7 @@ struct Var {
     u8 header_static = 0;
     bool header_code_use : 1 = false;
     bool own_name : 1 = false;
+    u8 elf_linkage : 2 = ElfLocal;
     bool spec_def = false;
     bool unused_cand = false;
     SrcLoc loc;
@@ -672,7 +675,7 @@ struct Func {
     u8 written_auto = 0;
     u8 default_cmp_fn = 0;
     u8 default_cmp_ok : 4 = 0, lib_nodiscard : 4 = 0;
-    bool address_used : 1 = false, fp_wide : 1 = false, intrinsic_member : 1 = false;
+    bool address_used : 1 = false, fp_wide : 1 = false, intrinsic_member : 1 = false, sysv_variadic_import : 1 = false;
     bool may_throw = false, exc_checks = false;
     bool runtime : 1 = false, user_def : 1 = false, c_runtime : 1 = false, hides_rt : 1 = false;
     bool referenced : 1 = false, extern_c : 1 = false, body_errors : 1 = false, own_entry : 1 = false;
@@ -764,7 +767,70 @@ inline MethodList::AllIter MethodList::All::begin() const {
 
 inline bool const_lref_obj(const Func* f) { return f->const_method && !f->vol_method; }
 
+// What the lowering needs from the frontend for --abi=itanium. The frontend
+// outlives it, so names are produced only for entities that are used.
+struct NativeProgram {
+    struct Export {
+        Func* fn;
+        String symbol;
+    };
+    struct Variable {
+        Var* var;
+        String symbol;
+        u8 link;
+    };
+    Vec<Export> exports;
+    Vec<Variable> variables;
+    Func* initializer = nullptr;
+    u32 dtor_name = 0;
+    std::function<String(Func*)> name;
+    std::function<bool(Type*)> by_address;
+};
+
+// Where the Mach-O writer places a global that other images read by name or
+// by section. Ordinary globals keep Private.
+enum class HostSection : u8 {
+    Private, MethodName, MethodType, ClassName, CString, UString, CFString, SelectorRefs, ClassRefs, SuperRefs,
+    ProtocolRefs, IvarOffsets, Const, Data, ClassList, NonlazyClassList, CategoryList, ProtocolList, ImageInfo, Initializers, NonlazyCategoryList,
+    OSLogString, Count
+};
+struct HostVar {
+    HostSection section = HostSection::Private;
+    bool imported = false, exported = false, keep = false, weak = false, hidden = false;
+    u32 symbol = 0;
+};
+
+// A small assembly bridge between register banks and memory. `reg` is the
+// integer register that holds the target address or the result buffer. From 8
+// on it counts eight-byte stack slots of the caller.
+struct NativeThunk {
+    enum Kind : u8 {
+        Jump,           // br x[reg]
+        JumpIndirect,   // x8 = x[buffer], br x[reg]
+        CallStore,      // blr x[reg], then store the result registers at x[buffer]
+        EnterIndirect,  // x[reg] = x8, b target
+        EnterStore,     // x[reg] = local buffer, bl target, load the result registers
+        EnterVariadic,  // x[reg] = sp, b target
+    } kind = Jump;
+    u8 reg = 0, n = 0;
+    u8 buffer = 0;  // The result buffer of an outgoing call, numbered like reg.
+    u8 fp = 0;  // 0 for integer results, else the byte size of one element
+    Func* target = nullptr;
+};
+
 struct Program {
+    UnorderedMap<const Var*, HostVar> host_vars;
+    // Key by linker name so direct calls and address slots agree.
+    UnorderedSet<u32> weak_imports;
+    UnorderedMap<const Func*, NativeThunk> native_thunks;
+    Unique<NativeProgram> native;
+    // Code addresses inside a larger record, such as a method list.
+    struct NativePointer {
+        Func* fn;
+        Var* in;
+        u32 at;
+    };
+    Vec<NativePointer> native_pointers;
     Vec<Func*> funcs;
     Vec<Var*> globals;
     Vec<Var*> global_aliases;
@@ -773,6 +839,7 @@ struct Program {
     i64 fn_ids = 0, first_fn_id = 0;
     Vec<Func*> fn_by_id;
     UnorderedMap<const Func*, Vec<const Func*>> fn_takers;
+    UnorderedSet<const Func*> va_typed; // read a va_arg that is not an integer or pointer word
     struct WeakInit {
         Var* obj;
         u32 off;
@@ -805,6 +872,14 @@ struct Program {
     Func* main = nullptr;
     Vec<Func*> roots;
     UnorderedMap<const Func*, Array<u32, 3>> host_names;
+    Vec<Pair<const Func*, String>> itanium_aliases;
+    UnorderedMap<const Func*, u32> itanium_slots;
+    struct ItaniumInit {
+        Var* table;
+        u32 offset;
+        Func* fn;
+    };
+    Vec<ItaniumInit> itanium_inits;
     Vec<Pair<Func*, Func*>> callbacks;
 
     Var* exc_active = nullptr;

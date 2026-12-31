@@ -25,12 +25,19 @@
 #include "front/parse_stmts.cpp"
 #include "front/sema_overload.cpp"
 #include "front/sema_classes.cpp"
+#include "front/sema_itanium.cpp"
+#include "front/itanium.cpp"
 #include "front/sema_deduce.cpp"
 #include "front/sema_templates.cpp"
 #include "front/sema_partial_order.cpp"
 #include "front/sema_lambdas.cpp"
 #include "front/sema_funcptr.cpp"
 #include "front/sema_exceptions.cpp"
+#include "front/objc.cpp"
+#include "front/objc_arc.cpp"
+#include "front/objc_class.cpp"
+#include "front/objc_meta.cpp"
+#include "front/objc_block.cpp"
 #include "front/sema_contracts.cpp"
 #include "front/sema_consteval.cpp"
 #include "front/sema_coroutines.cpp"
@@ -51,9 +58,10 @@
 #include "front/lifetime.cpp"
 #include "ir/print.cpp"
 #include "ir/cfg.cpp"
-#if !defined(FTL_OS_LINUX) || defined(HYPERCC_ANDROID)
+#if !defined(FTL_OS_LINUX) || defined(HYPERCC_ELF_OBJECT)
 #include "ir/host_names.cpp"
 #endif
+#include "ir/itanium_abi.cpp"
 #include "ir/lower.cpp"
 #include "ir/alias.cpp"
 #include "ir/mem2reg.cpp"
@@ -121,7 +129,7 @@
 #if defined(FTL_OS_LINUX) || defined(FTL_OS_WINDOWS)
 #include "os/dwarf.cpp"
 #include "os/linux/elf.cpp"
-#if defined(HYPERCC_ANDROID)
+#if defined(HYPERCC_ELF_OBJECT)
 #include "os/linux/android.cpp"
 #endif
 #elif defined(FTL_OS_WASI)

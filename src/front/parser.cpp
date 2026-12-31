@@ -74,10 +74,11 @@ Program Parser::run() {
         auto it = prog_.host_names.find(f);
         return it != prog_.host_names.end() && (it->second[0] || it->second[1]);
     };
-    for (usize i = 0; i < prog_.funcs.size(); ++i)
+    // The platform defines these for an Objective-C object.
+    for (usize i = 0; i < prog_.funcs.size() && !lex_options.objc; ++i)
         if (Func* f = prog_.funcs[i]; !f->body && !f->runtime && !f->link && !f->cls
             && (f->referenced || f->address_used)
-            && !imported(f)
+            && !imported(f) && !(parse_setup.sdk_library && !inlined_c_function(interner().name(plain_name(f->name))))
             && (f->extern_c || (unit_langs_ ? f->c_linkage == 1 : !cxx())))
             if (Func* r = runtime_func(interner().name(plain_name(f->name))); r && r != f && r->c_runtime
                 && none_of(prog_.funcs, [&](const Func* d) {
@@ -100,16 +101,20 @@ Program Parser::run() {
             }
     // Closed modules use the host heap. Keep calloc and aligned_alloc on
     // the host too, away from the fallback allocator's metadata and errno.
-    if ((user_malloc_ || parse_setup.macho_closed || parse_setup.android_cxx) && runtime_func("__ftl_um_all"))
+    const bool host_heap = parse_setup.macho_closed || (lex_options.objc && cxx());
+    if ((user_malloc_ || host_heap || parse_setup.android_cxx || parse_setup.android_c_runtime
+         || parse_setup.itanium)
+        && runtime_func("__ftl_um_all"))
         for (auto [from, to] : {Pair<const char*, const char*>{"alloc", "alloc"}, {"node_take", "alloc"},
                  {"node_alloc", "alloc"}, {"node_free", "node_free"}, {"", "calloc"},
                  // Host free cannot consume the standalone emergency exception pool.
-                 {"alloc_exc", parse_setup.android_cxx || parse_setup.macho_exceptions ? "alloc" : "alloc_exc"},
+                 {"alloc_exc", parse_setup.android_cxx || parse_setup.macho_exceptions ||
+                     (parse_setup.itanium && target_ndk_sysv) ? "alloc" : "alloc_exc"},
                  {"alloc_aligned", "alloc_aligned"}, {"aligned", "aligned"}, {"vec_set_capacity", "vec_set_capacity"},
                  {"vec_set_capacity_slow", "vec_set_capacity"}, {"str_usable_for", "str_usable_for"}})
             if (String um = String("__ftl_um_all").substr(0, 9);
                 Func* r = runtime_func(*from ? um.substr(0, 6) + from : String(to)))
-                if (!r->link && !r->user_def && (!parse_setup.macho_closed || (*from && StringView(from) != "aligned")))
+                if (!r->link && !r->user_def && (!host_heap || (*from && StringView(from) != "aligned")))
                     r->link = rt(um + to);
     if (!asm_files_.empty()) define_asm_functions();
     if (!vtmpl_pending_.empty()) define_pending_var_templates();
@@ -117,7 +122,7 @@ Program Parser::run() {
         if (auto it = find(prog_.globals, g); it != prog_.globals.end())
             prog_.globals.erase(it), prog_.globals.push_back(g);
     if (diag_errors()) diag_finish();
-    if (!target_android) prog_.roots.push_back(rt(HookId::rt_exit));
+    if (!native_elf_object() && !parse_setup.apple_itanium) prog_.roots.push_back(rt(HookId::rt_exit));
     if (!target_start_hook.empty() && runtime_func(target_start_hook))
         prog_.roots.push_back(rt(target_start_hook));
     if (profiling)
@@ -135,6 +140,7 @@ Program Parser::run() {
                     lazy_queue_.push_back(m);
             drain_lazy();
         }
+    if (parse_setup.apple_itanium) use_native_definitions();
     define_decl_only_instances();
     program_end_ = true;
     f64 fv;
@@ -178,8 +184,19 @@ Program Parser::run() {
     if (Func* m = prog_.main; m && (unit_langs_ ? m->c_linkage != 1 : cxx()) && !m->cls && !m->ns
         && m->ty->base->kind != TypeKind::Int)
         fatal(m->loc, "'main' must return 'int'");
+    // A definition in a header can precede an extern template declaration
+    // (e.g. libc++ facet IDs). Import that specialization, including when
+    // the class was already instantiated before the declaration.
+    if (!native_extern_templates_.empty())
+        for (Var* g : prog_.globals) {
+            if (!g || g->spec_def || native_inline_vars_.contains(g)) continue;
+            auto it = native_statics_.find(g);
+            if (it != native_statics_.end() && native_extern_templates_.contains(it->second.first->sd))
+                g->undefined = true;
+        }
     for (const LazyStatic& ls : lazy_statics_)
-        if (!ls.var->referenced) ls.fn->body->list()[ls.index] = mk_stmt(StmtKind::Empty, ls.var->loc);
+        if (!ls.var->referenced || (parse_setup.apple_itanium && ls.var->undefined))
+            ls.fn->body->list()[ls.index] = mk_stmt(StmtKind::Empty, ls.var->loc);
     for (auto [g, c] : constinit_later_)
         if (g->referenced) constinit_dynamic(g, c, g->loc);
     wrap_main_for_statics();
@@ -281,10 +298,24 @@ Program Parser::run() {
     for (Func* f : prog_.funcs)
         if (!f->runtime && f->body && interner().name(f->name) == "main") prog_.main = f;
     if (!prog_.main && !tu_main_lines_ && !parse_setup.main_optional) fatal("no definition of 'main'");
-    if (target_android && global_init_ && !global_init_->body->list().empty())
-        fatal("Android shared libraries do not support dynamic global initialization");
+    if (parse_setup.itanium) {
+        itanium_vtables();
+        if (prog_.exc_active) fatal("--abi=itanium does not support exceptions");
+        itanium_symbols();
+        // Container accessors retain their hardening failure path at -O0.
+        // Leave process termination to the host, without standalone TLS.
+        for (const char* n : {"__ftl_hard_index_die", "__ftl_terminate_report"})
+            if (Func* die = runtime_func(n)) {
+                die->body = nullptr;
+                prog_.host_names[die][1] = interner().intern("abort") + 1;
+            }
+    }
+    if (native_elf_object() && global_init_ && !global_init_->body->list().empty())
+        fatal("{} do not support dynamic global initialization",
+              parse_setup.itanium ? "Itanium objects" : "Android shared libraries");
+    if (parse_setup.apple_itanium) finish_native();
     // Resolve named C exports before the parser discards inline and K&R metadata.
-    if (parse_setup.macho_exports) {
+    if (parse_setup.macho_exports && !parse_setup.apple_itanium) {
         for (const String& name : *parse_setup.macho_exports) {
             auto it = find_if(prog_.funcs, [&](const Func* f) {
                 return !(f->attrs & FnAttr::Internal) && interner().name(f->name) == name
@@ -313,9 +344,95 @@ Program Parser::run() {
             if (!contains(prog_.roots, f)) prog_.roots.push_back(f);
         }
     }
-    if (parse_setup.android_cxx) {
-        // Use the user-allocator variants above, with Bionic owning storage.
-        // No process startup, deferred frees, private heap or exit handlers.
+    if (lex_options.objc) objc_finish();
+    if (parse_setup.macho_closed && !cxx()) {
+        // Only a compiler-owned trampoline may cross into pthreads. The
+        // start routine remains an ID, checked by the ordinary dispatcher.
+        if (Func* f = runtime_func("pthread_create"); f && f->body && !f->user_def && !f->link
+            && (f->referenced || f->address_used)) {
+            if (f->params.size() != 4 || f->ty->params.size() != 4 || !f->ty->params[2]->is_ptr()
+                || f->ty->params[2]->base->kind != TypeKind::Func)
+                fatal(f->loc, "unexpected bundled pthread_create prototype");
+            SrcLoc loc = f->loc;
+            Type* p = ptr(void_type);
+            Func* entry = internal_func(interner().intern("__ftl_macho.thread"), p, {long_type, p});
+            entry->attrs = FnAttr::NoInline;
+            Func* get = internal_func(interner().intern("__ftl_callback_address.thread"), long_type, {});
+            get->runtime = true;
+            prog_.callbacks.push_back({get, entry});
+            {
+                Override scope(fn_, entry);
+                Func* d = dispatcher_for(f->ty->params[2]->base, false);
+                Expr* run = call_dispatcher(d, var_ref(entry->params[0], loc), {var_ref(entry->params[1], loc)}, loc);
+                entry->body = block_of({return_of(run, loc)}, loc);
+            }
+            Func* create = internal_func(interner().intern("__ftl_macho.create"), int_type,
+                                         {p, p, long_type, p, long_type});
+            create->runtime = create->c_runtime = true;
+            {
+                Override scope(fn_, f);
+                auto arg = [&](int i) { return var_ref(f->params[i], loc); };
+                Expr* start = call(create, {cast(arg(0), p), cast(arg(1), p), cast(arg(2), long_type), arg(3),
+                                            call(get, {}, loc)}, loc);
+                f->body = block_of({return_of(start, loc)}, loc);
+            }
+            drain_lazy();
+        }
+    }
+    if (parse_setup.android_c_runtime) {
+        // Keep the bundled function as the sole addressable entry, even
+        // through an erased callback. Its pthread_attr_t is not Bionic's.
+        for (auto& [fn, names] : prog_.host_names) {
+            if (fn->body || !(names[0] || names[1])) continue;
+            StringView name = interner().name(names[1] ? names[1] - 1 : fn->name);
+            if (name == "pthread_create")
+                fatal(fn->loc, "use the Android C runtime pthread_create wrapper");
+            if (std::ranges::contains(android_c_imports, name)) {
+                Func* r = runtime_func(name);
+                if (!r || fn->ty->noproto || !same_type(fn->ty, r->ty))
+                    fatal(fn->loc, "incompatible Android C runtime prototype for '{}'", name);
+            }
+        }
+        if (Func* f = runtime_func("pthread_create"); f && (f->referenced || f->address_used)) {
+            Type* p = ptr(void_type);
+            Type* start = ptr(func(p, {p}, false));
+            auto& args = f->ty->params;
+            if (f->user_def || f->link || !f->body || f->params.size() != 4 || args.size() != 4
+                || !args[1]->is_ptr() || !args[1]->base->is_struct() || f->ty->noproto
+                || !same_type(f->ty, func(int_type, {ptr(ulong_type), args[1], start, p}, false)))
+                fatal(f->loc, "unexpected bundled pthread_create prototype");
+            Func* create = internal_func(interner().intern("__ftl_android.create"), int_type, args);
+            create->runtime = create->c_runtime = true;
+            prog_.host_names[create][1] = f->name + 1;
+            SrcLoc loc = f->loc;
+            Override scope(fn_, f);
+            auto arg = [&](int i) { return var_ref(f->params[i], loc); };
+            Stmt* reject = mk_stmt(StmtKind::If, loc);
+            reject->expr = condition(arg(1));
+            reject->body = return_of(int_lit(22, int_type, loc), loc); // EINVAL
+            Expr* launch = call(create, {arg(0), int_lit(0, args[1], loc), arg(2), arg(3)}, loc);
+            f->body = block_of({reject, return_of(launch, loc)}, loc);
+        }
+        for (StringView n : android_c_imports)
+            if (Func* f = runtime_func(n)) {
+                if (f->user_def || f->link) fatal("cannot replace Android runtime function '{}'", n);
+                f->body = nullptr;
+                prog_.host_names[f][1] = interner().intern(n) + 1;
+            }
+    }
+    build_va_foreign();
+    if (parse_setup.itanium)
+        // Process-wide state belongs to the host. Private copies would see an
+        // empty environment and lose exit handlers and seeds.
+        for (const char* n : {"getenv", "setenv", "unsetenv", "exit", "_Exit", "quick_exit", "atexit",
+                              "at_quick_exit", "rand", "srand"})
+            if (Func* f = runtime_func(n); f && !f->user_def && !f->link) {
+                f->body = nullptr;
+                prog_.host_names[f][1] = interner().intern(n) + 1;
+            }
+    if (parse_setup.android_cxx || parse_setup.android_c_runtime || parse_setup.itanium) {
+        // Use the user-allocator variants above, with the host owning storage.
+        // No process startup, deferred frees, private heap or private exit handlers.
         for (const char* n : {"malloc", "free", "realloc", "malloc_usable_size", "abort"})
             if (Func* f = runtime_func(n)) {
                 if (f->user_def || f->link) fatal("cannot replace Android runtime function '{}'", n);
@@ -336,7 +453,10 @@ Program Parser::run() {
         }
     }
     if constexpr (target_has_host_names)
-        if (!prog_.main && global_init_ && !global_init_->body->list().empty()) prog_.roots.push_back(global_init_);
+        if (!prog_.main && global_init_ && !global_init_->body->list().empty()) {
+            if (prog_.native) prog_.native->initializer = global_init_;
+            else prog_.roots.push_back(global_init_);
+        }
     std::erase(prog_.globals, nullptr);
     prog_.vec_layout = hook(HookId::vec_layout);
     prog_.str_layout = hook(HookId::str_layout);
@@ -475,6 +595,30 @@ static usize alias_value_start(const Vec<Token>& t, usize from, usize w) {
 }
 
 static bool is_noreturn_attr(StringView n) { return n == "noreturn" || n == "__noreturn__" || n == "_Noreturn"; }
+// In Objective-C `[[a b] c]` sends two messages. An attribute list holds only
+// names, scoped names and arguments, separated by commas.
+static bool message_brackets(const Vec<Token>& t, usize i) {
+    auto named = [&](usize k) { return t[k].kind == Tok::Ident || keyword_text(t[k].kind); };
+    usize k = i + 2;
+    if (t[k].kind == Tok::KwUsing) return false;
+    for (;; ++k) {
+        while (t[k].kind == Tok::Comma) ++k;
+        if (t[k].kind == Tok::RBrack) return t[k + 1].kind != Tok::RBrack;
+        if (!named(k)) return true;
+        if (t[++k].kind == Tok::ColonColon && !named(++k)) return true;
+        else if (t[k - 1].kind == Tok::ColonColon) ++k;
+        if (t[k].kind == Tok::LParen) {
+            for (int d = 0; t[k].kind != Tok::Eof;) {
+                d += t[k].kind == Tok::LParen ? 1 : t[k].kind == Tok::RParen ? -1 : 0, ++k;
+                if (!d) break;
+            }
+        }
+        if (t[k].kind == Tok::Ellipsis) ++k;
+        if (t[k].kind == Tok::RBrack) return t[k + 1].kind != Tok::RBrack;
+        if (t[k].kind != Tok::Comma) return true;
+    }
+}
+
 template <class IsRestrict>
 [[gnu::noinline]] static void mark_restrict_name(Vec<Token>& t, usize from, usize w, usize i, IsRestrict is_restrict,
                                                  u32 sym_attr, u32 sym_attr2, bool& forms) {
@@ -714,6 +858,20 @@ static void drop_foreign_attributes(Vec<Token>& t, usize from, usize to, bool cx
         if (ours && a.size() != full.size() && t[n].kind == Tok::Ident) t[n].sym = interner().intern(a);
         drop(k, ours ? n : e);
     }
+}
+
+// The deployment target is fixed for the translation unit. Other platforms
+// and deprecations do not make a symbol optional.
+static bool apple_optional_api(const LexResult& lx, usize i) {
+    const auto& t = lx.tokens;
+    if (i + 2 >= t.size() || t[i + 1].kind != Tok::LParen || t[i + 2].kind != Tok::Ident) return false;
+    StringView os = interner().name(t[i + 2].sym);
+    if (lex_options.apple_os == 1 ? os != "macos" && os != "macosx" : os != "ios") return false;
+    for (usize k = i + 3; k + 3 < t.size() && t[k].kind != Tok::RParen && t[k].kind != Tok::Eof; ++k)
+        if (t[k].kind == Tok::Comma && t[k + 1].kind == Tok::Ident && interner().name(t[k + 1].sym) == "introduced"
+            && t[k + 2].kind == Tok::Assign && t[k + 3].kind != Tok::Ident) // The SDK also uses introduced=NA.
+            return apple_version(lx, t[k + 3]) > lex_options.apple_min;
+    return false;
 }
 
 static void strip_attributes(LexResult& lx, usize from, bool cxx) {
@@ -1099,7 +1257,10 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
             }
             if (i + 3 < t.size() && (t[i + 2].kind != Tok::LParen || t[i + 3].kind == Tok::LParen))
                 error(t[i + 2].loc(), "expected '__attribute__((name, ...))': two parentheses around the attribute list");
-            bool packed = false, aligned = false;
+            bool packed = false, aligned = false, retained = false, unretained = false, boxable = false;
+            bool weak_import = false;
+            bool consumes_self = false, consumed = false, inner_ptr = false;
+            u8 method_family = 0;
             u16 fattrs = 0;
             u64 target_isa = 0;
             u64 nonnull = 0;
@@ -1161,6 +1322,24 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                     fattrs |= FnAttr::Const;
                 } else if (d == 2 && t[i].kind == Tok::Ident) {
                     StringView a = attr_plain_name(interner().name(t[i].sym));
+                    if (lex_options.objc) {
+                        weak_import |= a == "weak_import" || (a == "availability" && apple_optional_api(lx, i));
+                        boxable |= a == "objc_boxable";
+                        retained |= a == "ns_returns_retained";
+                        unretained |= a == "ns_returns_not_retained";
+                        consumes_self |= a == "ns_consumes_self";
+                        consumed |= a == "ns_consumed";
+                        inner_ptr |= a == "objc_returns_inner_pointer";
+                        if (a == "objc_method_family" && i + 3 < t.size() && t[i + 1].kind == Tok::LParen
+                            && t[i + 3].kind == Tok::RParen) {
+                            StringView fam = t[i + 2].kind == Tok::Ident ? interner().name(t[i + 2].sym)
+                                : keyword_text(t[i + 2].kind) ? StringView(keyword_text(t[i + 2].kind)) : StringView();
+                            if (fam == "none") method_family = 1;
+                            else if (fam == "init") method_family = 2;
+                            else if (fam == "alloc" || fam == "new" || fam == "copy" || fam == "mutableCopy") method_family = 3;
+                            i += 3;
+                        }
+                    }
                     if (a == "hardbool") fatal_unsupported(t[i].loc(), Unsupported::hardbool);
                     if (a == "ms_abi") fatal_unsupported(t[i].loc(), Unsupported::ms_abi);
                     if (a == "scalar_storage_order") fatal_unsupported(t[i].loc(), Unsupported::scalar_storage_order);
@@ -1194,10 +1373,13 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 ++i;
             } while (i < t.size() && t[i].kind != Tok::Eof && (d > 0 || t[i - 1].kind != Tok::RParen));
             bool class_head = is_class_head();
+            if (boxable && i < t.size() && t[i].kind == Tok::Ident) lx.objc_boxable.insert(t[i].sym);
             LexResult::AttrRec rec{.fn = fattrs,
                                    .init_prio = init_prio, .alias = alias_of, .section = section, .format = format,
                                    .init_fn = {init_fn[0], init_fn[1]}, .nonnull = nonnull};
-            rec.isa = target_isa;
+            rec.weak_import = weak_import;
+            rec.isa = target_isa, rec.retained = retained, rec.unretained = unretained;
+            rec.consumes_self = consumes_self, rec.consumed = consumed, rec.inner_ptr = inner_ptr, rec.method_family = method_family;
             auto after_width = [&]() -> usize {
                 if (w == from || t[w - 1].kind == Tok::Colon) return 0;
                 for (usize k = w, d = 0; k > from; --k) {
@@ -1278,8 +1460,9 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 place_vector_size(t, from, w, i, at, vsize, cxx ? sym_gvec_mark : sym_vsize_mark);
             }
             if (!class_head
-                && (rec.fn || rec.isa || rec.align || rec.init_prio || rec.alias || rec.section || rec.format || rec.nonnull
-                    || init_fn[0] || init_fn[1] || host[0] || host[1] || host[2])) {
+                && (rec.fn || rec.isa || rec.align || rec.init_prio || rec.alias || rec.section || rec.format || rec.nonnull || retained || unretained
+                    || consumes_self || consumed || inner_ptr || method_family
+                    || weak_import || init_fn[0] || init_fn[1] || host[0] || host[1] || host[2])) {
                 rec.at = u32(w);
                 lx.attrs.push_back(rec);
                 lx.sections |= rec.section != 0;
@@ -1353,7 +1536,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
             ++i;
             continue;
         }
-        if (t[i].kind == Tok::LBrack && i + 1 < t.size() && t[i + 1].kind == Tok::LBrack) {
+        if (t[i].kind == Tok::LBrack && i + 1 < t.size() && t[i + 1].kind == Tok::LBrack && !(lex_options.objc && message_brackets(t, i))) {
             usize j = i + 2;
             int d = 0;
             while (j + 1 < t.size() && !(d == 0 && t[j].kind == Tok::RBrack && t[j + 1].kind == Tok::RBrack)) {
@@ -2123,7 +2306,7 @@ Program parse(LexResult& lx, usize user_start, bool cxx) {
     strip_attributes(lx, user_start, cxx);
     if (lx.plugin_attr_lists) lx.marks.words = LexResult::WordsAll;
     if (lx.plugin_attr_lists) plugin_attributes(lx, user_start);
-    Program prog = skip_teardown ? (new Parser(lx, user_start, cxx))->run() : Parser(lx, user_start, cxx).run();
+    Program prog = skip_teardown || parse_setup.apple_itanium ? (new Parser(lx, user_start, cxx))->run() : Parser(lx, user_start, cxx).run();
     diag_ctx = {};
     Types::struct_display = nullptr;
     Types::enum_display = nullptr;

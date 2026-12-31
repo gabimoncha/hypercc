@@ -895,14 +895,14 @@ bool Parser::member_var_template_def(TemplateDef* td) {
     usize j = pos_;
     for (int ang = 0;; ++j) {
         Tok tk = toks_[j].kind;
-        if (tk == Tok::Eof || tk == Tok::Semi || (tk == Tok::LParen && ang == 0)) return false;
+        if (tk == Tok::Eof || (tk == Tok::Semi && ang != 0) || (tk == Tok::LParen && ang == 0)) return false;
         if (tk == Tok::LParen) {
             j = closer(j);
             if (toks_[j].kind == Tok::Eof) return false;
             continue;
         }
         ang += angle_nesting(tk);
-        if (ang == 0 && (tk == Tok::Assign || tk == Tok::LBrace)) break;
+        if (ang == 0 && (tk == Tok::Assign || tk == Tok::LBrace || tk == Tok::Semi)) break;
     }
     if (j < pos_ + 3 || toks_[j - 1].kind != Tok::Ident || toks_[j - 2].kind != Tok::ColonColon
         || toks_[j - 3].kind != Tok::Ident)
@@ -925,10 +925,118 @@ bool Parser::member_var_template_def(TemplateDef* td) {
     if (!cls || !cls->is_struct()) return false;
     TemplateDef* old = nullptr;
     for (auto& [sym, m] : cls->sd->nested_templates)
-        if (sym == toks_[j - 1].sym && m->is_var && !m->var_init) old = m;
-    if (!old || old->params.size() != td->params.size()) return false;
+        if (sym == toks_[j - 1].sym && m->is_var) old = m;
+    if (!old) return false;
+    td->pos = pos_;
+    SrcLoc loc = toks_[j - 1].loc();
+    bool no_init = toks_[j].kind == Tok::Semi;
+    if (old->def && tu_main_lines_ && old->def->pos < tu_start_
+        && tu_first_difference(old->def->pos, td->pos, true) == SIZE_MAX) {
+        pos_ = j;
+        skip_var_init();
+        next();
+        return true;
+    }
+    if (old->def) {
+        diag_note_at(toks_[old->def->pos].loc(), "previous definition of '{}'", interner().name(toks_[j - 1].sym));
+        fatal(loc, "redefinition of '{}'", interner().name(toks_[j - 1].sym));
+    }
+    if (check_member_var_template(old, td, cls, no_init, loc)) old->def = td;
+    if (old->var_init) {
+        pos_ = j + 1;
+        return true;
+    }
+    inherit_template_defaults(td->params, old->params);
     old->params = td->params;
-    return var_template_body(old, j);
+    old->head_req_pos = td->head_req_pos;
+    var_template_body(old, j);
+    if (no_init) old->var_init = j;
+    return true;
+}
+
+bool Parser::surely_differ(Type* a, Type* b) {
+    a = Types::unqual(a), b = Types::unqual(b);
+    if (a == b || a->kind == TypeKind::Dep || b->kind == TypeKind::Dep || a->mem_of || b->mem_of) return false;
+    if (a->kind != b->kind) return true;
+    auto referent_cv = [](const Type* p) { return (p->pcv | p->base->cv) & (Type::cv_const | Type::cv_volatile); };
+    switch (a->kind) {
+        case TypeKind::TParam: return a->count != b->count;
+        case TypeKind::Ref:
+            if (a->rref != b->rref) return true;
+            [[fallthrough]];
+        case TypeKind::Ptr:
+            if (a->base->kind == TypeKind::Dep || b->base->kind == TypeKind::Dep) return false;
+            return referent_cv(a) != referent_cv(b) || surely_differ(a->base, b->base);
+        case TypeKind::Array:
+            return (a->count >= 0 && b->count >= 0 && a->count != b->count) || surely_differ(a->base, b->base);
+        case TypeKind::Func:
+            if (surely_differ(a->base, b->base)) return true;
+            for (usize i = 0; i < a->params.size() && i < b->params.size(); ++i)
+                if (a->params[i]->pack || b->params[i]->pack) return false;
+                else if (surely_differ(a->params[i], b->params[i])) return true;
+            return a->params.size() != b->params.size();
+        default: return !is_dependent(a) && !is_dependent(b) && !same_type(a, b);
+    }
+}
+
+void Parser::check_default_init(Type* t, bool is_const, SrcLoc loc) {
+    Type* e = Types::unqual(t->elem());
+    if (is_const && e->is_scalar())
+        fatal(loc, "default initialization of an object of const type '{}'", Types::display(Types::qual(t, Type::cv_const)));
+    if (e->is_class() && e->sd && e->sd->complete && default_ctor_deleted(e))
+        fatal(loc, "call to deleted default constructor of '{}'{}", Types::display(e), deleted_special_reason(e, SmCtor));
+}
+
+// Compares the out-of-class declaration of a static member variable template with its declaration in the class.
+// Returns whether it defines the member: a repeated declaration of a constexpr member does not.
+bool Parser::check_member_var_template(TemplateDef* old, TemplateDef* td, Type* cls, bool no_init, SrcLoc loc) {
+    String name(interner().name(old->name));
+    bool match = old->params.size() == td->params.size()
+        && same_requires_tokens(old->head_req_pos, td->head_req_pos, old, td);
+    for (usize i = 0; match && i < td->params.size(); ++i) {
+        const TParamDef &p = old->params[i], &q = td->params[i];
+        match = p.is_type == q.is_type && p.is_template == q.is_template && p.is_pack == q.is_pack
+            && !p.constraint_pos == !q.constraint_pos;
+    }
+    if (!match) {
+        diag_note_at(toks_[old->pos].loc(), "previous declaration of '{}'", name);
+        fatal(loc, "template parameters of '{}' do not match its declaration in '{}'", name, Types::display(cls));
+    }
+    if (in_runtime()) return true;
+    usize start = old->pos;
+    while (toks_[start - 1].kind == Tok::KwConstexpr || toks_[start - 1].kind == Tok::KwInline
+           || toks_[start - 1].kind == Tok::KwStatic
+           || (toks_[start - 1].kind == Tok::Ident && toks_[start - 1].sym == S_constinit))
+        --start;
+    DeclSpec was, now;
+    Type* a = value_type_pattern(old, start, &was);
+    Type* b = value_type_pattern(td, td->pos, &now);
+    if (b && (now.static_kw || now.is_extern))
+        fatal(loc, "'{}' cannot be used on the definition of '{}' outside its class", now.static_kw ? "static" : "extern", name);
+    auto is_const = [](Type* t, const DeclSpec& ds) {
+        return t->kind != TypeKind::Ref && (((ds.object_cv | t->cv | t->elem()->cv) & Type::cv_const) || (ds.is_constexpr && !ds.is_constinit));
+    };
+    bool known = a && b && !was.is_auto && !now.is_auto;
+    bool dependent = known && (a->elem()->kind == TypeKind::Dep || b->elem()->kind == TypeKind::Dep);
+    if (known && (surely_differ(a, b) || (!dependent && is_const(a, was) != is_const(b, now)))) {
+        auto shown = [&](Type* t, const DeclSpec& ds) {
+            return Types::display(is_const(t, ds) ? Types::qual(t, Type::cv_const) : t);
+        };
+        diag_note_at(toks_[old->pos].loc(), "previous declaration of '{}'", name);
+        fatal(loc, "redefinition of '{}' with a different type: '{}' vs '{}'", name, shown(b, now), shown(a, was));
+    }
+    if (a && b && was.is_tls != now.is_tls)
+        fatal(loc, "'{}' must be thread_local in both its declaration and its definition", name);
+    if (old->var_init && (!no_init || (a && !is_const(a, was)) || (was.is_inline && !was.is_constexpr))) {
+        diag_note_at(toks_[old->pos].loc(), "previous definition of '{}'", name);
+        fatal(loc, "redefinition of '{}'", name);
+    }
+    if (no_init && b && now.is_auto) fatal(loc, "'{}' has a deduced type and needs an initializer", name);
+    if (old->var_init) return !was.is_constexpr;
+    if (!no_init || !b) return true;
+    if (b->kind == TypeKind::Ref) fatal(loc, "reference must be initialized");
+    check_default_init(b, is_const(b, now), loc);
+    return true;
 }
 
 void Parser::define_forward_template(TemplateDef* old, ThinVec<TParamDef> params, usize pos) {
@@ -2540,6 +2648,9 @@ void Parser::template_decl(TemplateDef* pre) {
     if (var_template_spec(td)) return;
     if (member_var_template_def(td)) return;
     if (usize start = pos_; var_template_decl(td)) {
+        if (parse_setup.itanium || parse_setup.apple_itanium)
+            td->is_static = std::any_of(toks_.begin() + start, toks_.begin() + td->var_init,
+                                       [](const Token& t) { return t.kind == Tok::KwStatic; });
         if (lx_.sections && !in_runtime() && attrs_in(td->pos, SIZE_MAX).section)
             fatal(loc, "a section attribute on a variable template is not supported by hypercc yet");
         if (TemplateDef* old = extern_var_template(td)) {
@@ -3425,6 +3536,11 @@ bool Parser::expand_pattern_arg(Vec<TArg>& v, bool value, const TParamDef* tp, b
             if (!is(Tok::Ellipsis)) fatal(peek().loc(), "expected '...' after a pack expansion pattern");
             if (e->ty->is_class()) {
                 v.push_back({nullptr, 0, nttp_object(Types::unqual(e->ty), e, e->loc)});
+                continue;
+            }
+            if (i64 x; reads_dependent(e) || (in_pattern_ && !softly([&] { return constant_int(e, &x); }))) {
+                v.push_back({nullptr, dependent_value});
+                v.back().vph = 2;
                 continue;
             }
             if (!in_pattern_ && !reads_dependent(e)) {
@@ -5228,6 +5344,8 @@ bool Parser::lib_instance_waits(const TemplateDef* td, const Vec<TArg>& args) co
 }
 
 Type* Parser::instantiate_class(TemplateDef* td, Vec<TArg> args) {
+    if (objc_ready_) [[unlikely]]
+        objc_check_template(td, args);
     if (tree_mode_ && (td->ttp_index >= 0 || any_of(args, [](const TArg& a) {
                            return is_dependent(a.ty) || (!a.ty && !a.tt() && a.vph) || (a.tt() && a.tt()->ttp_index >= 0);
                        }))) [[unlikely]]
@@ -5934,12 +6052,17 @@ const TemplateDef* Parser::instance_template(Type* t) const {
 }
 
 Type* Parser::vector_instance(const TemplateDef* td, const Vec<TArg>& args) {
+    // The library template has the begin, end and capacity pointers of the
+    // platform containers. The builtin type stores a size and a capacity.
+    if (parse_setup.itanium) return nullptr;
     if (args.size() >= 2 && args[1].ty) {
         Type* a = args[1].ty;
         if (a->kind == TypeKind::TParam) return nullptr;
         if (!td->class_fwd && program_allocator(a)) return nullptr;
     }
     if (args[0].ty->kind == TypeKind::TParam && args[0].ty->pack) return nullptr;
+    // The bundled header has a specialization with libc++'s packed bits.
+    if (target_libcxx_layout && args[0].ty->kind == TypeKind::Bool) return nullptr;
     if (args[0].ty->kind == TypeKind::Ref) [[unlikely]]
         fatal(toks_[pos_ ? pos_ - 1 : 0].loc(), "forming pointer to reference type '{}' (std::vector<{}>)",
               Types::display(args[0].ty), Types::display(args[0].ty));

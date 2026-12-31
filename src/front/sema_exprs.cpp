@@ -106,6 +106,13 @@ Expr* Parser::var_node(Var* v, Type* ty, SrcLoc loc) {
 }
 
 Expr* Parser::var_ref(Var* v, SrcLoc loc) {
+    // Reject reads as well as addresses before constant folding can turn
+    // the standalone runtime's private state into a plausible stale value.
+    if (parse_setup.android_c_runtime && v->global && !v->own_name && !in_runtime() && !unevaluated()) {
+        StringView n = interner().name(v->name);
+        if (n == "timezone" || n == "daylight" || n == "tzname" || n == "environ")
+            fatal(loc, "unsupported Android C runtime global '{}'", n);
+    }
     if (v->header_static) [[unlikely]]
         v = header_static_use(v, loc);
     v->referenced |= !unevaluated() && !in_requires_;
@@ -256,6 +263,33 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
     if (f->runtime && cxx() && !args.empty() && e->ty->is_ptr() && !(e->ty->pcv & Type::cv_const) && !in_runtime()
         && c_const_result(f) && (decayed_type(args[0])->pcv & Type::cv_const))
         e->ty = ptr(Types::qual(e->ty->base, e->ty->pcv | Type::cv_const));
+    if constexpr (target_has_neon) {
+        if (f->runtime && !f->ns && !in_runtime() && !in_pattern_ && args.size() == ps.size()) {
+            static const u32 sym_mul_f32 = interner().intern("vmulq_laneq_f32"),
+                             sym_mul_f64 = interner().intern("vmulq_laneq_f64"),
+                             sym_fma_f32 = interner().intern("vfmaq_laneq_f32"),
+                             sym_fma_f64 = interner().intern("vfmaq_laneq_f64");
+            int lanes = 0;
+            usize lane_arg = 0;
+            if (f->name == sym_mul_f32) lanes = 4, lane_arg = f->hidden + 2;
+            else if (f->name == sym_mul_f64) lanes = 2, lane_arg = f->hidden + 2;
+            else if (f->name == sym_fma_f32) lanes = 4, lane_arg = f->hidden + 3;
+            else if (f->name == sym_fma_f64) lanes = 2, lane_arg = f->hidden + 3;
+            if (lanes && lane_arg < args.size()) {
+                Expr* lane_expr = args[lane_arg];
+                if (cxx() && lane_expr->ty->is_struct() && !is_i128(lane_expr->ty))
+                    if (Expr* c = user_conversion(lane_expr, long_type)) lane_expr = c;
+                Type* lt = Types::unqual(lane_expr->ty);
+                if ((!lt->is_integer() && !lt->is_enum) || (cxx() && lt->is_enum && scoped_enum(lt)))
+                    fatal(lane_expr->loc, "argument to '{}' must be an integer constant expression",
+                          interner().name(f->name));
+                i64 lane = const_int(lane_expr);
+                if (lane < 0 || lane >= lanes)
+                    fatal(lane_expr->loc, "lane index {} out of range [0, {}] for '{}'", lane, lanes - 1,
+                          interner().name(f->name));
+            }
+        }
+    }
     for (usize i = 0; i < args.size(); ++i) {
         if (!written || i >= ps.size())
             ;
@@ -277,7 +311,27 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
                 }
         args[i] = i < ps.size() ? convert_arg(args[i], ps[i]) : promote_vararg(args[i]);
     }
-    if (packs_varargs(f) && !unevaluated()) args = pack_varargs(std::move(args), ps.size(), loc);
+    if (packs_varargs(f) && !unevaluated()) {
+        if (target_ndk_sysv && parse_setup.itanium && !f->runtime && !f->body && !f->dispatcher && !f->lazy) {
+            // A SysV call carries the promoted arguments in ordinary ABI slots.
+            Vec<Type*> params(ps.begin(), ps.end());
+            for (usize i = ps.size(); i < args.size(); ++i) {
+                if (!args[i]->ty->is_scalar()) fatal(loc, "--abi=itanium requires scalar variadic arguments");
+                params.push_back(args[i]->ty);
+            }
+            String name = "__ftl_vararg." + std::to_string(itanium_variadics_.size());
+            Func* g = internal_func(interner().intern(name), f->ty->base, params);
+            g->sysv_variadic_import = true;
+            g->loc = loc;
+            itanium_variadics_.push_back({g, f});
+            e->fn = g;
+        } else {
+            args = pack_varargs(std::move(args), ps.size(), loc);
+            // A native callee takes the slots themselves, so lowering needs to
+            // know how many there are.
+            if (parse_setup.apple_itanium) e->ival = vararg_slots_;
+        }
+    }
     if (e->b && !temps_.empty()) {
         note_exc_first();
         usize outer = 0, from = 0;
@@ -406,6 +460,7 @@ Vec<Expr*> Parser::pack_varargs(Vec<Expr*> args, usize fixed, SrcLoc loc) {
         if (is_ld(t) || ((t->kind == TypeKind::Ptr || t->kind == TypeKind::Array) && t->base && is_ld(t->base)))
             ld_used_ = true;
     }
+    vararg_slots_ = i64(nslots);
     Var* slots = new_temp(array(long_type, i64(nslots ? nslots : 1)), loc);
     bool effects = false;
     for (usize j = 0; j < extra; ++j) effects |= !is_pure(args[fixed + j]);
@@ -1922,6 +1977,8 @@ Expr* Parser::binary_class_operands(ExprKind op, Expr*& l, Expr*& r, SrcLoc loc)
 Expr* Parser::binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
     if (view_on_) [[unlikely]]
         note_operator(op, l, r, loc);
+    if (objc_ready_ && op >= ExprKind::Eq && op <= ExprKind::Ge) [[unlikely]]
+        objc_unify(l, r);
     auto builtin_scalar = [](const Type* t) { return (t->is_arith() || t->kind == TypeKind::Ptr) && !t->is_enum && !t->bf_of(); };
     if (!builtin_scalar(l->ty) || !builtin_scalar(r->ty))
         if (Expr* x = binary_class_operands(op, l, r, loc)) return x;
@@ -2505,6 +2562,8 @@ Expr* Parser::fold(Expr* e) {
 }
 
 Expr* Parser::assign(Expr* l, Expr* r, bool user) {
+    if (objc_ready_ && l->ty->is_struct()) [[unlikely]]
+        objc_check_fields(l->ty, l->loc);
     if (is_i128(l->ty) && r->ty != l->ty && (r->kind != ExprKind::InitList || is_i128(r->ty))) r = to_i128(r, l->ty);
     if (r->ty != l->ty && r->kind != ExprKind::InitList && (is_cplx(l->ty) || is_cplx(r->ty)))
         r = cast(r, l->ty);

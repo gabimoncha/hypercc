@@ -11,6 +11,8 @@ cat > "$tmp/module.cpp" <<'EOF'
 #endif
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <cstdio>
 #include <cstdarg>
 #include <string_view>
@@ -26,7 +28,13 @@ static std::atomic<int> calls{0};
 static std::atomic<long> total{0};
 static int plus(int x) { return x + 1; }
 static int minus(int x) { return x - 1; }
+template<class F> static int invoke(F&& f, int n) {
+    return static_cast<F&&>(f)(n);
+}
 static const char* volatile text = "zabc" + 1;
+extern "C" __attribute__((export_name("angles"))) double angles(double x, float y) {
+    return std::sin(x) + std::cos(x) + std::tan(x) + std::sin(y) + std::cos(y) + std::tan(y);
+}
 extern "C" __attribute__((export_name("compute"))) int compute(int n) {
     if (n == 1 && report("%s %d %.1f\n", "ok", n, 2.5) != 9) return -1;
     std::vector<int> v;
@@ -46,6 +54,9 @@ extern "C" __attribute__((export_name("compute"))) int compute(int n) {
     if (pattern.rfind("ab") != 6 || pattern.find_first_of("ab") != 2 || pattern.find_last_of("ab") != 7)
         return -1;
     auto apply = n % 2 ? plus : minus;
+    if (std::bit_cast<decltype(apply)>(apply) != apply || std::bit_cast<unsigned>(n) != unsigned(n)) return -1;
+    // Forward both a function lvalue and a function pointer lvalue.
+    if (invoke(plus, n) != n + 1 || invoke(apply, n) != n + (n % 2 ? 1 : -1)) return -1;
     int was = -1; // First CAS always misses. Test updating the expected value.
     while (!calls.compare_exchange_weak(was, was + 1)) {}
     long old = total.load();
@@ -54,8 +65,13 @@ extern "C" __attribute__((export_name("compute"))) int compute(int n) {
 }
 EOF
 cat > "$tmp/host.c" <<'EOF'
+#include <math.h>
 int compute(int);
+double angles(double, float);
 int main(void) {
+    double x = 0.321;
+    float y = -0.654f;
+    if (angles(x, y) != sin(x) + cos(x) + tan(x) + sinf(y) + cosf(y) + tanf(y)) return 2;
     for (int i = 0; i < 1000; i++) {
         int n = i + 1;
         if (compute(n) != n - 1 + (n % 2 ? 1 : -1) + "abc"[i % 3]) return 1;
@@ -64,6 +80,8 @@ int main(void) {
 EOF
 for level in 0 3; do
     "$cc" "${flags[@]}" "-O$level" "$tmp/module.cpp" -o "$tmp/good.o"
+    xcrun nm -uj "$tmp/good.o" > "$tmp/imports"
+    for symbol in sin cos tan sinf cosf tanf; do grep -Fxq "_$symbol" "$tmp/imports"; done
     xcrun otool -rv "$tmp/good.o" > "$tmp/relocs"
     for kind in PAGE21 PAGOF12 UNSIGND; do grep -q "$kind" "$tmp/relocs"; done
     xcrun clang -arch arm64 -c "$tmp/host.c" -o "$tmp/host.o"
@@ -182,7 +200,22 @@ reject 'user imports' 'extern "C" int g() __attribute__((import_name("g"))); EXP
 reject 'pointer results' 'EXPORT void* f() { return nullptr; }'
 reject 'flat C signature' 'EXPORT int f(int (*p)()) { return p(); }'
 reject 'function IDs' 'int h() { return 1; } EXPORT long f() { return reinterpret_cast<long>(&h); }'
+reject 'function IDs' $'#include <bit>\nint h() { return 1; } EXPORT long f() { return std::bit_cast<long>(&h); }'
+reject 'native function pointers' $'#include <bit>\nusing P = int(*)(); EXPORT int f(long n) { return std::bit_cast<P>(n)(); }'
+reject 'function IDs' 'int h() { return 1; } EXPORT long f() { return __builtin_bit_cast(long, &h); }'
+reject 'native function pointers' 'using P = int(*)(); EXPORT int f(long n) { return __builtin_bit_cast(P, n)(); }'
+reject 'function IDs' $'#include <bit>\nstruct Ops { int (*p[1])(); }; int h() { return 1; } EXPORT long f() { Ops ops{{h}}; return std::bit_cast<long>(ops); }'
+reject 'native function pointers' $'#include <bit>\nstruct Ops { int (*p)(); }; EXPORT int f(long n) { return std::bit_cast<Ops>(n).p(); }'
 reject 'native function pointers' 'EXPORT int f(void* p) { return ((int(*)())p)(); }'
+reject 'function IDs' 'int h() { return 1; } EXPORT long f() { auto p = &h; return reinterpret_cast<long&&>(p); }'
+reject 'function IDs' 'int h() { return 1; } EXPORT long f() { return reinterpret_cast<long>(&static_cast<int(&)()>(h)); }'
+reject 'native function pointers' 'using P = int(*)(); EXPORT int f(void* p) { return reinterpret_cast<P&>(p)(); }'
+reject 'native function pointers' 'using P = int(*)(); EXPORT int f(long n) { return reinterpret_cast<P&&>(n)(); }'
+reject 'native function pointers' 'using P = int(*)(); EXPORT int f(void* p) { return const_cast<P&>(p)(); }'
+reject 'native function pointers' 'using P = int(*)(); EXPORT int f() { return static_cast<P&&>(0)(); }'
+reject 'native function pointers' 'using F = int(); EXPORT int f(void* p) { return reinterpret_cast<F&&>(p)(); }'
+reject 'compatible function references' 'int h() { return 1; } EXPORT int f() { auto p = &h; return reinterpret_cast<int(*&)(int)>(p)(1); }'
+reject 'compatible function references' 'int h(int a) { return a; } EXPORT int f() { auto p = &h; return reinterpret_cast<int(&&)()>(*p)(); }'
 reject 'virtual dispatch' 'struct A { virtual int g(){return 1;} }; EXPORT int f(void* p){return static_cast<A*>(p)->g();}'
 reject 'atomic operation' $'#include <atomic>\nEXPORT int f(int* p) { return std::atomic_ref<int>(*p).fetch_add(1); }'
 echo "Mach-O closed module tests passed"
