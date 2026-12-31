@@ -329,7 +329,7 @@ template <class S, class F> bool contains_func(const S& s, const F& f) { return 
 template <class S> S clone(const S& s) {
     S r = s;
     r.c = 0;
-    if (!s.n && r.p) r.p = reinterpret_cast<decltype(r.p)>(empty_sentinel);
+    if (!s.n && r.p) r.p = reinterpret_cast<decltype(r.p)>(empty_sentinel());
     if (s.n) {
         r.p = alloc_n<std::remove_reference_t<decltype(s[0])>>(usize(s.n));
         r.c = s.n;

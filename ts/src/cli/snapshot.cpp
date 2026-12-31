@@ -1,7 +1,7 @@
 // MIT License, see LICENSE
 // Copyright (c) 2026 Rysana, Inc.
 
-#if !defined(__wasm__) && !defined(FTL_WIDE)
+#if !defined(__wasm__) && !defined(__APPLE__) && !defined(FTL_WIDE)
 namespace Snapshot {
 struct Entry {
     Str name;

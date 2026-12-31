@@ -12215,7 +12215,11 @@ Ast::Diagnostic* create_mode_mismatch_details(Ast::SourceFile* source_file, Ast:
 
 Ast::Symbol* try_find_ambient_module(Str module_name, bool with_augmentations) {
     if (TsPath::is_external_module_name_relative(module_name)) return nullptr;
-    auto symbol = get_symbol(globals, Str("\"") + module_name + "\"", Ast::SymbolFlagsValueModule);
+    List<char, 256> quoted;
+    quoted.push('"');
+    quoted.push_all({const_cast<char*>(module_name.p), module_name.n, module_name.n});
+    quoted.push('"');
+    auto symbol = get_symbol(globals, Str(quoted.p, quoted.n), Ast::SymbolFlagsValueModule);
     if (with_augmentations) return get_merged_symbol(symbol);
     return symbol;
 }

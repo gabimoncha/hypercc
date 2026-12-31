@@ -239,10 +239,8 @@ HashMap<Str, CommandLineOption*> command_line_option_elements = map_of<Str, Comm
                                .kind = command_line_option_type_string,
                                .path_kind = CommandLineOptionPathKindConfigLocator})},
      {"libFiles", create(CommandLineOption{.name = "libFiles", .kind = command_line_option_type_string})}});
-CommandLineOption tsc_build_option =
-    CommandLineOption{.name = "build", .short_name = "b", .kind = command_line_option_type_boolean};
 Slice<CommandLineOption*> options_for_build = slice_of<CommandLineOption*>(
-    &tsc_build_option,
+    create(CommandLineOption{.name = "build", .short_name = "b", .kind = command_line_option_type_boolean}),
     create(CommandLineOption{.name = "verbose", .short_name = "v", .kind = command_line_option_type_boolean}),
     create(CommandLineOption{.name = "dry", .short_name = "d", .kind = command_line_option_type_boolean}),
     create(CommandLineOption{.name = "force", .short_name = "f", .kind = command_line_option_type_boolean}),

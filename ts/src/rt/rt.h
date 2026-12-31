@@ -37,14 +37,23 @@ using u64 = uint64_t;
 using usize = size_t;
 using uptr = uintptr_t;
 using rune = i32;
-#if defined(__APPLE__) && !defined(FTL_WIDE)
-#define FTL_WIDE
-#endif
 #ifdef FTL_WIDE
 using Packed = uptr;
 inline char* arena_start = nullptr;
 #else
 using Packed = u32;
+#endif
+#if defined(FTL_WIDE) || defined(__APPLE__)
+inline usize arena_room = 0;
+#endif
+#if defined(__APPLE__) && !defined(FTL_WIDE)
+// macOS keeps the low addresses for itself, so a Packed counts from here. The low 35 bits are 0: packing only shifts.
+#define FTL_BASED
+constexpr uptr arena_base = uptr(1) << 40;
+// Nothing is mapped before this: a null pointer that is followed still crashes.
+constexpr uptr arena_first = arena_base + (1 << 16);
+#else
+constexpr uptr arena_base = 0;
 #endif
 using std::nullptr_t;
 #define INLINE [[gnu::always_inline]] inline
@@ -157,6 +166,20 @@ inline u64 mix64(u64 a, u64 b) {
     return u64(m) ^ u64(m >> 64);
 }
 
+#ifdef FTL_CHECK_PACKED
+inline bool in_arena(const void* p);
+COLD [[noreturn]] void cannot_pack(uptr a, int shift);
+inline void check_packed(uptr a, int shift) {
+    if (sizeof(void*) == sizeof(Packed) || !a) return;
+#ifdef FTL_BASED
+    bool fits = a >= arena_first && in_arena(reinterpret_cast<const void*>(a));
+#else
+    bool fits = !(u64(a) >> (32 + shift));
+#endif
+    if (!fits || a & ((uptr(1) << shift) - 1)) cannot_pack(a, shift);
+}
+#endif
+
 template <class T, int s = 3> struct P {
     static constexpr bool shifts = sizeof(void*) > sizeof(Packed);
     Packed v = 0;
@@ -168,12 +191,26 @@ template <class T, int s = 3> struct P {
     P(P<U, s> o) : P(static_cast<T*>(o.get())) {}
     static Packed pack(T* p) {
         auto a = reinterpret_cast<uptr>(p);
+#ifdef FTL_CHECK_PACKED
+        check_packed(a, s);
+#endif
         return Packed(shifts ? u64(a) >> s : a);
     }
-    INLINE T* get() const { return reinterpret_cast<T*>(shifts ? uptr(u64(v) << s) : uptr(v)); }
+    // A null stays null here even with arena_base: some methods are called on null pointers, and look for that.
+    INLINE T* get() const { return arena_base && !v ? nullptr : some(); }
+    // The same for a pointer that is known not to be null.
+    INLINE T* some() const { return reinterpret_cast<T*>(shifts ? arena_base + uptr(u64(v) << s) : uptr(v)); }
     INLINE operator T*() const { return get(); }
+    INLINE explicit operator bool() const { return v != 0; }
     INLINE T* operator->() const { return get(); }
     INLINE auto& operator*() const { return *get(); }
+    template <class I> INLINE auto& operator[](I i) const { return some()[i]; }
+    template <class U>
+        requires std::is_same_v<U, P>
+    INLINE friend bool operator==(U a, U b) {
+        return a.v == b.v;
+    }
+    INLINE friend bool operator==(P a, nullptr_t) { return !a.v; }
     INLINE P& operator=(T* p) {
         v = pack(p);
         return *this;
@@ -360,27 +397,37 @@ struct Atom {
     const char* chars() const { return reinterpret_cast<const char*>(this + 1); }
 };
 
-extern Atom empty_atom;
+#ifdef FTL_BASED
+INLINE Atom* empty_atom() { return reinterpret_cast<Atom*>(arena_first); }
+INLINE char* empty_sentinel() { return reinterpret_cast<char*>(arena_first + 16); }
+#else
+extern Atom empty_atom_;
+extern char empty_sentinel_[16];
+INLINE Atom* empty_atom() { return &empty_atom_; }
+INLINE char* empty_sentinel() { return empty_sentinel_; }
+#endif
 Atom* find_atom(Str s, u32 hash);
 SLOW Atom* add_atom(Str s, u32 hash);
 
 inline bool in_arena(const void* p) {
     auto a = u64(reinterpret_cast<uptr>(p));
 #ifdef FTL_WIDE
-    return a - u64(reinterpret_cast<uptr>(arena_start)) < u64(12) << 30;
+    return arena_start && a - u64(reinterpret_cast<uptr>(arena_start)) < arena_room;
+#elif defined(FTL_BASED)
+    return a - u64(arena_first) < arena_room;
 #endif
     return sizeof(void*) == 4 ? a > 1 << 20 : a >= u64(1) << 32 && a < u64(1) << 34;
 }
 
 INLINE Atom* atom_of(Str s) {
-    if (!s.n) return &empty_atom;
+    if (!s.n) return empty_atom();
     if (s.h && !(uptr(s.p) & 7) && in_arena(s.p))
         if (auto a = reinterpret_cast<Atom*>(const_cast<char*>(s.p)) - 1; a->h == s.h && a->n == s.n) return a;
     return find_atom(s, s.hash32());
 }
 
 struct Name {
-    P<Atom> a = &empty_atom;
+    P<Atom> a = empty_atom();
     Name() = default;
     Name(Str s) : a(atom_of(s)) {}
     template <usize n> Name(const char (&s)[n]) : a(atom_of(Str(s))) {}
@@ -396,7 +443,6 @@ struct Name {
 };
 
 inline int len(Name s) { return s.a->n; }
-extern char empty_sentinel[16];
 template <class T> struct Slice {
     using E = Stored<T>;
     E* p = nullptr;
@@ -480,7 +526,7 @@ template <class T> bool operator==(Arr<T> a, nullptr_t) { return !a.p; }
 template <class T> bool operator==(Slice<T> a, nullptr_t) { return a.p == nullptr; }
 template <class T> Slice<T> make_slice(int n, int cap = 0) {
     if (cap < n) cap = n;
-    if (!cap) return {reinterpret_cast<Stored<T>*>(empty_sentinel), 0, 0};
+    if (!cap) return {reinterpret_cast<Stored<T>*>(empty_sentinel()), 0, 0};
     using E = Stored<T>;
     E* p = alloc_n<E>(usize(cap));
     for (int i = 0; i < n; ++i) new (p + i) E();
@@ -581,7 +627,7 @@ template <class T, int n> struct UniqueList : List<T, n> {
 
 template <class T, class... A> Slice<T> slice_of(A&&... a) {
     constexpr int n = sizeof...(A);
-    if constexpr (n == 0) return {reinterpret_cast<Stored<T>*>(empty_sentinel), 0, 0};
+    if constexpr (n == 0) return {reinterpret_cast<Stored<T>*>(empty_sentinel()), 0, 0};
     else {
         using E = Stored<T>;
         E* p = alloc_n<E>(n);
@@ -749,19 +795,22 @@ template <class K, class V> struct HashMap {
         return u32(h ^ h >> 32) & 0x7fffffff;
     }
     Entry* lookup(const K& k) const {
-        if (!r || !r->live) return nullptr;
-        if (!r->idx) {
-            for (Entry *e = r->e, *end = e + r->used; e != end; ++e)
+        if (!r) return nullptr;
+        Rep& m = *r.some();
+        if (!m.live) return nullptr;
+        if (!m.idx) {
+            for (Entry *e = m.e.some(), *end = e + m.used; e != end; ++e)
                 if (e->k == k && !e->dead()) return e;
             return nullptr;
         }
         return lookup_h(k, hash32(k));
     }
     Entry* lookup_h(const K& k, u32 h) const {
-        for (u32 i = h & r->mask;; i = (i + 1) & r->mask) {
-            u32 x = r->idx[i];
+        Rep& m = *r.some();
+        for (u32 i = h & m.mask;; i = (i + 1) & m.mask) {
+            u32 x = m.idx[i];
             if (!x) return nullptr;
-            Entry& e = r->e[x - 1];
+            Entry& e = m.e[x - 1];
             if (e.h == h && !e.dead() && e.k == k) return &e;
         }
     }
@@ -894,10 +943,13 @@ template <class K, class V> struct FlatMap {
     }
     static usize bytes(u32 slots) { return block_size(usize(slots) * sizeof(Slot)); }
     Slot* lookup(const K& k) const {
-        if (!r || !r->live) return nullptr;
+        if (!r) return nullptr;
+        Rep& m = *r.some();
+        if (!m.live) return nullptr;
+        const Stored<K> key(k);
         for (u32 i = hash32(k);; ++i) {
-            Slot& s = r->s[i & r->mask];
-            if (s.k == k) return &s;
+            Slot& s = m.s[i & m.mask];
+            if (s.k == key) return &s;
             if (s.k == Stored<K>()) return nullptr;
         }
     }
@@ -924,12 +976,13 @@ template <class K, class V> struct FlatMap {
     Stored<V>& insert(const K& k) {
         EXPECT(!(Stored<K>(k) == Stored<K>()));
         if (UNLIKELY(!r)) r = create<Rep>();
-        if (!r->s || u32(r->live + 1) * 5 > (r->mask + 1) * 3) grow();
-        u32 j = hash32(k) & r->mask;
-        while (!(r->s[j].k == Stored<K>())) j = (j + 1) & r->mask;
-        r->s[j].k = k;
-        ++r->live;
-        return r->s[j].v;
+        Rep& m = *r.some();
+        if (!m.s || u32(m.live + 1) * 5 > (m.mask + 1) * 3) grow();
+        u32 j = hash32(k) & m.mask;
+        while (!(m.s[j].k == Stored<K>())) j = (j + 1) & m.mask;
+        m.s[j].k = k;
+        ++m.live;
+        return m.s[j].v;
     }
     void set(const K& k, const V& v) {
         V t = v;

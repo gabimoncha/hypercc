@@ -76,14 +76,16 @@ void infer_from_types_once(InferenceState* n) {
     reliability_flags |= save_reliability_flags;
     if (!final) return;
     bool changed = false;
-    Slice<InferenceInfo> after{};
-    for (auto [i, info] : enumerate(n->inferences)) {
+    for (auto [i, info] : enumerate(n->inferences))
         changed |= info->candidates.n != before[i].candidates.n
             || info->contra_candidates.n != before[i].contra_candidates.n || info->priority != before[i].priority
             || info->top_level != before[i].top_level;
-        after.push(*info);
+    Slice<InferenceInfo> after{};
+    if (changed) {
+        after = make_slice<InferenceInfo>(0, len(n->inferences));
+        for (auto info : n->inferences) after.push(*info);
     }
-    inference_walks.set(key, changed ? after : nullptr);
+    inference_walks.set(key, after);
 }
 
 void infer_from_types(InferenceState* n, Type* source, Type* target) {

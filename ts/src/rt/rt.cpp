@@ -10,7 +10,9 @@
 #endif
 #endif
 #include <unistd.h>
-alignas(16) char empty_sentinel[16];
+#ifndef FTL_BASED
+alignas(16) char empty_sentinel_[16];
+#endif
 static std::atomic<usize> used{0};
 namespace Core {
 double memory_limit();
@@ -18,14 +20,46 @@ double memory_limit();
 
 usize arena_bytes() { return used; }
 
+#ifdef __APPLE__
+// On macOS, threads that touch new pages near each other wait for each other, so each one fills a span of its own.
+static thread_local Arena0 span;
+static std::atomic<usize> placed{1 << 16};
+
+static char* place(char* base, usize n, usize room) {
+    constexpr usize size = usize(64) << 20;
+    if (usize(span.end - span.cur) >= n) {
+        span.cur += n;
+        return span.cur - n;
+    }
+    for (usize at = placed;;) {
+        bool whole = n <= size / 16 && at + size <= room / 4 * 3;
+        usize end = at + (whole ? size : n);
+        if (end > room) fail("out of memory: too little of the address space is left");
+        if (!placed.compare_exchange_weak(at, end)) continue;
+        if (whole) span = {base + at + n, base + end};
+        return base + at;
+    }
+}
+#endif
+
 static char* chunk(usize n) {
 #if defined(__wasm__)
     auto p = static_cast<char*>(calloc(1, n));
     if (!p) fail("out of memory");
     return p;
 #else
+#ifdef FTL_BASED
+    constexpr uptr from = arena_first;
+#else
     constexpr uptr from = uptr(1) << 32;
-    constexpr usize all = (usize(3) << 32) - (usize(64) << 20);
+#endif
+    constexpr usize usable = (usize(3) << 32) - (usize(64) << 20);
+#ifdef __APPLE__
+    // More addresses than memory: the spans of threads that have finished are not full.
+    constexpr usize all = (usize(1) << 34) - (usize(64) << 20);
+#else
+    constexpr usize all = usable;
+#endif
     static usize room = all;
     static char* const base = [] {
         for (; room >= usize(64) << 20; room /= 2) {
@@ -35,12 +69,21 @@ static char* chunk(usize n) {
 #ifdef FTL_WIDE
             arena_start = static_cast<char*>(r);
 #else
-            if (r != reinterpret_cast<void*>(from)) break;
+            if (r != reinterpret_cast<void*>(from)) {
+                munmap(r, room);
+                continue;
+            }
 #endif
             if (room < all) {
                 room /= 2;
                 munmap(static_cast<char*>(r) + room, room);
             }
+#if defined(FTL_WIDE) || defined(__APPLE__)
+            arena_room = room;
+#endif
+#ifdef FTL_BASED
+            new (empty_atom()) Atom{str_hash("", 0), 0};
+#endif
             madvise(r, room, MADV_HUGEPAGE);
             return static_cast<char*>(r);
         }
@@ -56,10 +99,14 @@ static char* chunk(usize n) {
                 }();
             at + n > most)
             fail("out of memory: the program needs nearly all that this machine or container has");
-    if (at + n > room)
+    if (at + n > min(room, usable))
         fail(room < all ? Str("out of memory: the system allows it too little")
                         : Str("out of memory: the program needs more than 12 GB"));
+#ifdef __APPLE__
+    return place(base, n, room);
+#else
     return base + at;
+#endif
 #endif
 }
 
@@ -80,7 +127,19 @@ char* arena_slow(usize n) {
     return p;
 }
 
-alignas(8) Atom empty_atom{str_hash("", 0), 0};
+#ifdef FTL_BASED
+// Maps the arena before the first global that has a name or a list.
+static void* const mapped = alloc(8);
+#else
+alignas(8) Atom empty_atom_{str_hash("", 0), 0};
+#endif
+#ifdef FTL_CHECK_PACKED
+void cannot_pack(uptr a, int shift) {
+    fprintf(stderr, "ftl-ts: cannot pack %p with %d bits less\n", reinterpret_cast<void*>(a), shift);
+    fflush(stderr);
+    abort();
+}
+#endif
 
 struct AtomTable {
     P<Atom>* slots = nullptr;
@@ -150,6 +209,9 @@ static struct {
     Arena0 a;
     void* blocks[40];
     AtomTable atoms;
+#ifdef __APPLE__
+    Arena0 span;
+#endif
 } spares[64];
 
 static int spare_count = 0;
@@ -159,6 +221,9 @@ void take_arena() {
     if (!spare_count) return;
     tls_arena = spares[--spare_count].a;
     atoms = spares[spare_count].atoms;
+#ifdef __APPLE__
+    span = spares[spare_count].span;
+#endif
     memcpy(free_blocks, spares[spare_count].blocks, sizeof free_blocks);
 }
 
@@ -174,6 +239,9 @@ void leave_arena() {
     if (spare_count == 64) return;
     spares[spare_count].a = tls_arena;
     spares[spare_count].atoms = atoms;
+#ifdef __APPLE__
+    spares[spare_count].span = span;
+#endif
     memcpy(spares[spare_count++].blocks, free_blocks, sizeof free_blocks);
 }
 

@@ -119,12 +119,24 @@ static int checked_nodes(Program* program) {
     return nodes;
 }
 
+// Each checker works out the types of the dependencies again. Where those are larger than the code to check,
+// more than a few checkers take much more memory and save no time.
+static bool is_mostly_dependencies(Program* program) {
+    i64 to_check = 0, dependencies = 0;
+    for (auto file : program->files)
+        if (is_checked(program, file)) to_check += len(file->text());
+        else if (file->is_declaration_file && !program->is_source_file_default_library(file->path_key()))
+            dependencies += len(file->text());
+    return dependencies > to_check;
+}
+
 static int default_checker_count(Program* program) {
     int threads = Core::thread_count(), to_check = 0;
     for (auto file : program->files) to_check += is_checked(program, file);
     if (to_check < 2) return 1;
     if (threads < 6) return min<int>(threads, 4);
     int nodes = checked_nodes(program), wanted = min<int>(max<int>(nodes / 15000, nodes / 7500 - 8), 32);
+    if (is_mostly_dependencies(program)) wanted = min<int>(wanted, nodes / 400000);
     int count = min<int>(threads, max<int>(4, wanted));
     double files = double(arena_bytes());
     if (files > 2e8) count = max<int>(min<double>(count, (Core::memory_limit() / 2 - files) / (files / 10)), 4);
